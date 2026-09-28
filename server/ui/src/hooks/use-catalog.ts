@@ -1,28 +1,30 @@
 import { useEffect, useState } from 'react'
 import type { Agent } from '@/lib/agents'
 import { api, type Catalog } from '@/lib/api'
+import { readLocal, writeLocal } from '@/lib/cache'
 
-// 新对话还没开始时也要知道有哪些模型、斜杠命令。后端会起一个短命的 CLI 进程去问（要一两秒），
-// 这里按 CLI + 项目缓存 Promise，同一组只问一次
+// 新对话还没开始时也要知道有哪些模型、斜杠命令。后端会起一个短命的 CLI 进程去问（rcweb 刚重启时要二十来秒），
+// 所以上次问到的存在浏览器里（lib/cache.ts），先用它，后台再问一次，到了就换上。按 CLI + 项目缓存 Promise，同一组只问一次
 const cache = new Map<string, Promise<Catalog>>()
 
 export function useCatalog(project: string | undefined, agent: Agent = 'claude') {
-  const [catalog, setCatalog] = useState<Catalog>()
+  const key = `catalog.${agent}.${project ?? ''}`
+  const [catalog, setCatalog] = useState<Catalog | undefined>(() => (project === undefined ? undefined : readLocal<Catalog>(key)))
   useEffect(() => {
     if (project === undefined) return
     let alive = true
-    setCatalog(undefined) // 换了 CLI，上一个的模型列表不能留着
+    setCatalog(readLocal<Catalog>(key)) // 换了 CLI / 项目：先换成那一组缓存的（没有就是空），上一组的不能留着
     const k = `${agent}\0${project}`
     let p = cache.get(k)
     if (!p) {
       p = api<Catalog>(`/api/catalog?project=${encodeURIComponent(project)}&agent=${agent}`)
-      p.catch(() => cache.delete(k))
+      p.then((c) => writeLocal(key, c)).catch(() => cache.delete(k))
       cache.set(k, p)
     }
     p.then((c) => alive && setCatalog(c)).catch(() => {})
     return () => {
       alive = false
     }
-  }, [project, agent])
+  }, [project, agent, key])
   return catalog
 }

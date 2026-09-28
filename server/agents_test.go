@@ -164,19 +164,6 @@ func TestGrokTool(t *testing.T) {
 	}
 }
 
-func TestCodexDecisions(t *testing.T) {
-	allow, always, deny := codexDecisions([]json.RawMessage{
-		json.RawMessage(`"accept"`), json.RawMessage(`{"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["ls"]}}`), json.RawMessage(`"cancel"`),
-	})
-	if allow != "accept" || deny != "cancel" || always == nil {
-		t.Errorf("got %v %v %v", allow, always, deny)
-	}
-	allow, always, deny = codexDecisions(nil) // 老版本不带 availableDecisions
-	if allow != "accept" || always != "acceptForSession" || deny != "decline" {
-		t.Errorf("defaults: %v %v %v", allow, always, deny)
-	}
-}
-
 func TestOwnedBy(t *testing.T) {
 	paths := []string{"/root/app", "/root/app/server", "/root/apple"}
 	for cwd, want := range map[string]string{
@@ -189,21 +176,5 @@ func TestOwnedBy(t *testing.T) {
 		if got := ownedBy(cwd, paths); got != want {
 			t.Errorf("%s: got %q, want %q", cwd, got, want)
 		}
-	}
-}
-
-func TestValidateStart(t *testing.T) {
-	o := StartOpts{Agent: "codex"}
-	if err := validateStart(&o); err != nil || o.PermissionMode != "auto" {
-		t.Errorf("codex default mode: %v %q", err, o.PermissionMode)
-	}
-	if err := validateStart(&StartOpts{Agent: "codex", PermissionMode: "bypassPermissions"}); err == nil {
-		t.Error("claude mode accepted for codex")
-	}
-	if err := validateStart(&StartOpts{Agent: "grok", Effort: "xhigh"}); err != nil {
-		t.Error(err)
-	}
-	if err := validateStart(&StartOpts{Agent: "gemini"}); err == nil {
-		t.Error("unknown agent accepted")
 	}
 }

@@ -1,13 +1,16 @@
 import { useCallback, useEffect, useMemo, useReducer, useRef } from 'react'
 import { toast } from 'sonner'
-import { api, wsURL, type Catalog, type ChatInfo, type Entry, type Page, type PermissionAnswer, type PermissionReq } from '@/lib/api'
+import { api, wsURL, type Catalog, type ChatInfo, type Entry, type Page, type PermissionAnswer, type PermissionReq, type QueuedMsg, type Subagent } from '@/lib/api'
+import { readBig, writeBig } from '@/lib/cache'
 import { publishChat, type ContextUsage } from '@/lib/status'
 import { toolDetails } from '@/lib/tool-details'
 
 // 一个网页对话的 WebSocket 状态机。协议见 ../../chat.go：
 // 连上先收 snapshot（最后一页 Entry + 待批准的请求），之后收增量；断了就重连，重连又从 snapshot 开始，
-// 所以前端不用关心断线期间漏了什么。
+// 所以前端不用关心断线期间漏了什么。claude 跑在 tmux 里，Entry 是服务端读它的会话文件读来的，
+// 一个内容块一条（不逐字流式）；在干嘛（思考 / 跑哪个工具）由 hooks 报，跟着 state 一起来。
 // 快照里的工具卡片是精简版，往上翻的更早几页、卡片全文都走 HTTP 另取。
+// 上次的快照存在浏览器里（lib/cache.ts）：打开页面先摆出来（conn 还是 connecting，输入框不能发），连上后被真快照换掉
 
 export type Conn = 'connecting' | 'open' | 'retrying' | 'gone'
 
@@ -15,11 +18,13 @@ type Result = { ok: boolean; subtype: string; cost: number; durationMs: number }
 
 type State = {
   info?: ChatInfo
-  catalog?: Catalog // 这个 claude 进程报的模型列表和斜杠命令
+  catalog?: Catalog // 这个项目下 claude 的模型列表和斜杠命令（../../catalog.go）
   entries: Entry[]
   start: number // entries[0] 在整个对话里的下标
   more: boolean // 前面还有更早的
   pending: PermissionReq[]
+  agents: Subagent[] // 还在跑的子代理
+  queue: QueuedMsg[] // 发了还没进记录的：发送中、排队中
   stderr: string[]
   live: string // 正在流式输出、还没落成完整 Entry 的文字
   suggestion: string // CLI 预测的下一句，输入框里淡色显示
@@ -39,11 +44,15 @@ type Msg =
       start?: number
       more?: boolean
       pending: PermissionReq[]
+      agents?: Subagent[]
+      queue?: QueuedMsg[]
       stderr: string[]
       context?: ContextUsage
     }
   | { type: 'older'; before: number; page: Page }
   | { type: 'activity'; activity: string }
+  | { type: 'agents'; agents: Subagent[] }
+  | { type: 'queue'; queue: QueuedMsg[] }
   | { type: 'suggestion'; text: string }
   | { type: 'context'; context: ContextUsage }
   | { type: 'catalog'; catalog: Catalog }
@@ -56,13 +65,35 @@ type Msg =
   | { type: 'stderr'; line: string }
   | { type: 'conn'; conn: Conn }
   | { type: 'reset' }
+  | { type: 'cached'; snap: CachedChat }
 
-const initial: State = { entries: [], start: 0, more: false, pending: [], stderr: [], live: '', suggestion: '', baseline: 0, conn: 'connecting' }
+// 存进浏览器的那份：待批准的请求不存（过时了点不得），条数封顶
+type CachedChat = Pick<State, 'info' | 'catalog' | 'entries' | 'start' | 'more' | 'agents' | 'context'>
+const CACHED_ENTRIES = 200
+
+function toCache(s: State): CachedChat {
+  const cut = Math.max(0, s.entries.length - CACHED_ENTRIES)
+  return {
+    info: s.info,
+    catalog: s.catalog,
+    entries: s.entries.slice(cut),
+    start: s.start + cut,
+    more: s.more || cut > 0,
+    agents: s.agents,
+    context: s.context,
+  }
+}
+
+const initial: State = { entries: [], start: 0, more: false, pending: [], agents: [], queue: [], stderr: [], live: '', suggestion: '', baseline: 0, conn: 'connecting' }
 
 function reducer(s: State, m: Msg): State {
   switch (m.type) {
     case 'reset':
       return initial
+    case 'cached':
+      // 真快照先到了就不用缓存
+      if (s.info) return s
+      return { ...s, ...m.snap, baseline: m.snap.start + m.snap.entries.length }
     case 'snapshot':
       return {
         info: m.chat,
@@ -71,6 +102,8 @@ function reducer(s: State, m: Msg): State {
         start: m.start ?? 0,
         more: !!m.more,
         pending: m.pending ?? [],
+        agents: m.agents ?? [],
+        queue: m.queue ?? [],
         stderr: m.stderr ?? [],
         live: '',
         suggestion: m.suggestion ?? '',
@@ -82,6 +115,10 @@ function reducer(s: State, m: Msg): State {
       // 取的时候又来了快照（重连、/clear）就作废
       if (s.start !== m.before) return s
       return { ...s, entries: [...m.page.entries, ...s.entries], start: m.page.start, more: m.page.more }
+    case 'agents':
+      return { ...s, agents: m.agents ?? [] }
+    case 'queue':
+      return { ...s, queue: m.queue ?? [] }
     case 'activity':
       return s.info ? { ...s, info: { ...s.info, activity: m.activity } } : s
     case 'suggestion':
@@ -130,9 +167,10 @@ export function useChat(id: string) {
     let retry = 0
     let timer: ReturnType<typeof setTimeout> | undefined
     dispatch({ type: 'reset' })
+    readBig<CachedChat>(`chat:${id}`).then((snap) => !stopped && snap?.info && dispatch({ type: 'cached', snap }))
 
     function connect() {
-      const ws = new WebSocket(wsURL(`/ws/chats/${id}`))
+      const ws = new WebSocket(wsURL(`/ws/chats/${encodeURIComponent(id)}`))
       wsRef.current = ws
       ws.onopen = () => {
         retry = 0
@@ -149,7 +187,7 @@ export function useChat(id: string) {
       ws.onclose = async () => {
         if (stopped) return
         wsRef.current = null
-        // 先确认对话还在：rcweb 重启过的话它已经没了，别无限重连
+        // 先确认对话还在：tmux 会话关了（/exit、结束对话）就别无限重连
         const exists = await api<ChatInfo[]>('/api/chats')
           .then((list) => list.some((c) => c.id === id))
           .catch(() => true)
@@ -176,11 +214,18 @@ export function useChat(id: string) {
     }
   }, [id])
 
+  // 连着的时候，内容变了就（隔一秒）存一份，下次打开先用它
+  useEffect(() => {
+    if (state.conn !== 'open' || !state.info) return
+    const t = setTimeout(() => void writeBig(`chat:${id}`, toCache(state)), 1000)
+    return () => clearTimeout(t)
+  }, [id, state])
+
   const loadOlder = useCallback(async (before: number) => {
-    const page = await api<Page>(`/api/chats/${id}/entries?before=${before}`)
+    const page = await api<Page>(`/api/chats/${encodeURIComponent(id)}/entries?before=${before}`)
     dispatch({ type: 'older', before, page })
   }, [id])
-  const tools = useMemo(() => toolDetails(`/api/chats/${id}/tools?`), [id])
+  const tools = useMemo(() => toolDetails(`/api/chats/${encodeURIComponent(id)}/tools?`), [id])
 
   // 底部状态栏（App 里常驻）按路由里的对话 ID 取这两项
   useEffect(() => {

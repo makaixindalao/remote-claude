@@ -4,7 +4,7 @@ import { api, type ToolDetail } from '@/lib/api'
 // 同一轮渲染里要的合成一个请求（「逐个展开」模式下一页的卡片会一起要），取过的记住。
 export type ToolDetails = { load: (id: string) => Promise<ToolDetail | undefined> }
 
-// base：带好了问号和前面参数的地址，比如 /api/chats/<id>/tools? 或 /api/session/tools?project=…&id=…&
+// base：带好了问号和前面参数的地址，比如 /api/session/tools?project=…&id=…&
 export function toolDetails(base: string): ToolDetails {
   const cache = new Map<string, Promise<ToolDetail | undefined>>()
   let queue = new Map<string, (d: ToolDetail | undefined) => void>()

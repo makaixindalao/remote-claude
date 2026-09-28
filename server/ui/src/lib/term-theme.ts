@@ -49,7 +49,7 @@ const DARK: ITheme = {
   brightWhite: '#f5f4ee',
 }
 
-// app：跟着页面主题（对话页右侧的 shell）；dark：固定深色（整页终端里跑 Claude TUI，它按深色终端配的色）
+// app：跟着页面主题（会话记录页右侧的 shell）；dark：固定深色（整页终端里跑 Claude TUI，它按深色终端配的色）
 export function termTheme(follow: 'app' | 'dark'): ITheme {
   if (follow === 'dark') {
     return { ...DARK, background: '#1f1e1d', foreground: '#ecebe6', cursor: '#d97757', selectionBackground: '#4a4945' }

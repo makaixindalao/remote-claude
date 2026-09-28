@@ -10,19 +10,22 @@ import { PageHeader } from '@/components/page-header'
 import { StatusDot, statusLabel } from '@/components/state-dot'
 import { useData } from '@/hooks/use-data'
 import { agentLabel, agentOf } from '@/lib/agents'
-import { api, type Project, type SessionInfo } from '@/lib/api'
+import { api, isChat, type Project, type SessionInfo } from '@/lib/api'
 import { timeAgo } from '@/lib/format'
+import { statusText } from '@/lib/palette'
+import { cn } from '@/lib/utils'
 import { href, termName } from '@/lib/route'
 
-// 首页：手机上侧栏收着，所以把三张列表在这里再摆一遍；另外把各项目最近的会话合成一张表放前面，
+// 首页：手机上侧栏收着，所以把侧栏里的列表在这里再摆一遍；另外把各项目最近的会话合成一张表放前面，
 // 打开页面最常做的就是接着刚才那个会话
 
 export function HomeView() {
-  const { projects, chats, tmux, loaded, agents } = useData()
+  const { projects, tmux, loaded, agents } = useData()
   const { isMobile, state } = useSidebar()
   const sidebarShown = !isMobile && state === 'expanded'
   const recent = useRecentSessions(projects, loaded)
-  const chatBySession = new Map(chats.filter((c) => c.sessionId && c.state !== 'exited').map((c) => [c.sessionId, c]))
+  const chats = tmux.filter(isChat)
+  const terms = tmux.filter((t) => !isChat(t))
 
   return (
     <>
@@ -30,7 +33,7 @@ export function HomeView() {
         {/* 侧栏开着时顶上已经有「新对话」了，这里只在侧栏收起（手机、桌面折叠）时补一个 */}
         {!sidebarShown && (
           <Button size="sm" asChild>
-            <a href={href.newChat()}>
+            <a href={href.newSession()}>
               <MessageSquarePlusIcon /> 新对话
             </a>
           </Button>
@@ -39,18 +42,18 @@ export function HomeView() {
       <div className="min-h-0 flex-1 overflow-y-auto">
         <div className="mx-auto max-w-5xl space-y-8 p-4 md:p-6">
           {chats.length > 0 && (
-            <Section title="网页对话">
-              {chats.map((c) => (
-                <a key={c.id} href={href.chat(c.id)}>
+            <Section title="对话">
+              {chats.map((t) => (
+                <a key={t.name} href={href.chat(t.name)}>
                   <Card size="sm" className="transition-colors hover:bg-muted/50">
                     <CardHeader>
                       <CardTitle className="flex items-center gap-2 truncate">
-                        <StatusDot status={c.status} />
-                        <span className="truncate">{c.title || '新对话'}</span>
-                        <AgentBadge agent={c.agent} />
+                        <StatusDot status={t.status!} agent={agentOf(t.agent)} />
+                        <span className="truncate">{t.title || '新对话'}</span>
                       </CardTitle>
-                      <CardDescription>
-                        {c.project} · {statusLabel[c.status]}
+                      <CardDescription className="truncate">
+                        <span className={cn(statusText[t.status!] && 'font-medium', statusText[t.status!])}>{statusLabel[t.status!]}</span> ·{' '}
+                        {t.path.split('/').filter(Boolean).pop()}
                       </CardDescription>
                     </CardHeader>
                   </Card>
@@ -69,14 +72,13 @@ export function HomeView() {
           {!!recent?.length && (
             <Section title="最近会话" list>
               {recent.map((s) => {
-                const chat = chatBySession.get(s.id)
                 return (
                   <a
                     key={`${s.project}/${s.id}`}
-                    href={chat ? href.chat(chat.id) : href.session(s.project, s.id, agentOf(s.agent))}
+                    href={s.tmux && s.status ? href.chat(s.tmux) : href.session(s.project, s.id, agentOf(s.agent))}
                     className="flex items-center gap-3 px-4 py-3 transition-colors hover:bg-muted/50"
                   >
-                    {chat && <StatusDot status={chat.status} />}
+                    {s.status && <StatusDot status={s.status} agent={agentOf(s.agent)} />}
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-1.5 text-sm">
                         <AgentBadge agent={s.agent} />
@@ -85,7 +87,7 @@ export function HomeView() {
                       <div className="mt-0.5 flex items-center gap-2 text-xs text-muted-foreground">
                         <span className="truncate">{s.project}</span>
                         <span className="shrink-0">{timeAgo(s.mtime)}</span>
-                        {chat && <span className="shrink-0 text-foreground">{statusLabel[chat.status]}</span>}
+                        {s.status && <span className={cn('shrink-0 font-medium text-foreground', statusText[s.status])}>{statusLabel[s.status]}</span>}
                       </div>
                     </div>
                   </a>
@@ -94,9 +96,9 @@ export function HomeView() {
             </Section>
           )}
 
-          {tmux.length > 0 && (
+          {terms.length > 0 && (
             <Section title="终端 · tmux">
-              {tmux.map((t) => (
+              {terms.map((t) => (
                 <a key={t.name} href={href.term(t.name, { mode: 'attach' })}>
                   <Card size="sm" className="transition-colors hover:bg-muted/50">
                     <CardHeader>
@@ -136,7 +138,7 @@ export function HomeView() {
                     <a href={href.project(p.name)}>会话记录</a>
                   </Button>
                   <Button variant="outline" size="sm" disabled={!p.exists} asChild={p.exists}>
-                    {p.exists ? <a href={href.newChat(p.name)}>新对话</a> : <span>新对话</span>}
+                    {p.exists ? <a href={href.newSession(p.name)}>新对话</a> : <span>新对话</span>}
                   </Button>
                   <Button variant="outline" size="sm" disabled={!p.exists} asChild={p.exists}>
                     {p.exists ? <a href={href.term(termName(p.path), { project: p.name, mode: 'claude' })}>终端</a> : <span>终端</span>}

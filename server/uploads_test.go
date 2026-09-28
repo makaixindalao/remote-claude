@@ -77,14 +77,10 @@ func TestUploadImageAndFile(t *testing.T) {
 	if log.Image || log.Name != "server.log" || filepath.Dir(filepath.Dir(log.Path)) != uploadDir() {
 		t.Errorf("文件名要去掉目录: %+v", log)
 	}
-	ups, err := loadUploads([]string{img.ID, log.ID, img.ID})
-	if err != nil || len(ups) != 2 {
-		t.Fatalf("loadUploads: %v %v", ups, err)
-	}
-	if _, err := loadUploads([]string{"../../etc"}); err == nil {
+	if _, err := loadUpload("../../etc"); err == nil {
 		t.Error("不合法的 id 没拦住")
 	}
-	if _, err := loadUploads([]string{"0123456789abcdef"}); err == nil {
+	if _, err := loadUpload("0123456789abcdef"); err == nil {
 		t.Error("不存在的附件没报错")
 	}
 }
@@ -121,15 +117,14 @@ func TestUploadServeSafely(t *testing.T) {
 	}
 }
 
-func TestWithAttachments(t *testing.T) {
-	ups := []*Upload{{Path: "/s/uploads/1/a.png", Image: true}, {Path: "/s/uploads/2/b c.log"}}
-	got := withAttachments("看看这个\n", ups)
-	want := "看看这个\n\n<attachments>\n- /s/uploads/1/a.png (image)\n- /s/uploads/2/b c.log\n</attachments>"
-	if got != want {
-		t.Fatalf("got %q", got)
+func TestStripAttachments(t *testing.T) {
+	// 以前网页对话发的消息：正文 + 附件路径
+	msg := "看看这个\n\n<attachments>\n- /s/uploads/1/a.png (image)\n- /s/uploads/2/b c.log\n</attachments>"
+	if got := stripAttachments(msg); got != "看看这个" {
+		t.Errorf("strip: %q", got)
 	}
-	if stripAttachments(got) != "看看这个" || stripAttachments(withAttachments("", ups)) != "" {
-		t.Errorf("strip: %q", stripAttachments(got))
+	if got := stripAttachments("<attachments>\n- /s/uploads/1/a.png (image)\n</attachments>"); got != "" {
+		t.Errorf("只有附件: %q", got)
 	}
 }
 
@@ -145,46 +140,4 @@ func TestSafeName(t *testing.T) {
 	if len(long) > 180 || !strings.HasSuffix(long, ".png") {
 		t.Errorf("长文件名: %d %q", len(long), long)
 	}
-}
-
-// claude：图片是 base64 的 image 块，放在文字前面；只能当文件的不带
-func TestClaudePromptWithImages(t *testing.T) {
-	s := uploadServer(t)
-	_, img := upload(t, s, "a.png", pngBytes(t, 4, 4), nil)
-	_, doc := upload(t, s, "a.pdf", []byte("%PDF-1.4"), nil)
-	ups, _ := loadUploads([]string{img.ID, doc.ID})
-
-	var buf bytes.Buffer
-	c, d, _ := testClaudeChat(t)
-	c.stdin = nopWriteCloser{&buf}
-	if err := c.send("这是什么", ups, false); err != nil {
-		t.Fatal(err)
-	}
-	var msg struct {
-		Message struct {
-			Content []struct {
-				Type   string `json:"type"`
-				Text   string `json:"text"`
-				Source struct {
-					MediaType string `json:"media_type"`
-					Data      string `json:"data"`
-				} `json:"source"`
-			} `json:"content"`
-		} `json:"message"`
-	}
-	if err := json.Unmarshal(buf.Bytes(), &msg); err != nil {
-		t.Fatal(err, buf.String())
-	}
-	ct := msg.Message.Content
-	if len(ct) != 2 || ct[0].Type != "image" || ct[0].Source.MediaType != "image/png" || ct[0].Source.Data == "" || ct[1].Type != "text" {
-		t.Fatalf("content: %+v", ct)
-	}
-	if !strings.Contains(ct[1].Text, img.Path+" (image)") || !strings.Contains(ct[1].Text, doc.Path+"\n") {
-		t.Errorf("正文里要列出全部附件: %q", ct[1].Text)
-	}
-	// 页面上记的就是交给 CLI 的正文；标题只取用户打的字
-	if e := c.entries[len(c.entries)-1]; e.Blocks[0].Text != ct[1].Text || c.title != "修 bug" {
-		t.Errorf("entry: %+v title %q", e, c.title)
-	}
-	_ = d
 }

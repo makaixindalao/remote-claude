@@ -5,31 +5,27 @@ import { Select, SelectContent, SelectItem, SelectSeparator, SelectTrigger } fro
 import { effectiveEffort, modeText, optionHint } from '@/components/composer'
 import { SettingsSection as Section } from '@/components/settings-section'
 import { useCatalog } from '@/hooks/use-catalog'
-import { useData } from '@/hooks/use-data'
 import { agentLabel, agentModes, dangerMode, modeHint, type Agent } from '@/lib/agents'
 import type { Catalog, ChatChoice, ChatPrefs } from '@/lib/api'
-import { optionName } from '@/lib/models'
+import { modelName, optionName, sameModel } from '@/lib/models'
 import { EFFORT_BY_MODEL, newChatSettings, saveDefaults, useChatPrefs, type Settings } from '@/lib/prefs'
 import { cn } from '@/lib/utils'
 import { Field } from '@/views/settings-rc'
 
-// 设置页的「对话」一页：新对话一开始用什么模型 / effort / 权限模式，按 CLI 各设各的。
+// 设置页的「对话」一页：新对话一开始用什么模型 / effort / 权限模式（只有 claude 有网页对话，codex / grok 只开终端）。
 // 每一项都可以选「和上次一致」—— 跟着上次在输入框里选的走。都存在 VPS 上（见 ../../prefs.go），手机和电脑共用。
 
 const LAST = '__last__' // Select 的选项值不能是空串，「和上次一致」用它代替
 const CLAUDE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max']
 
 export function ChatSettings() {
-  const { agents } = useData()
   const prefs = useChatPrefs()
   return (
     <>
       <p className="text-sm text-muted-foreground">
         新对话一开始用什么。每一项都可以选「和上次一致」：跟着上次在输入框里选的走。开始以后在输入框下面照样能换。
       </p>
-      {agents.map((a) => (
-        <AgentDefaults key={a} agent={a} prefs={prefs?.[a]} loaded={!!prefs} />
-      ))}
+      <AgentDefaults agent="claude" prefs={prefs?.claude} loaded={!!prefs} />
     </>
   )
 }
@@ -131,14 +127,17 @@ function Option({ value, title, hint, danger }: { value: string; title: ReactNod
 const lastLabel = (v: string) => `和上次一致 · ${v}`
 
 // 模型选项的值 → 具体的模型名（default 也写成具体是哪个）；目录还没到先写原样
+// 「上次用的」是全名（claude-opus-5-5[1m]，会话里实际用上的）时直接按全名拼成 Opus 5.5 (1M)
 function modelLabel(catalog: Catalog | undefined, value: string) {
   const m = catalog?.models?.find((x) => x.value === value)
-  return m ? optionName(m) : catalog || value !== 'default' ? value : '…'
+  if (m) return optionName(m)
+  if (value.startsWith('claude-')) return modelName(value, catalog)
+  return catalog || value !== 'default' ? value : '…'
 }
 
 // 这套设置实际是哪一档 effort：选了就是选的（模型不支持就没有），没选是模型自己的那一档
 function effortOf(catalog: Catalog | undefined, s: Settings) {
-  const m = catalog?.models?.find((x) => x.value === s.model)
+  const m = catalog?.models?.find((x) => x.value === s.model) ?? catalog?.models?.find((x) => !!x.resolvedModel && s.model.startsWith('claude-') && sameModel(x.resolvedModel, s.model))
   if (catalog?.models && !m?.supportedEffortLevels?.length) return ''
   return effectiveEffort(catalog, s) || m?.defaultEffort || ''
 }

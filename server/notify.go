@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,18 +17,19 @@ import (
 	"time"
 )
 
-// 通知：对话完成了、等你回答（批准工具、回答提问、审批计划）、出错了。由服务端发，所以页面关着、手机锁屏也能收到。
+// 通知：Claude（网页对话 / 终端，都跑在 tmux 里）做完了、等你回答（批准工具、回答提问、审批计划）、出错了。事件来自 rcweb 起 claude 时
+// 注入的 hooks（见 hooks.go、agent_status.go）。由服务端发，所以页面关着、手机锁屏也能收到。
 // 三条路，配了哪条走哪条：
 //   - Web Push：浏览器里订阅（见 webpush.go）。要 https 或 localhost，iPhone 还要先把网页加到主屏幕
 //   - ntfy：手机装 ntfy App 订阅一个主题，这里填主题地址。http 打开的 rcweb 也能用
 //   - Bark：iPhone 装 Bark，这里填它给的推送地址
-// 有人正开着这个对话的页面（在前台）就不发（见 Chat.noticeLocked）。设置存在 settings.json 的 notify 下。
+// 有人正开着这个对话 / 终端的页面（在前台）就不发（见 statusStore.watch）。设置存在 settings.json 的 notify 下。
 
 type Notice struct {
 	Kind  string // done | waiting | error
 	Title string
 	Body  string
-	Chat  string // 对话 ID：点通知打开它
+	Tmux  string // tmux 会话名：点通知打开这个对话
 }
 
 var noticeKinds = []string{"done", "waiting", "error"}
@@ -49,22 +52,22 @@ func agentName(a string) string {
 	return "Claude"
 }
 
-func pendingTitle(who string, p *PermissionReq) string {
-	switch p.Tool {
+func pendingTitle(who, tool string) string {
+	switch tool {
 	case "AskUserQuestion":
 		return who + " 有问题问你"
 	case "ExitPlanMode":
 		return who + " 等你审批计划"
 	}
-	return who + " 等你批准 " + p.Tool
+	return who + " 等你批准 " + tool
 }
 
 // pendingText：通知正文里写它要干什么（命令、文件、问题）
-func pendingText(p *PermissionReq) string {
+func pendingText(tool string, input json.RawMessage) string {
 	var in map[string]any
-	_ = json.Unmarshal(p.Input, &in)
+	_ = json.Unmarshal(input, &in)
 	str := func(k string) string { s, _ := in[k].(string); return s }
-	switch p.Tool {
+	switch tool {
 	case "AskUserQuestion":
 		if qs, ok := in["questions"].([]any); ok && len(qs) > 0 {
 			if q, ok := qs[0].(map[string]any); ok {
@@ -80,7 +83,7 @@ func pendingText(p *PermissionReq) string {
 			return oneLine(s, 160)
 		}
 	}
-	return oneLine(p.Description, 160)
+	return ""
 }
 
 // notify 按设置把一条通知发到各条路上
@@ -103,9 +106,12 @@ func (s *Server) notifyConfig() NotifyConfig {
 
 // sendNotice 同时发给所有订阅的浏览器和配了的 App；only 非空就只发这一条路（设置页的「试一下」）
 func (s *Server) sendNotice(n Notice, cfg NotifyConfig, only string) []error {
-	path := "/"
-	if n.Chat != "" {
-		path = "/#/c/" + n.Chat
+	path, topic := "/", ""
+	if n.Tmux != "" {
+		path = "/#/c/" + url.PathEscape(n.Tmux) // 挂着 hooks 的都是 claude，打开它的网页对话（那里能切到终端）
+		// Topic 头只能是 32 个以内的 URL 安全字符，tmux 名里可能有中文
+		sum := sha256.Sum256([]byte(n.Tmux))
+		topic = hex.EncodeToString(sum[:])[:32]
 	}
 	var (
 		mu   sync.Mutex
@@ -124,14 +130,14 @@ func (s *Server) sendNotice(n Notice, cfg NotifyConfig, only string) []error {
 		}()
 	}
 	if only == "" || strings.HasPrefix(only, "https://") {
-		payload, _ := json.Marshal(map[string]string{"title": n.Title, "body": n.Body, "tag": "rcweb-" + n.Chat, "url": path, "kind": n.Kind})
+		payload, _ := json.Marshal(map[string]string{"title": n.Title, "body": n.Body, "tag": "rcweb-" + n.Tmux, "url": path, "kind": n.Kind})
 		urgency := "high"
 		if n.Kind == "done" {
 			urgency = "normal"
 		}
 		for _, sub := range s.push.list() {
 			if only == "" || only == sub.Endpoint {
-				send("浏览器推送", func() error { return s.push.send(sub, payload, urgency, n.Chat) })
+				send("浏览器推送", func() error { return s.push.send(sub, payload, urgency, topic) })
 			}
 		}
 	}
@@ -263,7 +269,7 @@ func (s *Server) handleNotifyTest(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "服务器上没有这个浏览器的订阅，关掉再打开试试")
 		return
 	}
-	n := Notice{Kind: "waiting", Title: "rcweb 通知试一下", Body: "对话完成、等你回答、出错时会这样提醒你"}
+	n := Notice{Kind: "waiting", Title: "rcweb 通知试一下", Body: "终端里的 Claude 做完了、等你回答、出错时会这样提醒你"}
 	if errs := s.sendNotice(n, s.notifyConfig(), body.Channel); len(errs) > 0 {
 		writeErr(w, http.StatusBadGateway, errs[0].Error())
 		return

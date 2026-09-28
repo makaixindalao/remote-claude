@@ -1,26 +1,123 @@
-import { useState } from 'react'
-import { RotateCcwIcon } from 'lucide-react'
+import { useEffect, useRef, useState } from 'react'
+import { toast } from 'sonner'
+import { MessageSquareIcon, PaperclipIcon, RotateCcwIcon } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { DropOverlay, useFileDrop } from '@/components/attachments'
 import { PageHeader } from '@/components/page-header'
-import { TerminalPane, termStatusLabel, type TermStatus } from '@/components/terminal-pane'
+import { StatusDot, statusLabel } from '@/components/state-dot'
+import { TerminalPane, termStatusLabel, type TerminalHandle, type TermStatus } from '@/components/terminal-pane'
+import { useData } from '@/hooks/use-data'
+import { isChat } from '@/lib/api'
+import { MAX_FILE, pastedName, uploadFile } from '@/lib/attachments'
+import { agentOf } from '@/lib/agents'
+import { statusText } from '@/lib/palette'
+import { href } from '@/lib/route'
+import { cn } from '@/lib/utils'
 
-// 整页终端：接回 scc 开的 tmux 会话（里面是 Claude TUI，所有交互命令都能用）
-export function TermView({ session, project, mode, resume }: { session: string; project?: string; mode?: string; resume?: string }) {
+// 整页终端：tmux 会话里跑着 Claude TUI（或 codex / grok / shell），所有交互命令都能用。
+// rcweb 起的 claude（挂着 hooks）同时也是网页对话，右上角「对话」切回去 —— 两边是同一个 TUI。
+// 这个页面在前台时，claude 要批准的工具在 TUI 里问，不挂到对话页上（见 ../../chat.go 的 termVisible）。
+// 文件：点回形针、粘贴截图、拖进窗口都行 —— 先传到服务器，再把服务器上的路径打进终端，
+// claude 看到图片路径会当成图片附上
+export function TermView({ session, project, mode, resume, newId }: { session: string; project?: string; mode?: string; resume?: string; newId?: string }) {
   const [status, setStatus] = useState<TermStatus>('connecting')
   const [sig, setSig] = useState(0)
+  const pane = useRef<TerminalHandle>(null)
+  const pick = useRef<HTMLInputElement>(null)
+  const { tmux } = useData()
+  const t = tmux.find((x) => x.name === session)
+  const upload = useUploadToTerminal(pane)
+  const dragging = useFileDrop(upload)
+  usePastedFiles(upload)
+
   return (
     <>
-      <PageHeader title={session} subtitle={project}>
+      <PageHeader title={t?.title || session} subtitle={[t?.title && session, project].filter(Boolean).join(' · ')}>
+        {t?.status && (
+          <Badge variant="outline" className="gap-1.5" title={t.detail}>
+            <StatusDot status={t.status} agent={agentOf(t.agent)} />
+            <span className={cn('hidden sm:inline', statusText[t.status])}>{statusLabel[t.status]}</span>
+          </Badge>
+        )}
         <Badge variant="outline" className="gap-1.5">
           <span className={`size-2 rounded-full ${status === 'open' ? 'bg-emerald-500' : status === 'connecting' || status === 'retrying' ? 'animate-pulse bg-amber-500' : 'bg-muted-foreground/40'}`} />
           {termStatusLabel[status]}
         </Badge>
-        <Button size="sm" variant="outline" onClick={() => setSig((n) => n + 1)}>
+        {t && isChat(t) && (
+          <Button size="sm" asChild>
+            <a href={href.chat(session)} aria-label="切到对话">
+              <MessageSquareIcon /> <span className="hidden sm:inline">对话</span>
+            </a>
+          </Button>
+        )}
+        <Button size="sm" variant="outline" onClick={() => pick.current?.click()} aria-label="上传文件">
+          <PaperclipIcon /> <span className="hidden sm:inline">上传</span>
+        </Button>
+        <input
+          ref={pick}
+          type="file"
+          multiple
+          hidden
+          onChange={(e) => {
+            const files = Array.from(e.target.files ?? [])
+            e.target.value = '' // 同一个文件再选一次也要触发
+            if (files.length) upload(files)
+          }}
+        />
+        <Button size="sm" variant="outline" onClick={() => setSig((n) => n + 1)} aria-label="重新连接">
           <RotateCcwIcon /> <span className="hidden sm:inline">重新连接</span>
         </Button>
       </PageHeader>
-      <TerminalPane session={session} project={project} mode={mode} resume={resume} follow="dark" reconnectSignal={sig} onStatus={setStatus} />
+      <TerminalPane ref={pane} session={session} project={project} mode={mode} resume={resume} newId={newId} follow="dark" reconnectSignal={sig} onStatus={setStatus} />
+      {dragging && <DropOverlay title="松开，传到服务器" hint="传完把文件在服务器上的路径打进终端；图片 Claude 会直接看" />}
     </>
   )
+}
+
+// 路径打进终端前转义：空格、引号这类前面加反斜杠，和把文件拖进本地终端时一样
+const shellEscape = (p: string) => p.replace(/[^\w./\-\u0080-￿]/g, '\\$&')
+
+function useUploadToTerminal(pane: React.RefObject<TerminalHandle | null>) {
+  return async (files: File[]) => {
+    const tooBig = files.filter((f) => f.size > MAX_FILE)
+    if (tooBig.length) toast.error(`${tooBig.map((f) => f.name).join('、')} 超过 100MB，传不了`)
+    const todo = files.filter((f) => f.size <= MAX_FILE)
+    if (!todo.length) return
+    const id = toast.loading(`正在上传 ${todo.length} 个文件…`)
+    const paths: string[] = []
+    try {
+      for (const [i, f] of todo.entries()) {
+        const up = await uploadFile(pastedName(f), (p) =>
+          toast.loading(`正在上传 ${todo.length > 1 ? `${i + 1}/${todo.length} ` : ''}${f.name} · ${Math.round(p * 100)}%`, { id }),
+        )
+        paths.push(up.path)
+      }
+    } catch (e) {
+      toast.error((e as Error).message, { id })
+      if (!paths.length) return
+    }
+    const text = paths.map(shellEscape).join(' ') + ' '
+    if (pane.current?.paste(text)) toast.success(paths.length > 1 ? `传好了 ${paths.length} 个文件，路径已经打进终端` : '传好了，路径已经打进终端', { id })
+    else toast.info(`传好了，但终端没连着。路径：${paths.join(' ')}`, { id, duration: 15_000 })
+  }
+}
+
+// 粘贴：剪贴板里有文件（截图、复制的文件）就上传；纯文字照常交给终端。
+// 从网页复制的富文本常常顺带一张图，有正经文字的时候当文字粘
+function usePastedFiles(upload: (files: File[]) => void) {
+  const cb = useRef(upload)
+  cb.current = upload
+  useEffect(() => {
+    const onPaste = (e: ClipboardEvent) => {
+      const dt = e.clipboardData
+      if (!dt?.files.length) return
+      if (dt.types.includes('text/html') && dt.getData('text/plain').trim()) return
+      e.preventDefault()
+      e.stopPropagation()
+      cb.current(Array.from(dt.files))
+    }
+    document.addEventListener('paste', onPaste, true) // 抢在 xterm 之前
+    return () => document.removeEventListener('paste', onPaste, true)
+  }, [])
 }

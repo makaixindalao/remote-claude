@@ -20,12 +20,13 @@ import {
 import { Field } from '@/views/settings-rc'
 
 // 设置页的「通知」一页：这个浏览器收不收（Web Push），推到手机 App（ntfy / Bark），以及哪些事要通知。
-// 后两样存在 VPS 上（见 ../../notify.go），所有浏览器共用；浏览器订阅记在服务器上，开关状态记在这个浏览器里
+// 后两样存在 VPS 上（见 ../../notify.go），所有浏览器共用；浏览器订阅记在服务器上，开关状态记在这个浏览器里。
+// 通知的来源是 rcweb 在终端里起的 claude（用 hooks 报状态，见 ../../agent_status.go）
 
 const KINDS: [NoticeKind, string, string][] = [
-  ['done', '完成', '这一轮做完了（后台命令、子代理也都跑完了）'],
+  ['done', '完成', '这一轮做完了'],
   ['waiting', '等你回答', '要你批准命令、回答问题、审批计划'],
-  ['error', '出错', '这一轮出错，或者 CLI 进程异常退出'],
+  ['error', '出错', '这一轮因为 API 出错停下了'],
 ]
 
 export function NotifySettings() {
@@ -64,7 +65,7 @@ export function NotifySettings() {
         <AppPush config={info.config} onSave={save} />
       </Section>
 
-      <Section title="通知哪些" desc="上面几条路都按这个来。有人正开着那个对话的页面（在前台）时不发">
+      <Section title="通知哪些" desc="上面几条路都按这个来。只有「新对话」开的、终端里跑的 Claude 会报；有人正开着那个终端页（在前台）时不发">
         <div className="divide-y rounded-lg border">
           {KINDS.map(([k, label, hint]) => (
             <SwitchRow
@@ -132,7 +133,7 @@ function BrowserNotify({ subscriptions, onChange }: { subscriptions: number; onC
             ? `已订阅推送：页面关了、手机锁屏也能收到。现在一共 ${subscriptions} 个浏览器订阅了。`
             : mode === 'local'
               ? '这个浏览器订阅不了推送，只在页面开着（在后台标签页里也行）时提醒。'
-              : '打开后，对话完成、等你回答、出错时发系统通知。手机上的 Chrome 可以直接开；iPhone 要先把网页加到主屏幕。')}
+              : '打开后，终端里的 Claude 做完了、等你回答、出错时发系统通知。手机上的 Chrome 可以直接开；iPhone 要先把网页加到主屏幕。')}
       </p>
     </div>
   )
@@ -191,7 +192,7 @@ function AppPush({ config, onSave }: { config: NotifyConfig; onSave: (c: NotifyC
           {busy === 'save' && <Loader2Icon className="animate-spin" />} 保存
         </Button>
         <span className="text-xs text-muted-foreground">
-          通知里带着对话标题和几句内容，会经过 ntfy / Bark 的服务器。点通知打开 {config.publicUrl || location.origin}
+          通知里带着会话的第一句话和几句内容，会经过 ntfy / Bark 的服务器。点通知打开 {config.publicUrl || location.origin}
         </span>
       </div>
     </div>

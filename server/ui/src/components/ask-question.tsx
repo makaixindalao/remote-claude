@@ -7,9 +7,10 @@ import type { ToolDetails } from '@/lib/tool-details'
 import { cn } from '@/lib/utils'
 
 // AskUserQuestion（codex 的 request_user_input 也翻成它）：
-//   - QuestionForm：等你回答时的选项按钮。单选点一下就选中，多选可勾多个；最后一行「其他」自己写。
-//     卡片有焦点时按 1–9 选当前这题的选项，Enter 提交
-//   - AskedQuestion：会话记录里的这次提问，同样的选项按钮（只读），标出当时选了哪个
+//   - QuestionForm：等你回答时的卡片。和 TUI 一样一次一题，上面一排是题目的小标签（选好了就写上选了什么，顺便当回顾），
+//     选项是一张紧凑的列表：单选点一下就选中并跳到下一题，多选可勾多个，最后一行「其他」自己写。
+//     只有一题、而且是单选时，点一下就答了（TUI 里也是这样）。卡片有焦点时 1–9 选、←/→ 换题、Enter 下一题 / 提交
+//   - AskedQuestion：会话记录里的这次提问，收成一行「标签：答案」，点开看每题选了什么、没选什么
 // 答案格式跟 CLI 的约定走：answers[问题原文] = 选中的 label，多选用 ", " 连起来，「其他」的自填文本也放进去
 
 export type AskOption = { label: string; description?: string; preview?: string }
@@ -18,73 +19,8 @@ export type AskQuestion = { question: string; header?: string; multiSelect?: boo
 export const questionsOf = (input?: Record<string, unknown>): AskQuestion[] =>
   (Array.isArray(input?.questions) ? input.questions : []).filter((q): q is AskQuestion => typeof q?.question === 'string')
 
-// ---- 选项：两边共用，照 claude 网页的样子做成一颗颗圆润的「鹅卵石」 ----
-// 没选的是暖沙色，选中的是实心橙色；只有标题的选项是胶囊形，带说明的圆角大一点的卵石形
-
-function OptionPebble({
-  index,
-  option,
-  selected,
-  multi,
-  readOnly,
-  onClick,
-}: {
-  index: number
-  option: AskOption
-  selected: boolean
-  multi?: boolean
-  readOnly?: boolean
-  onClick?: () => void
-}) {
-  // 模型有时把 label 原样抄一遍当说明，那就不显示了
-  const desc = !!option.description && option.description.trim() !== option.label.trim()
-  return (
-    <button
-      type="button"
-      role={multi ? 'checkbox' : 'radio'}
-      aria-checked={selected}
-      aria-disabled={readOnly}
-      tabIndex={readOnly ? -1 : undefined}
-      onClick={readOnly ? undefined : onClick}
-      className={cn(
-        'inline-flex max-w-full gap-2 text-left text-sm ring-1 transition-all duration-150 ring-inset',
-        desc ? 'items-start rounded-[1.35rem] py-2 pr-4 pl-2' : 'items-center rounded-full py-1.5 pr-4 pl-1.5',
-        selected ? 'bg-primary text-primary-foreground shadow-sm ring-primary' : 'bg-secondary text-secondary-foreground ring-border/70',
-        !readOnly && !selected && 'hover:bg-primary/10 hover:ring-primary/45',
-        !readOnly && 'active:scale-[0.97] focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none',
-        readOnly && 'cursor-default',
-        readOnly && !selected && 'opacity-50',
-      )}
-    >
-      <span
-        className={cn(
-          'flex size-5 shrink-0 items-center justify-center font-mono text-2xs tabular-nums',
-          desc && 'mt-px',
-          multi ? 'rounded-[6px]' : 'rounded-full',
-          selected ? 'bg-primary-foreground/25' : 'bg-background/80 text-muted-foreground',
-        )}
-      >
-        {selected ? <CheckIcon className="size-3.5" strokeWidth={3} /> : index + 1}
-      </span>
-      <span className="grid min-w-0 gap-0.5">
-        <span className={cn('break-words', selected && 'font-medium')}>{option.label}</span>
-        {desc && (
-          <span className={cn('text-xs break-words', selected ? 'text-primary-foreground/80' : 'text-muted-foreground')}>{option.description}</span>
-        )}
-      </span>
-    </button>
-  )
-}
-
-function QuestionHead({ q, index, total }: { q: AskQuestion; index: number; total: number }) {
-  return (
-    <div className="flex items-start gap-2 text-sm font-medium">
-      {total > 1 && <span className="mt-px shrink-0 font-mono text-xs text-muted-foreground tabular-nums">{index + 1}.</span>}
-      {q.header && <span className="shrink-0 rounded-full bg-primary/12 px-2 py-px text-xs font-medium text-primary">{q.header}</span>}
-      <span className="min-w-0 break-words">{q.question}</span>
-    </div>
-  )
-}
+// 模型有时把 label 原样抄一遍当说明，那就不显示了
+const descOf = (o: AskOption) => (o.description && o.description.trim() !== o.label.trim() ? o.description : '')
 
 // 单选时选项可以带 preview（界面草图、代码片段），选中哪个就在下面显示哪个的
 function Preview({ q, picked }: { q: AskQuestion; picked: string[] }) {
@@ -93,146 +29,238 @@ function Preview({ q, picked }: { q: AskQuestion; picked: string[] }) {
   return <pre className="max-h-64 overflow-auto rounded-md border bg-muted/40 p-2.5 font-mono text-xs leading-relaxed whitespace-pre">{p}</pre>
 }
 
+// 选项前面的圆 / 方框：单选是圆点，多选是勾
+function Mark({ multi, on }: { multi?: boolean; on: boolean }) {
+  return (
+    <span
+      aria-hidden
+      className={cn(
+        'mt-0.5 flex size-4 shrink-0 items-center justify-center border transition-colors duration-150',
+        multi ? 'rounded-[5px]' : 'rounded-full',
+        on ? 'border-primary bg-primary text-primary-foreground' : 'border-muted-foreground/45 bg-background',
+      )}
+    >
+      {on && (multi ? <CheckIcon className="size-3" strokeWidth={3} /> : <span className="size-1.5 rounded-full bg-current" />)}
+    </span>
+  )
+}
+
 // ---- 等你回答 ----
 
 export function QuestionForm({
   questions,
+  who,
   busy,
   onSubmit,
   onSkip,
 }: {
   questions: AskQuestion[]
+  who: string
   busy?: boolean
   onSubmit: (answers: Record<string, string>) => void
   onSkip: () => void
 }) {
   const [picked, setPicked] = useState<Record<number, string[]>>({})
   const [other, setOther] = useState<Record<number, string>>({})
-  const [active, setActive] = useState(0) // 数字键作用在哪一题
+  const [cur, setCur] = useState(0)
   const root = useRef<HTMLDivElement>(null)
+  const otherRef = useRef<HTMLInputElement>(null)
+  const total = questions.length
+  const q = questions[cur]
+  const opts = q?.options ?? []
+  const multi = !!q?.multiSelect
+  // 只有一题的单选：点一下就答了，不用再按提交
+  const instant = total === 1 && !multi
 
-  const answered = (qi: number) => (picked[qi]?.length ?? 0) > 0 || !!other[qi]?.trim()
+  const partsOf = (qi: number) => {
+    const parts = [...(picked[qi] ?? [])]
+    const o = other[qi]?.trim()
+    if (o) parts.push(o)
+    return parts
+  }
+  const answered = (qi: number) => partsOf(qi).length > 0
   const done = questions.filter((_, i) => answered(i)).length
 
-  function pick(qi: number, label: string) {
-    const multi = questions[qi]?.multiSelect
-    setActive(qi)
-    setPicked((p) => {
-      const cur = p[qi] ?? []
-      if (!multi) return { ...p, [qi]: cur[0] === label ? [] : [label] }
-      return { ...p, [qi]: cur.includes(label) ? cur.filter((l) => l !== label) : [...cur, label] }
-    })
-    // 单选：选了选项就不用「其他」了
-    if (!multi) setOther((o) => ({ ...o, [qi]: '' }))
-    // 单选题选完自动跳到下一题，数字键接着用
-    if (!multi && qi + 1 < questions.length) setActive(qi + 1)
-  }
-
-  function typeOther(qi: number, v: string) {
-    setActive(qi)
-    setOther((o) => ({ ...o, [qi]: v }))
-    if (!questions[qi]?.multiSelect && v.trim()) setPicked((p) => ({ ...p, [qi]: [] }))
-  }
-
-  function submit() {
-    if (busy || !done) return
+  function answersWith(over?: Record<number, string[]>) {
     const answers: Record<string, string> = {}
-    questions.forEach((q, i) => {
-      const parts = [...(picked[i] ?? [])]
-      const o = other[i]?.trim()
-      if (o) parts.push(o)
-      if (parts.length) answers[q.question] = parts.join(', ')
+    questions.forEach((qq, i) => {
+      const parts = over?.[i] ?? partsOf(i)
+      if (parts.length) answers[qq.question] = parts.join(', ')
     })
+    return answers
+  }
+
+  function submit(over?: Record<number, string[]>) {
+    if (busy) return
+    const answers = answersWith(over)
+    if (!Object.keys(answers).length) return
     onSubmit(answers)
   }
 
+  function go(i: number) {
+    setCur(Math.max(0, Math.min(total - 1, i)))
+    root.current?.focus({ preventScroll: true })
+  }
+
+  function pick(label: string) {
+    if (busy) return
+    if (multi) {
+      setPicked((p) => {
+        const c = p[cur] ?? []
+        return { ...p, [cur]: c.includes(label) ? c.filter((l) => l !== label) : [...c, label] }
+      })
+      return
+    }
+    setOther((o) => ({ ...o, [cur]: '' }))
+    setPicked((p) => ({ ...p, [cur]: [label] }))
+    if (instant) submit({ 0: [label] })
+    else if (cur + 1 < total) setTimeout(() => go(cur + 1), 160) // 看得见选中了再翻页
+  }
+
+  function typeOther(v: string) {
+    setOther((o) => ({ ...o, [cur]: v }))
+    if (!multi && v.trim()) setPicked((p) => ({ ...p, [cur]: [] }))
+  }
+
+  const last = cur === total - 1
+  const next = () => (last ? submit() : go(cur + 1))
+
   function onKeyDown(e: KeyboardEvent<HTMLDivElement>) {
-    if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) {
-      if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+    if (e.nativeEvent.isComposing) return
+    if (e.target instanceof HTMLInputElement) {
+      if (e.key === 'Enter') {
         e.preventDefault()
-        submit()
+        if (other[cur]?.trim()) next()
       }
       return
     }
     if (e.metaKey || e.ctrlKey || e.altKey) return
     const n = Number(e.key)
-    const opts = questions[active]?.options ?? []
     if (n >= 1 && n <= opts.length) {
       e.preventDefault()
-      pick(active, opts[n - 1].label)
-    } else if (e.key === 'Enter') {
+      pick(opts[n - 1].label)
+    } else if (e.key === 'ArrowRight' && total > 1) {
       e.preventDefault()
-      submit()
+      go(cur + 1)
+    } else if (e.key === 'ArrowLeft' && total > 1) {
+      e.preventDefault()
+      go(cur - 1)
+    } else if (e.key === 'Enter' && answered(cur)) {
+      e.preventDefault()
+      next()
     }
   }
 
   // 出现的时候如果没在打字（焦点在空白处，或者输入框是空的），就把焦点拿过来，直接按数字就能选
   useEffect(() => {
     const a = document.activeElement
-    const idle = !a || a === document.body || (a instanceof HTMLTextAreaElement && !a.value)
-    if (idle) root.current?.focus({ preventScroll: true })
+    if (!a || a === document.body || (a instanceof HTMLTextAreaElement && !a.value)) root.current?.focus({ preventScroll: true })
   }, [])
 
+  if (!q) return null
+  const kbdHint = Math.min(9, opts.length)
   return (
-    <div ref={root} tabIndex={-1} onKeyDown={onKeyDown} className="space-y-4 outline-none">
-      {questions.map((q, qi) => (
-        <div
-          key={qi}
-          role={q.multiSelect ? 'group' : 'radiogroup'}
-          aria-label={q.question}
-          onFocusCapture={() => setActive(qi)}
-          // 多个问题时左边一道竖线标出数字键现在作用在哪题
-          className={cn(
-            'space-y-2',
-            questions.length > 1 && 'border-l-2 pl-3',
-            questions.length > 1 && (active === qi ? 'border-primary/60' : 'border-transparent'),
-          )}
-        >
-          <QuestionHead q={q} index={qi} total={questions.length} />
-          <div className="flex flex-wrap gap-2">
-            {q.options?.map((o, oi) => (
-              <OptionPebble
-                key={o.label}
-                index={oi}
-                option={o}
-                multi={q.multiSelect}
-                selected={(picked[qi] ?? []).includes(o.label)}
-                onClick={() => pick(qi, o.label)}
-              />
-            ))}
-            <label
-              className={cn(
-                'flex min-w-60 flex-1 items-center gap-2 rounded-full py-1.5 pr-4 pl-3 text-sm ring-1 transition-colors ring-inset focus-within:ring-primary/60',
-                other[qi]?.trim() ? 'bg-primary/10 ring-primary/60' : 'bg-secondary/50 ring-border/70',
-              )}
-            >
-              <PenLineIcon className="size-4 shrink-0 text-muted-foreground" />
-              <input
-                value={other[qi] ?? ''}
-                onChange={(e) => typeOther(qi, e.target.value)}
-                placeholder={q.multiSelect ? '其他（可以和上面的一起选）' : '其他：自己写…'}
-                className="h-6 min-w-0 flex-1 bg-transparent outline-none placeholder:text-muted-foreground"
-              />
-            </label>
+    <div ref={root} tabIndex={-1} onKeyDown={onKeyDown} className="space-y-3 outline-none" aria-busy={busy}>
+      <div className="flex min-w-0 items-center gap-2">
+        <MessageCircleQuestionIcon className="size-4 shrink-0 text-primary" />
+        {total > 1 ? (
+          <div role="tablist" aria-label="问题" className="flex min-w-0 flex-1 gap-1 overflow-x-auto [scrollbar-width:none]">
+            {questions.map((qq, i) => {
+              const ans = partsOf(i)
+              return (
+                <button
+                  key={i}
+                  type="button"
+                  role="tab"
+                  aria-selected={i === cur}
+                  onClick={() => go(i)}
+                  className={cn(
+                    'flex max-w-56 shrink-0 items-center gap-1 rounded-md px-2 py-0.5 text-xs transition-colors',
+                    i === cur ? 'bg-primary/12 font-medium text-primary' : 'text-muted-foreground hover:bg-muted hover:text-foreground',
+                  )}
+                >
+                  {ans.length > 0 && <CheckIcon className="size-3 shrink-0" strokeWidth={2.5} />}
+                  <span className="truncate">
+                    {qq.header || `第 ${i + 1} 题`}
+                    {ans.length > 0 && <span className={cn('font-normal', i === cur ? 'text-primary/75' : 'text-muted-foreground/80')}> · {ans.join('、')}</span>}
+                  </span>
+                </button>
+              )
+            })}
           </div>
-          <Preview q={q} picked={picked[qi] ?? []} />
-        </div>
-      ))}
-      <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
-        <span className="mr-auto text-xs text-muted-foreground">
-          {questions.length > 1 && `已答 ${done}/${questions.length}`}
-          {/* 分隔点跟着键盘提示一起藏，手机上别剩个孤零零的「·」 */}
-          <span className="hidden sm:inline">
-            {questions.length > 1 && ' · '}按 1–{Math.min(9, Math.max(1, ...questions.map((q) => q.options?.length ?? 0)))} 选择，Enter 提交
+        ) : (
+          <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">
+            {who} 问你{q.header && <span className="font-medium text-primary"> · {q.header}</span>}
+            {multi && ' · 可多选'}
           </span>
-        </span>
-        <Button variant="ghost" size="sm" className="rounded-full" disabled={busy} onClick={onSkip}>
+        )}
+        <Button variant="ghost" size="sm" className="h-7 shrink-0 px-2 text-muted-foreground" disabled={busy} onClick={onSkip}>
           跳过
         </Button>
-        <Button size="sm" className="rounded-full px-4" disabled={busy || !done} onClick={submit}>
-          {done < questions.length && done > 0 ? `提交（${questions.length - done} 题没选）` : '提交回答'}
-        </Button>
       </div>
+
+      <p className="text-[0.95rem] leading-snug font-medium text-balance break-words">
+        {q.question}
+        {total > 1 && multi && <span className="ml-1.5 text-xs font-normal text-muted-foreground">可多选</span>}
+      </p>
+
+      <div role={multi ? 'group' : 'radiogroup'} aria-label={q.question} className="divide-y overflow-hidden rounded-lg border bg-background">
+        {opts.map((o, oi) => {
+          const on = (picked[cur] ?? []).includes(o.label)
+          const desc = descOf(o)
+          return (
+            <button
+              key={o.label}
+              type="button"
+              role={multi ? 'checkbox' : 'radio'}
+              aria-checked={on}
+              disabled={busy}
+              onClick={() => pick(o.label)}
+              className={cn(
+                'flex w-full items-start gap-2.5 px-3 py-2 text-left text-sm transition-colors duration-150 focus-visible:bg-muted focus-visible:outline-none disabled:opacity-60',
+                on ? 'bg-primary/8' : 'hover:bg-muted/60',
+              )}
+            >
+              <Mark multi={multi} on={on} />
+              <span className="min-w-0 flex-1">
+                <span className={cn('block font-medium break-words', on && 'text-primary')}>{o.label}</span>
+                {desc && <span className="mt-0.5 block text-xs leading-snug break-words text-muted-foreground">{desc}</span>}
+              </span>
+              {oi < 9 && <kbd className="mt-0.5 hidden font-mono text-2xs text-muted-foreground/70 tabular-nums sm:block">{oi + 1}</kbd>}
+            </button>
+          )
+        })}
+        <label className={cn('flex items-center gap-2.5 px-3 py-2 text-sm', other[cur]?.trim() && 'bg-primary/8')}>
+          <PenLineIcon className="size-4 shrink-0 text-muted-foreground" />
+          <input
+            ref={otherRef}
+            value={other[cur] ?? ''}
+            onChange={(e) => typeOther(e.target.value)}
+            disabled={busy}
+            placeholder={multi ? '其他（可以和上面的一起选）' : '其他，自己写'}
+            className="h-6 min-w-0 flex-1 bg-transparent outline-none placeholder:text-muted-foreground"
+          />
+        </label>
+      </div>
+
+      <Preview q={q} picked={picked[cur] ?? []} />
+
+      {!(instant && !other[cur]?.trim()) && (
+        <div className="flex items-center gap-2">
+          <span className="mr-auto hidden text-xs text-muted-foreground sm:inline">
+            1–{kbdHint} 选择{total > 1 && ' · ←→ 换题'} · Enter {last ? '提交' : '下一题'}
+          </span>
+          {total > 1 && cur > 0 && (
+            <Button variant="ghost" size="sm" disabled={busy} onClick={() => go(cur - 1)}>
+              上一题
+            </Button>
+          )}
+          <Button size="sm" className="ml-auto sm:ml-0" disabled={busy || (last ? done === 0 : !answered(cur))} onClick={next}>
+            {busy && <Loader2Icon className="animate-spin" />}
+            {last ? (done < total && total > 1 ? `提交（${total - done} 题没答）` : '提交') : '下一题'}
+          </Button>
+        </div>
+      )}
     </div>
   )
 }
@@ -311,59 +339,83 @@ export function AskedQuestion({
       : { kind: 'answered', answers: parseAnswers(res.text, questions), raw: res.text }
   const [open, setOpen] = useState(defaultOpen)
 
-  const summary = outcome.kind === 'answered' ? Object.values(outcome.answers).filter(Boolean) : []
+  // 还在等你回答：下面的卡片（或者终端里的框）就是这个问题，这里不再重复一遍
+  if (outcome.kind === 'pending' && live) return null
+
+  const pairs = questions.map((q) => ({ q, ans: outcome.kind === 'answered' ? outcome.answers[q.question] : undefined }))
+  const got = pairs.filter((p) => p.ans)
   // 认不出格式（CLI 改了措辞之类）就把原文摆出来，别显示成「没选」
-  const unparsed = outcome.kind === 'answered' && summary.length === 0
+  const unparsed = outcome.kind === 'answered' && got.length === 0
 
   return (
-    <Collapsible open={open} onOpenChange={setOpen} className="rounded-xl border border-primary/25 bg-card">
+    <Collapsible open={open} onOpenChange={setOpen} className="rounded-lg border bg-card">
       <CollapsibleTrigger className="flex w-full min-w-0 items-center gap-2 px-3 py-1.5 text-left text-xs">
         <MessageCircleQuestionIcon className="size-3.5 shrink-0 text-primary" />
-        <span className="shrink-0 font-medium">{questions.length > 1 ? `问了你 ${questions.length} 个问题` : '问了你'}</span>
+        <span className="shrink-0 font-medium">{questions.length > 1 ? `问了 ${questions.length} 个问题` : '问了你'}</span>
         <span className="min-w-0 flex-1 truncate text-muted-foreground">
-          {outcome.kind === 'pending'
-            ? questions[0]?.question
-            : outcome.kind === 'skipped'
-              ? '已跳过'
-              : summary.length
-                ? summary.map((s) => `「${s}」`).join(' ')
+          {outcome.kind === 'skipped'
+            ? '没回答，跳过了'
+            : got.length
+              ? got.map(({ q, ans }, i) => (
+                  <span key={i}>
+                    {i > 0 && <span className="mx-1.5 opacity-50">·</span>}
+                    {q.header && `${q.header}：`}
+                    <span className="text-foreground">{ans}</span>
+                  </span>
+                ))
+              : outcome.kind === 'pending'
+                ? '没有收到回答'
                 : questions[0]?.question}
         </span>
-        {outcome.kind === 'pending' && live && <Loader2Icon className="size-3.5 shrink-0 animate-spin text-muted-foreground" />}
         <ChevronRightIcon className={cn('size-3.5 shrink-0 text-muted-foreground transition-transform', open && 'rotate-90')} />
       </CollapsibleTrigger>
-      <CollapsibleContent className="space-y-4 border-t px-3 py-3">
+      <CollapsibleContent className="space-y-3 border-t px-3 py-2.5">
         {questions.length === 0 && needs && !detail && (
           <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
             <Loader2Icon className="size-3 animate-spin" /> 加载中…
           </p>
         )}
-        {questions.map((q, qi) => {
-          const ans = outcome.kind === 'answered' ? outcome.answers[q.question] : undefined
+        {pairs.map(({ q, ans }, qi) => {
           const { chosen, other } = ans !== undefined ? splitAnswer(q, ans) : { chosen: [], other: '' }
+          const rest = (q.options ?? []).filter((o) => !chosen.includes(o.label))
           return (
-            <div key={qi} className="space-y-2">
-              <QuestionHead q={q} index={qi} total={questions.length} />
-              <div className="flex flex-wrap gap-2">
-                {q.options?.map((o, oi) => (
-                  <OptionPebble key={o.label} index={oi} option={o} multi={q.multiSelect} selected={chosen.includes(o.label)} readOnly />
-                ))}
-                {other && (
-                  <div className="inline-flex max-w-full items-start gap-2 rounded-[1.35rem] bg-primary py-1.5 pr-4 pl-3 text-sm text-primary-foreground shadow-sm">
-                    <PenLineIcon className="mt-0.5 size-4 shrink-0" />
-                    <span className="shrink-0 opacity-80">其他</span>
-                    <span className="min-w-0 font-medium break-words">{other}</span>
-                  </div>
-                )}
-              </div>
+            <div key={qi} className="space-y-1 text-sm">
+              <p className="text-muted-foreground">
+                {q.header && <span className="mr-1.5 font-medium text-primary">{q.header}</span>}
+                {q.question}
+              </p>
+              {chosen.length > 0 || other ? (
+                <ul className="space-y-0.5">
+                  {chosen.map((label) => {
+                    const desc = descOf(q.options?.find((o) => o.label === label) ?? { label })
+                    return (
+                      <li key={label} className="flex items-start gap-1.5">
+                        <CheckIcon className="mt-0.5 size-3.5 shrink-0 text-primary" strokeWidth={2.5} />
+                        <span className="min-w-0 break-words">
+                          <span className="font-medium">{label}</span>
+                          {desc && <span className="ml-2 text-xs text-muted-foreground">{desc}</span>}
+                        </span>
+                      </li>
+                    )
+                  })}
+                  {other && (
+                    <li className="flex items-start gap-1.5">
+                      <PenLineIcon className="mt-0.5 size-3.5 shrink-0 text-primary" />
+                      <span className="min-w-0 font-medium break-words">{other}</span>
+                    </li>
+                  )}
+                </ul>
+              ) : (
+                outcome.kind === 'answered' && !unparsed && <p className="text-xs text-muted-foreground">这题没选</p>
+              )}
+              {rest.length > 0 && (chosen.length > 0 || other) && (
+                <p className="text-xs break-words text-muted-foreground/80">没选：{rest.map((o) => o.label).join(' · ')}</p>
+              )}
               <Preview q={q} picked={chosen} />
-              {outcome.kind === 'answered' && !unparsed && ans === undefined && <p className="text-xs text-muted-foreground">这题没选</p>}
             </div>
           )
         })}
         {unparsed && <p className="text-xs break-words whitespace-pre-wrap text-muted-foreground">{outcome.raw}</p>}
-        {outcome.kind === 'skipped' && <p className="text-xs text-muted-foreground">没回答，跳过了</p>}
-        {outcome.kind === 'pending' && <p className="text-xs text-muted-foreground">{live ? '等你在下面的卡片里回答…' : '这次提问没有收到回答'}</p>}
       </CollapsibleContent>
     </Collapsible>
   )

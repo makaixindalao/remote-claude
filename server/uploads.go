@@ -1,6 +1,8 @@
 package main
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"image"
@@ -19,15 +21,14 @@ import (
 	"unicode/utf8"
 )
 
-// 附件：输入框里粘贴、拖进来、点回形针选的文件和图片。
+// 附件：对话输入框里粘贴、拖进来、点回形针选的文件和图片，终端页上传的也是这里（views/terminal.tsx）。
 //
-// 浏览器先把文件传上来（POST /api/uploads，一次一个），存成 <state>/uploads/<id>/<原文件名>，发消息时只带 id。
-// 交给 CLI 时，消息末尾附一段 <attachments> 列出每个文件在服务器上的路径，CLI 要用就自己去读；
-// 图片另外直接给模型看：claude 是消息里的 image 块（base64），codex 是 localImage，grok 不收图片（只给路径）。
-//
-// 模型看的图有限制（单张 base64 不超过 5MB；对话里图多了长边不能超过 2000）。原图太大、或者是模型不认的格式
-// （HEIC 之类）时，浏览器顺带传一份缩好的，存成 <id>.vision.<扩展名>。原图照样留着，给 CLI 的路径是原图。
-// 放 30 天后删掉。
+// 浏览器先把文件传上来（POST /api/uploads，一次一个），存成 <state>/uploads/<id>/<原文件名>。
+// 对话里发消息时只带 id，打进 TUI 的正文末尾附一段 <attachments> 列出每个文件在服务器上的路径
+// （见 withAttachments），claude 要用就自己去读，图片它会用 Read 看；终端页是直接把路径打进终端。
+// claude 起的时候带 --add-dir 这个目录（见 term.go claudeTail），不开跳过权限时也能读。
+// 页面上（对话、会话记录）按 <attachments> 那段把附件显示回来，标题要去掉它（stripAttachments）。
+// 以前的网页对话会顺带传一份缩好的图（<id>.vision.<扩展名>），记录页拿它做缩略图。放 30 天后删掉。
 
 const (
 	maxUploadBytes = 100 << 20
@@ -130,7 +131,7 @@ func visionOK(path string) (string, bool) {
 	return m, true
 }
 
-// withAttachments：给 CLI 的正文 = 用户打的字 + 附件路径。图片标上 (image)，页面据此显示成缩略图（见 ui 的 lib/attachments.ts）
+// withAttachments：打进 TUI 的正文 = 用户打的字 + 附件路径。图片标上 (image)，页面据此显示成缩略图（见 ui 的 lib/attachments.ts）
 func withAttachments(text string, ups []*Upload) string {
 	var b strings.Builder
 	if t := strings.TrimRight(text, " \t\r\n"); t != "" {
@@ -351,4 +352,10 @@ func reapUploads(dir string, ttl time.Duration) {
 		}
 		time.Sleep(6 * time.Hour)
 	}
+}
+
+func newID() string {
+	b := make([]byte, 8)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
 }

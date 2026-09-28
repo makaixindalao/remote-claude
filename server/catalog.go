@@ -14,17 +14,16 @@ import (
 
 // 目录（catalog）= claude 对 initialize 控制请求的应答：可选模型（带各自支持的 effort 档位）、
 // 这个项目下能用的斜杠命令（内置 + skills + 自定义命令，带说明）、agents。
-// codex / grok 没有这个请求，由 driver 拼成同样的形状：codex 问 model/list，grok 的模型在 initialize 应答里。
 // 每个模型另带 defaultEffort：不指定 effort 时实际用哪一档，页面上显示具体的一档而不是「默认」。
 //
-// 聊天进程起来时会自己问一遍（见各 driver 的 begin），但新对话还没开始时页面也要用到它，
-// 所以这里另起一个短命的进程去问，按 CLI + 项目目录缓存。命令表和项目里的 .claude/ 有关，所以按目录分开。
+// 网页对话里的 claude 跑在 tmux 里（见 chat.go），问不了它，所以另起一个短命的 `claude --print` 去问，
+// 按项目目录缓存。命令表和项目里的 .claude/ 有关，所以按目录分开。只有 claude 有网页对话，codex / grok 不问
 
 const catalogTTL = 10 * time.Minute
 
 type catalogCache struct {
 	mu    sync.Mutex             // 同时只起一个进程去问
-	items map[string]catalogItem // key：agent + "\x00" + 目录
+	items map[string]catalogItem // key：项目目录
 }
 
 type catalogItem struct {
@@ -32,54 +31,31 @@ type catalogItem struct {
 	raw json.RawMessage
 }
 
-func (s *Server) storeCatalog(agent, cwd string, raw json.RawMessage) json.RawMessage {
+func (s *Server) catalog(cwd string) (json.RawMessage, error) {
 	s.catalogs.mu.Lock()
 	defer s.catalogs.mu.Unlock()
-	key := agent + "\x00" + cwd
-	// 聊天进程自己的 initialize 应答里没有各模型的默认 effort（只有这里的短命进程挨个问过），沿用上一份的；
-	// 上一份也没有就不进缓存，免得 /api/catalog 拿这份缺了默认 effort 的顶十分钟
-	if old, ok := s.catalogs.items[key]; ok {
-		raw = carryDefaultEfforts(old.raw, raw)
-	}
-	if agent == agentClaude && !hasDefaultEfforts(raw) {
-		return raw
-	}
-	s.catalogs.items[key] = catalogItem{at: time.Now(), raw: raw}
-	return raw
-}
-
-func hasDefaultEfforts(raw json.RawMessage) bool {
-	_, models, _ := catalogModels(raw)
-	for _, m := range models {
-		if _, ok := m["defaultEffort"]; ok {
-			return true
-		}
-	}
-	return false
-}
-
-func (s *Server) catalog(agent, cwd string) (json.RawMessage, error) {
-	s.catalogs.mu.Lock()
-	defer s.catalogs.mu.Unlock()
-	key := agent + "\x00" + cwd
+	key := cwd
 	if it, ok := s.catalogs.items[key]; ok && time.Since(it.at) < catalogTTL {
-		return it.raw, nil
+		return s.withUserModel(it.raw), nil
 	}
-	var raw json.RawMessage
-	var err error
-	switch agent {
-	case agentCodex:
-		raw, err = fetchCodexCatalog(s.cfg.CodexBin, cwd)
-	case agentGrok:
-		raw, err = fetchGrokCatalog(s.cfg.GrokBin, cwd)
-	default:
-		raw, err = s.fetchCatalog(cwd)
-	}
+	raw, err := s.fetchCatalog(cwd)
 	if err != nil {
 		return nil, err
 	}
 	s.catalogs.items[key] = catalogItem{at: time.Now(), raw: raw}
-	return raw, nil
+	return s.withUserModel(raw), nil
+}
+
+// cachedCatalog：缓存里有就给，没有返回 nil（不起进程）
+func (s *Server) cachedCatalog(cwd string) json.RawMessage {
+	if !s.catalogs.mu.TryLock() {
+		return nil // 正有人在问，别等
+	}
+	defer s.catalogs.mu.Unlock()
+	if it, ok := s.catalogs.items[cwd]; ok && time.Since(it.at) < catalogTTL {
+		return s.withUserModel(it.raw)
+	}
+	return nil
 }
 
 func (s *Server) fetchCatalog(cwd string) (json.RawMessage, error) {
@@ -206,32 +182,6 @@ func withDefaultEfforts(raw json.RawMessage, probe func(model string) (string, b
 	return withModels(cat, models, raw)
 }
 
-// carryDefaultEfforts：next 里没有 defaultEffort 的模型，从 prev 里同名的那个抄过来
-func carryDefaultEfforts(prev, next json.RawMessage) json.RawMessage {
-	_, old, ok := catalogModels(prev)
-	if !ok {
-		return next
-	}
-	efforts := map[string]json.RawMessage{}
-	for _, m := range old {
-		if e, ok := m["defaultEffort"]; ok {
-			efforts[string(m["value"])] = e
-		}
-	}
-	cat, models, ok := catalogModels(next)
-	if !ok || len(efforts) == 0 {
-		return next
-	}
-	for _, m := range models {
-		if _, ok := m["defaultEffort"]; !ok {
-			if e, ok := efforts[string(m["value"])]; ok {
-				m["defaultEffort"] = e
-			}
-		}
-	}
-	return withModels(cat, models, next)
-}
-
 // catalogModels / withModels：拆开、装回目录里的 models，别的字段原样不动
 func catalogModels(raw json.RawMessage) (map[string]json.RawMessage, []map[string]json.RawMessage, bool) {
 	var cat map[string]json.RawMessage
@@ -254,16 +204,6 @@ func withModels(cat map[string]json.RawMessage, models []map[string]json.RawMess
 	return b
 }
 
-// catalogModel：codex / grok 拼目录时的一个模型，字段和 claude 的 initialize 应答一致
-type catalogModel struct {
-	Value         string   `json:"value"`
-	DisplayName   string   `json:"displayName"`
-	Description   string   `json:"description,omitempty"`
-	Resolved      string   `json:"resolvedModel,omitempty"`
-	Efforts       []string `json:"supportedEffortLevels"`
-	DefaultEffort string   `json:"defaultEffort,omitempty"`
-}
-
 // trimCatalog 只留页面用得上的几项，账号、遥测开关之类不往浏览器发
 func trimCatalog(raw json.RawMessage) json.RawMessage {
 	var m map[string]json.RawMessage
@@ -284,9 +224,8 @@ func trimCatalog(raw json.RawMessage) json.RawMessage {
 }
 
 func (s *Server) handleCatalog(w http.ResponseWriter, r *http.Request) {
-	agent := normAgent(r.URL.Query().Get("agent"))
-	if !validAgent(agent) {
-		writeErr(w, http.StatusBadRequest, "不认识的 agent")
+	if normAgent(r.URL.Query().Get("agent")) != agentClaude {
+		writeErr(w, http.StatusBadRequest, "只有 claude 有网页对话")
 		return
 	}
 	cwd := s.cfg.Root
@@ -300,7 +239,7 @@ func (s *Server) handleCatalog(w http.ResponseWriter, r *http.Request) {
 			cwd = path
 		}
 	}
-	raw, err := s.catalog(agent, cwd)
+	raw, err := s.catalog(cwd)
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, strings.TrimSpace(err.Error()))
 		return
@@ -310,48 +249,73 @@ func (s *Server) handleCatalog(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(raw)
 }
 
-// quickRPC 起一个短命的 JSON-RPC 进程（codex app-server / grok agent stdio），跑完 fn 就整组杀掉
-func quickRPC(name string, cmd *exec.Cmd, cwd string, version bool, fn func(*rpcConn) error) error {
-	cmd.Dir = cwd
-	cmd.Env = childEnv()
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		return err
+// withUserModel：短命的 claude --print 报的目录里没有 1M 的那一项，default 也解析成 200k 的 claude-opus-5-5；
+// 可用户在 ~/.claude/settings.json 里的默认是 opus[1m] 时，TUI 里的 default 其实是 Opus 5.5 (1M context)。
+// 照用户的默认补上那一项（全名带 [1m]，档位抄它的 200k 兄弟），default 也指过去 —— 页面上显示的、能选的都和 TUI 一致
+func (s *Server) withUserModel(raw json.RawMessage) json.RawMessage {
+	data, ok, err := readSettingKey(s.userSettingsPath(), "model")
+	var want string
+	if err != nil || !ok || json.Unmarshal(data, &want) != nil || !strings.HasSuffix(strings.ToLower(want), "[1m]") {
+		return raw
 	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return err
+	alias := strings.TrimSuffix(strings.TrimSuffix(want, "[1m]"), "[1M]")
+	cat, models, ok := catalogModels(raw)
+	if !ok {
+		return raw
 	}
-	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("启动 %s 失败: %w", name, err)
+	str := func(m map[string]json.RawMessage, k string) string {
+		var v string
+		_ = json.Unmarshal(m[k], &v)
+		return v
 	}
-	done := make(chan struct{})
-	defer func() {
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		<-done
-		_ = cmd.Wait()
-	}()
-	var wmu sync.Mutex
-	r := newRPC(name, func(v any) error {
-		b, err := json.Marshal(v)
-		if err != nil {
-			return err
+	at := -1
+	for i, m := range models {
+		if str(m, "value") == alias || str(m, "resolvedModel") == alias {
+			at = i
+			break
 		}
-		wmu.Lock()
-		defer wmu.Unlock()
-		_, err = stdin.Write(append(b, '\n'))
-		return err
-	}, done, version)
-	go func() {
-		defer close(done)
-		_ = eachLine(stdout, 16<<20, func(line []byte) bool {
-			// 这种一问一答用不着它反问什么（登录、审批），来了就回绝
-			if m := r.dispatch(line); m != nil && m.isRequest() {
-				go r.replyErr(m.ID, -32601, "rcweb 不支持 "+m.Method)
-			}
-			return true
-		})
-	}()
-	return fn(r)
+	}
+	if at < 0 {
+		return raw
+	}
+	full := str(models[at], "resolvedModel") + "[1m]"
+	for _, m := range models {
+		if str(m, "value") == full {
+			return raw // 已经有了
+		}
+	}
+	variant := map[string]json.RawMessage{}
+	for k, v := range models[at] {
+		variant[k] = v
+	}
+	name := str(models[at], "displayName")
+	variant["value"], variant["resolvedModel"], variant["displayName"] = mustJSON(full), mustJSON(full), mustJSON(name+" (1M)")
+	variant["description"] = mustJSON("1M 上下文 · 你在 settings.json 里的默认")
+	next := append(append(append([]map[string]json.RawMessage{}, models[:at+1]...), variant), models[at+1:]...)
+	for _, m := range next {
+		if str(m, "value") == "default" {
+			m["resolvedModel"] = mustJSON(full)
+		}
+	}
+	return withModels(cat, next, raw)
+}
+
+type ctrlResult struct {
+	ok   bool
+	data json.RawMessage
+}
+
+// parseApplied：get_settings 应答里实际生效的模型和 effort
+func parseApplied(raw json.RawMessage) (model, effort string, ok bool) {
+	var v struct {
+		Applied *struct {
+			Model  string `json:"model"`
+			Effort any    `json:"effort"` // 字符串，或 null（模型不支持 effort）
+		} `json:"applied"`
+	}
+	if json.Unmarshal(raw, &v) != nil || v.Applied == nil {
+		return "", "", false
+	}
+	effort, _ = v.Applied.Effort.(string)
+	return v.Applied.Model, effort, true
 }

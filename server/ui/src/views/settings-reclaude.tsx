@@ -163,7 +163,7 @@ function EnableSwitch({ info, onChange }: { info: ReclaudeInfo; onChange: (enabl
     try {
       await api('/api/reclaude/enabled', { method: 'POST', body: { enabled } })
       onChange(enabled)
-      toast.success(enabled ? '之后新开的对话和终端都用 reclaude' : '换回 claude 了，之后新开的对话和终端用 claude')
+      toast.success(enabled ? '之后新开的终端都用 reclaude' : '换回 claude 了，之后新开的终端用 claude')
     } catch (e) {
       toast.error((e as Error).message)
     } finally {
@@ -186,8 +186,8 @@ function EnableSwitch({ info, onChange }: { info: ReclaudeInfo; onChange: (enabl
             )}
           </div>
           <p id={`${id}-desc`} className="text-xs text-muted-foreground">
-            网页对话、网页终端、输入框的命令菜单里起 claude 的地方都换成 <code>reclaude</code>，参数不变。
-            只影响之后新开的，已经在跑的对话和终端不变。
+            网页终端、Remote Control 里起 claude 的地方都换成 <code>reclaude</code>，参数不变。
+            只影响之后新开的，已经在跑的终端不变。
           </p>
           {info.path && <p className="truncate font-mono text-2xs text-muted-foreground">{info.path}</p>}
         </div>
@@ -203,7 +203,7 @@ function EnableSwitch({ info, onChange }: { info: ReclaudeInfo; onChange: (enabl
       {!info.installed && (
         <Problem>
           VPS 上没找到 reclaude（按 RCWEB_RECLAUDE_BIN、PATH、~/.local/bin 的顺序找）。在 VPS 上装好后执行一次 <code>reclaude setup</code>，再回来刷新。
-          {info.enabled && '\n开关还开着：现在新开对话会失败，关掉就换回 claude。'}
+          {info.enabled && '\n开关还开着：现在新开的终端起不来 claude，关掉就换回 claude。'}
         </Problem>
       )}
     </div>

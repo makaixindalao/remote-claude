@@ -11,9 +11,11 @@ export type Route =
   | { name: 'new'; project?: string }
   | { name: 'project'; project: string }
   | { name: 'session'; project: string; id: string; agent?: string }
-  | { name: 'chat'; id: string }
-  | { name: 'term'; session: string; project?: string; mode?: string; resume?: string }
+  | { name: 'chat'; id: string } // 网页对话，id 是 tmux 会话名（../../chat.go）
+  // newId：新对话预先定好的会话 ID（claude / grok 的 --session-id，见 ../../term.go）
+  | { name: 'term'; session: string; project?: string; mode?: string; resume?: string; newId?: string }
   | { name: 'settings'; tab?: SettingsTab }
+  | { name: 'demo' } // 新的运行动画和配色，和现在的并排对比（views/demo.tsx）
 
 export function parseHash(hash: string): Route {
   const [path, query = ''] = hash.replace(/^#/, '').split('?')
@@ -33,8 +35,11 @@ export function parseHash(hash: string): Route {
       if (parts[1]) return { name: 'chat', id: parts[1] }
       break
     case 't':
-      if (parts[1]) return { name: 'term', session: parts[1], project: opt('project'), mode: opt('mode'), resume: opt('resume') }
+      if (parts[1])
+        return { name: 'term', session: parts[1], project: opt('project'), mode: opt('mode'), resume: opt('resume'), newId: opt('new') }
       break
+    case 'demo':
+      return { name: 'demo' }
     case 'settings':
       return { name: 'settings', tab: (['chat', 'notify', 'reclaude', 'rc'] as const).find((t) => t === parts[1]) ?? 'appearance' }
   }
@@ -43,16 +48,18 @@ export function parseHash(hash: string): Route {
 
 export const href = {
   home: () => '#/',
-  newChat: (project?: string) => (project ? `#/new?project=${encodeURIComponent(project)}` : '#/new'),
+  // 新对话：选项目，claude 是网页对话、codex / grok 直接开终端（views/new-chat.tsx）
+  newSession: (project?: string) => (project ? `#/new?project=${encodeURIComponent(project)}` : '#/new'),
   project: (p: string) => `#/p/${encodeURIComponent(p)}`,
   // claude 的会话不带 agent 参数，老链接照样能用
   session: (p: string, id: string, agent?: Agent) =>
     `#/s/${encodeURIComponent(p)}/${id}${agent && agent !== 'claude' ? `?agent=${agent}` : ''}`,
-  chat: (id: string) => `#/c/${id}`,
-  term: (session: string, opts: { project?: string; mode?: 'attach' | 'shell' | Agent; resume?: string } = {}) => {
+  chat: (id: string) => `#/c/${encodeURIComponent(id)}`,
+  term: (session: string, opts: { project?: string; mode?: 'attach' | 'shell' | Agent; resume?: string; new?: string } = {}) => {
     const q = new URLSearchParams(Object.entries(opts).filter((kv): kv is [string, string] => !!kv[1]))
     return `#/t/${encodeURIComponent(session)}${q.size ? `?${q}` : ''}`
   },
+  demo: () => '#/demo',
   settings: (tab?: SettingsTab) => (tab && tab !== 'appearance' ? `#/settings/${tab}` : '#/settings'),
 }
 
@@ -77,8 +84,20 @@ export function termName(path: string, sessionId?: string, agent: Agent = 'claud
   return sessionId ? `${name}-${sessionId.slice(0, 8)}` : name
 }
 
-// 对话页右侧终端面板用的 shell 会话名：sh-<目录名>
+// 会话记录页右侧终端面板用的 shell 会话名：sh-<目录名>
 export function shellName(cwd: string) {
   const base = (cwd.split('/').filter(Boolean).pop() ?? '').replace(/^\.+/, '').replace(/[.:]/g, '-')
   return base ? `sh-${base}` : 'sh'
 }
+
+// 新对话的会话 ID。页面走的是 http，没有 crypto.randomUUID（只在 https / localhost 下有），
+// 用 getRandomValues 自己拼一个 v4 UUID
+export function uuid4() {
+  const b = crypto.getRandomValues(new Uint8Array(16))
+  b[6] = (b[6] & 0x0f) | 0x40
+  b[8] = (b[8] & 0x3f) | 0x80
+  const h = [...b].map((x) => x.toString(16).padStart(2, '0')).join('')
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`
+}
+
+export const randHex = (n: number) => [...crypto.getRandomValues(new Uint8Array(Math.ceil(n / 2)))].map((x) => x.toString(16).padStart(2, '0')).join('').slice(0, n)

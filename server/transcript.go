@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"regexp"
 	"strings"
 	"unicode/utf8"
 )
@@ -32,6 +33,8 @@ type Entry struct {
 	// assistant：这条实际是哪个模型回的（API 应答里的 model）。选的是 Opus 5.5，也可能被降成 5 / 4.8 回，
 	// 页面上据此标出来。只有 claude 有；CLI 自己合成的提示（<synthetic>）不算
 	Model string `json:"model,omitempty"`
+	// user：Claude 忙的时候发的，插进了这一轮（下一次工具调用回来时它看到的），不是新起一轮。见 queue.go
+	Mid bool `json:"mid,omitempty"`
 }
 
 type record struct {
@@ -52,6 +55,9 @@ type record struct {
 	// 工具结果的结构化版本：会话文件里叫 toolUseResult，stream-json 里叫 tool_use_result
 	ToolUseResult  json.RawMessage `json:"toolUseResult"`
 	ToolUseResult2 json.RawMessage `json:"tool_use_result"`
+
+	// type=attachment：插进这一轮的消息（queued_command）、技能列表之类，只认人发的那种（见 midEntry）
+	Attachment json.RawMessage `json:"attachment"`
 
 	CustomTitle string `json:"customTitle"`
 	AITitle     string `json:"aiTitle"`
@@ -85,13 +91,19 @@ const (
 )
 
 // entryFromRecord 把一条记录转成界面用的 Entry；不该显示的（元信息、子代理内部消息）返回 nil
-func entryFromRecord(r *record) *Entry {
+func entryFromRecord(r *record) *Entry { return entryFrom(r, false) }
+
+// entryFrom：sidechain=true 是读子代理自己的会话文件（subagents/agent-*.jsonl，里面每条都标着 isSidechain）
+func entryFrom(r *record, sidechain bool) *Entry {
+	if r.Type == "attachment" && !r.IsSidechain {
+		return midEntry(r)
+	}
 	if (r.Type != "user" && r.Type != "assistant") || r.Message == nil {
 		return nil
 	}
 	// isMeta / isSynthetic：技能正文、系统注入之类；isSidechain / parent_tool_use_id：子代理（Task）内部的来回。
 	// 实时聊天的压缩摘要也是 isSynthetic，直接丢掉：compact_boundary 那边已经插了一行提示
-	if r.IsMeta || r.IsSynthetic || r.IsSidechain || (r.ParentToolUseID != nil && *r.ParentToolUseID != "") {
+	if r.IsMeta || r.IsSynthetic || (r.IsSidechain && !sidechain) || (r.ParentToolUseID != nil && *r.ParentToolUseID != "") {
 		return nil
 	}
 	if r.IsCompactSummary {
@@ -104,6 +116,9 @@ func entryFromRecord(r *record) *Entry {
 
 	var s string
 	if json.Unmarshal(r.Message.Content, &s) == nil {
+		if r.Type == "user" {
+			s = unwrapPasted(s)
+		}
 		if s != "" {
 			e.Blocks = append(e.Blocks, Block{T: "text", Text: clip(s, maxTextLen)})
 		}
@@ -113,6 +128,9 @@ func entryFromRecord(r *record) *Entry {
 			return nil
 		}
 		for _, b := range blocks {
+			if r.Type == "user" && b.Type == "text" {
+				b.Text = unwrapPasted(b.Text)
+			}
 			if nb, ok := convertBlock(b); ok {
 				e.Blocks = append(e.Blocks, nb)
 			}
@@ -299,12 +317,33 @@ func promptTitle(r *record) string {
 			}
 		}
 	}
-	text = strings.TrimSpace(stripAttachments(text))
+	text = strings.TrimSpace(stripAttachments(unwrapPasted(text)))
 	if text == "" || strings.HasPrefix(text, "<") || strings.HasPrefix(text, "Caveat:") ||
 		strings.HasPrefix(text, "[Request interrupted") {
 		return ""
 	}
 	return oneLine(text, 80)
+}
+
+// TUI 里粘贴的一大段（网页对话发的消息都是粘贴进去的，见 chat.go）在会话文件里包成
+// <pasted_content id="N">…</pasted_content id="N">，页面上、标题里只要里面的原文
+var pastedRe = regexp.MustCompile(`(?s)<pasted_content id="([0-9A-Za-z]+)">\n?(.*?)\n?</pasted_content id="([0-9A-Za-z]+)">`)
+
+func unwrapPasted(s string) string {
+	if !strings.Contains(s, "<pasted_content id=") {
+		return s
+	}
+	out := pastedRe.ReplaceAllStringFunc(s, func(m string) string {
+		g := pastedRe.FindStringSubmatch(m)
+		if g[1] != g[3] {
+			return m
+		}
+		return g[2]
+	})
+	if out == s {
+		return s
+	}
+	return strings.TrimSpace(out)
 }
 
 func oneLine(s string, n int) string {
@@ -313,4 +352,49 @@ func oneLine(s string, n int) string {
 		s = string([]rune(s)[:n]) + "…"
 	}
 	return s
+}
+
+// 一行提示（「上下文已压缩」之类），不是哪一方说的话
+func noteEntry(text, ts string) Entry {
+	return Entry{Role: "note", Blocks: []Block{{T: "text", Text: text}}, TS: ts}
+}
+
+// midEntry：Claude 忙的时候你发的、插进这一轮的那条（attachment/queued_command）。
+// 后台任务的通知（commandMode=task-notification）、别的代理 / 协调者发来的（isMeta，origin 是 peer、coordinator）不是你说的，不显示
+func midEntry(r *record) *Entry {
+	var a struct {
+		Type        string          `json:"type"`
+		Prompt      json.RawMessage `json:"prompt"`
+		CommandMode string          `json:"commandMode"`
+		IsMeta      bool            `json:"isMeta"`
+		Origin      *struct {
+			Kind string `json:"kind"`
+		} `json:"origin"`
+	}
+	if json.Unmarshal(r.Attachment, &a) != nil || a.Type != "queued_command" || a.CommandMode != "prompt" || a.IsMeta ||
+		(a.Origin != nil && a.Origin.Kind != "human") {
+		return nil
+	}
+	e := &Entry{Role: "user", TS: r.Timestamp, Mid: true}
+	var s string
+	if json.Unmarshal(a.Prompt, &s) == nil {
+		if s = unwrapPasted(s); strings.TrimSpace(s) != "" {
+			e.Blocks = append(e.Blocks, Block{T: "text", Text: clip(s, maxTextLen)})
+		}
+	} else {
+		var blocks []rawBlock // 带图的：[{text}, {image}]
+		_ = json.Unmarshal(a.Prompt, &blocks)
+		for _, b := range blocks {
+			if b.Type == "text" {
+				b.Text = unwrapPasted(b.Text)
+			}
+			if nb, ok := convertBlock(b); ok {
+				e.Blocks = append(e.Blocks, nb)
+			}
+		}
+	}
+	if len(e.Blocks) == 0 {
+		return nil
+	}
+	return e
 }

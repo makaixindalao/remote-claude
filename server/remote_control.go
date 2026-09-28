@@ -46,6 +46,11 @@ var defaultRC = RemoteControl{PermissionMode: "default", Spawn: "same-dir", Auto
 
 var rcSpawns = map[string]bool{"same-dir": true, "worktree": true, "session": true}
 
+// claude 的权限模式（--permission-mode 能接受的值）
+var permissionModes = map[string]bool{
+	"default": true, "acceptEdits": true, "plan": true, "auto": true, "dontAsk": true, "bypassPermissions": true,
+}
+
 func (s *Server) rcConfig() RemoteControl {
 	if rc := s.settings.get().RemoteControl; rc != nil {
 		return *rc
@@ -204,11 +209,12 @@ func (s *Server) rcStatus() rcStatus {
 		return st
 	}
 	target := "=" + rcSession + ":"
-	out, err := s.tmux("display-message", "-p", "-t", target, "#{pane_dead}\x1f#{pane_dead_status}\x1f#{pane_current_command}").Output()
+	// 制表符分隔，别用 \x1f 这类控制字符：tmux 3.4 会把它转义成 \037（见 tmuxSessions）
+	out, err := s.tmux("display-message", "-p", "-t", target, "#{pane_dead}\t#{pane_dead_status}\t#{pane_current_command}").Output()
 	if err != nil {
 		return st
 	}
-	f := strings.Split(strings.TrimSpace(string(out)), "\x1f")
+	f := strings.Split(strings.TrimRight(string(out), "\r\n"), "\t")
 	switch {
 	case len(f) == 3 && f[0] == "1":
 		st.State = "exited"

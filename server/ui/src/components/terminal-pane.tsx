@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useImperativeHandle, useRef, useState, type Ref } from 'react'
 import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import '@xterm/xterm/css/xterm.css'
@@ -13,10 +13,13 @@ import { cn } from '@/lib/utils'
 
 // 终端：xterm.js ↔ WebSocket ↔ PTY ↔ tmux attach（见 ../../term.go）。
 // 断线恢复交给 tmux：重连就是再 attach 一次，里面的程序一直在跑。
-// 整页终端（跑 Claude TUI）和对话页右侧的 shell 面板共用这一个。
+// 整页终端（跑 Claude TUI）和会话记录页右侧的 shell 面板共用这一个。
 // xterm 占了前端包的一大半，这个文件只许被懒加载（App.tsx、side-terminal.tsx），别在首屏静态 import。
 
 export { termStatusLabel, type TermStatus }
+
+// 给外面用的：paste 把一段文字当成用户粘贴的打进终端（上传完的文件路径），没连着返回 false
+export type TerminalHandle = { paste: (text: string) => boolean; focus: () => void }
 
 // 手机键盘上没有的键
 const KEYS: [string, string][] = [
@@ -37,15 +40,17 @@ type Props = {
   mode?: string // claude（默认）/ codex / grok / shell / attach
   project?: string
   resume?: string
+  newId?: string // 新对话预先定好的会话 ID（见 ../../term.go 的 new 参数）
   dir?: string
   statusOff?: boolean // 关掉 tmux 状态栏
   follow?: 'app' | 'dark' // 配色跟页面主题走，还是固定深色
   reconnectSignal?: number // 变一下就重连
   onStatus?: (s: TermStatus) => void
   className?: string
+  ref?: Ref<TerminalHandle>
 }
 
-export function TerminalPane({ session, mode, project, resume, dir, statusOff, follow = 'dark', reconnectSignal = 0, onStatus, className }: Props) {
+export function TerminalPane({ session, mode, project, resume, newId, dir, statusOff, follow = 'dark', reconnectSignal = 0, onStatus, className, ref }: Props) {
   const boxRef = useRef<HTMLDivElement>(null)
   const termRef = useRef<Terminal | null>(null)
   const fitRef = useRef<FitAddon | null>(null)
@@ -69,6 +74,21 @@ export function TerminalPane({ session, mode, project, resume, dir, statusOff, f
     const ws = wsRef.current
     if (ws?.readyState === WebSocket.OPEN) ws.send(typeof data === 'string' ? new TextEncoder().encode(data) : data)
   }
+
+  // term.paste 和用户按 Ctrl+V 走同一条路（括号粘贴），claude 会把图片路径认成图片
+  useImperativeHandle(
+    ref,
+    () => ({
+      paste: (text) => {
+        if (wsRef.current?.readyState !== WebSocket.OPEN || !termRef.current) return false
+        termRef.current.paste(text)
+        if (!touch) termRef.current.focus()
+        return true
+      },
+      focus: () => termRef.current?.focus(),
+    }),
+    [touch],
+  )
 
   // 终端实例：每个 tmux 会话一个
   useEffect(() => {
@@ -140,29 +160,46 @@ export function TerminalPane({ session, mode, project, resume, dir, statusOff, f
     if (reconnectSignal) setNonce((n) => n + 1)
   }, [reconnectSignal])
 
-  // 连接：首次按 mode 建 / 接会话，之后的重连一律只 attach —— 会话结束后别悄悄新建一个
+  // 连接：首次按 mode 建 / 接会话，之后的重连一律只 attach —— 会话结束后别悄悄新建一个。
+  // 新对话的会话 ID 在首次和点「新建并启动」时带上：claude 已经退出的话，服务端会改成续这个会话
   useEffect(() => {
     const term = termRef.current
     if (!term) return
     let stopped = false
     let opened = false
+    const first = firstRef.current
+    const forced = forceMode.current
     const q = new URLSearchParams({ session, cols: String(term.cols), rows: String(term.rows) })
-    q.set('mode', forceMode.current ?? (firstRef.current ? mode || 'claude' : 'attach'))
+    q.set('mode', forced ?? (first ? mode || 'claude' : 'attach'))
     forceMode.current = null
     if (project) q.set('project', project)
     if (dir) q.set('dir', dir)
     if (statusOff) q.set('status', 'off')
-    if (resume && firstRef.current) q.set('resume', resume)
+    if (resume && first) q.set('resume', resume)
+    if (newId && (first || forced)) q.set('new', newId)
     firstRef.current = false
 
     setStatus('connecting')
     const ws = new WebSocket(wsURL(`/ws/term?${q}`))
     ws.binaryType = 'arraybuffer'
     wsRef.current = ws
+    // 告诉服务端有没有人正看着这个终端（页面在前台、有焦点）：看着的时候 claude 做完了不发通知
+    let seen: boolean | undefined
+    const presence = () => {
+      if (ws.readyState !== WebSocket.OPEN) return
+      const visible = document.visibilityState === 'visible' && document.hasFocus()
+      if (visible === seen) return
+      seen = visible
+      ws.send(JSON.stringify({ type: 'presence', visible }))
+    }
+    document.addEventListener('visibilitychange', presence)
+    window.addEventListener('focus', presence)
+    window.addEventListener('blur', presence)
     ws.onopen = () => {
       opened = true
       setStatus('open')
       ws.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }))
+      presence()
       if (!touch) term.focus()
     }
     ws.onmessage = (e) => term.write(typeof e.data === 'string' ? e.data : new Uint8Array(e.data))
@@ -177,9 +214,12 @@ export function TerminalPane({ session, mode, project, resume, dir, statusOff, f
     }
     return () => {
       stopped = true
+      document.removeEventListener('visibilitychange', presence)
+      window.removeEventListener('focus', presence)
+      window.removeEventListener('blur', presence)
       ws.close()
     }
-  }, [session, nonce, mode, project, resume, dir, statusOff, touch])
+  }, [session, nonce, mode, project, resume, newId, dir, statusOff, touch])
 
   const bg = follow === 'app' ? 'bg-background' : 'bg-[#1f1e1d]'
   // 「新建」按钮起的程序：跟着进来时的 mode 走；从 tmux 列表 attach 进来的不知道原来跑的是啥，按 claude

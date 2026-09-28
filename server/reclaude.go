@@ -21,7 +21,7 @@ import (
 // reclaude：claude 的一层外壳（本地 daemon 代理流量、管账号和组织）。不认识的参数原样转给 claude，
 // 所以 `reclaude --print ...` 和 `claude --print ...` 是一回事，stdout 也一样干净（它自己的提示走 stderr）。
 //
-// 设置页能打开「用 reclaude 代替 claude」：网页对话、网页终端、命令菜单里起 claude 的地方都换成 reclaude，
+// 设置页能打开「用 reclaude 代替 claude」：网页对话、网页终端、Remote Control 里起 claude 的地方都换成 reclaude，
 // 参数不变。开关存在 $RCWEB_STATE_DIR/settings.json，只影响之后新起的进程。
 // 设置页还能看它的状态、切组织（reclaude org）、选网关（reclaude config gateway）。
 //
@@ -33,7 +33,7 @@ import (
 type Settings struct {
 	UseReclaude   bool                  `json:"useReclaude"`
 	RemoteControl *RemoteControl        `json:"remoteControl,omitempty"` // nil = 没设过，用 defaultRC（见 remote_control.go）
-	Chat          map[string]*ChatPrefs `json:"chat,omitempty"`          // 按 CLI：新对话的默认模型 / effort / 权限模式（见 prefs.go）
+	Chat          map[string]*ChatPrefs `json:"chat,omitempty"`          // 新对话的默认模型 / effort / 权限模式（见 prefs.go），键是 CLI，现在只有 claude
 	Notify        *NotifyConfig         `json:"notify,omitempty"`        // 通知发给谁、发哪些（见 notify.go）
 }
 

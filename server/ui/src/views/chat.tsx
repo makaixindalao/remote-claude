@@ -1,14 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import {
-  ArrowDownIcon,
-  EllipsisVerticalIcon,
-  Loader2Icon,
-  RotateCcwIcon,
-  SquareIcon,
-  SquareTerminalIcon,
-  TriangleAlertIcon,
-  XIcon,
-} from 'lucide-react'
+import { ArrowDownIcon, EllipsisVerticalIcon, Loader2Icon, SquareIcon, SquareTerminalIcon, TriangleAlertIcon, XIcon } from 'lucide-react'
 import { toast } from 'sonner'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
@@ -19,7 +10,10 @@ import { LoadOlder } from '@/components/load-older'
 import { NotFound } from '@/components/not-found'
 import { PageHeader } from '@/components/page-header'
 import { PermissionCard } from '@/components/permission-card'
-import { ClaudeSpinner, StatusDot, statusLabel, useBeat } from '@/components/state-dot'
+import { QueuedMessages } from '@/components/queued'
+import { Spark } from '@/components/spark'
+import { StatusDot, statusLabel, useBeat } from '@/components/state-dot'
+import { AgentsPanel } from '@/components/subagents'
 import { SidePanel, useSidePanelOpen } from '@/components/side-panel'
 import { Transcript } from '@/components/transcript'
 import { ViewToggles } from '@/components/view-toggles'
@@ -28,17 +22,20 @@ import { useLoadOlder } from '@/hooks/use-load-older'
 import { useData } from '@/hooks/use-data'
 import { useHistory } from '@/hooks/use-history'
 import { agentLabel, agentOf, defaultMode } from '@/lib/agents'
-import { api, type BgTask, type ChatInfo, type Entry } from '@/lib/api'
+import { api, type Entry } from '@/lib/api'
 import { modelName } from '@/lib/models'
+import { agentColor, statusText } from '@/lib/palette'
+import { SubagentSource } from '@/lib/subagent-source'
 import { rememberSettings, type Settings } from '@/lib/prefs'
-import { href, navigate, termName } from '@/lib/route'
+import { href, navigate } from '@/lib/route'
 import { useView } from '@/lib/view'
 import { cn } from '@/lib/utils'
 
+// 网页对话：tmux 里的 claude（见 ../../chat.go）。id 就是 tmux 会话名，右上角「终端」切到同一个 TUI
 export function ChatView({ id }: { id: string }) {
   const chat = useChat(id)
   const { refresh } = useData()
-  const { info, entries, pending, live, conn, result, stderr } = chat
+  const { info, entries, pending, live, conn, result } = chat
   const agent = agentOf(info?.agent)
   const who = agentLabel[agent]
   const history = useHistory(info?.project)
@@ -70,6 +67,19 @@ export function ChatView({ id }: { id: string }) {
     if (el && stick.current) el.scrollTop = el.scrollHeight
   }, [entries, live, pending, result])
 
+  // 代码高亮、图片、mermaid 这些是渲染完才撑高的，上面那个跟不到：内容区一变高就再贴一次底
+  const contentRef = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    const el = contentRef.current
+    if (!el) return
+    const ro = new ResizeObserver(() => {
+      const box = scrollRef.current
+      if (box && stick.current) box.scrollTop = box.scrollHeight
+    })
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [])
+
   // 快照只带了最后一页，往上翻到顶再要更早的
   const older = useLoadOlder(scrollRef, info && chat.start, chat.more, chat.loadOlder)
 
@@ -86,33 +96,14 @@ export function ChatView({ id }: { id: string }) {
   }
 
   const running = info?.state === 'running'
-  const exited = info?.state === 'exited'
+  // 等你回答，但网页上没有卡片：TUI 自己弹了框（终端页开着时来的请求、rcweb 重启前挂着的、/model 这类选择列表），得去终端里处理。
+  // 网页上有卡片时 TUI 可能也同时弹着同一个框，在这里答了它那边也就关了，不用提
+  const inTerminal = pending.length === 0 && (info?.status === 'waiting' || !!info?.dialog)
 
-  async function restart() {
-    if (!info) return
+  async function close() {
+    if (!confirm(`结束这个对话？tmux 里的 ${who} 会被关掉，会话记录还在，之后可以从项目里接着说。`)) return false
     try {
-      const c = await api<ChatInfo>('/api/chats', {
-        method: 'POST',
-        body: {
-          agent,
-          project: info.project,
-          sessionId: info.sessionId,
-          permissionMode: info.permissionMode,
-          model: info.model,
-          effort: info.effort,
-        },
-      })
-      refresh()
-      navigate(href.chat(c.id))
-    } catch (e) {
-      toast.error((e as Error).message)
-    }
-  }
-
-  async function close(ask = true) {
-    if (ask && !confirm(`结束这个对话？${agent} 进程会被停掉，会话记录还在，之后可以从项目里继续。`)) return false
-    try {
-      await api(`/api/chats/${id}`, { method: 'DELETE' })
+      await api(`/api/chats/${encodeURIComponent(id)}`, { method: 'DELETE' })
       refresh()
       return true
     } catch (e) {
@@ -121,19 +112,14 @@ export function ChatView({ id }: { id: string }) {
     }
   }
 
-  // 同一个会话不能两个进程同时写：先结束这里的，再到终端里续（claude / grok 是 --resume，codex 是 resume）
-  async function toTerminal() {
-    if (!info?.sessionId) return toast.error('还没有会话记录，先发条消息')
-    if (!confirm(`在网页终端里接着这个会话？这里的 ${agent} 进程会先结束。`)) return
-    if (await close(false))
-      navigate(href.term(termName(info.project, info.sessionId, agent), { project: info.project, mode: agent, resume: info.sessionId }))
-  }
+  // 同一个 tmux 会话、同一个 TUI，直接切过去；那边能用所有交互命令
+  const toTerminal = () => navigate(href.term(id, { mode: 'attach' }))
 
   const webCommands = useMemo<WebCommand[]>(
     () => [
-      { name: 'exit', description: `结束这个对话（停掉 ${agent} 进程，会话记录还在）`, run: () => close().then((ok) => ok && navigate(href.home())) },
+      { name: 'exit', description: `结束这个对话（关掉 tmux 里的 ${who}，会话记录还在）`, run: () => close().then((ok) => ok && navigate(href.home())) },
       { name: 'resume', description: '打开这个项目的会话列表', run: () => info && navigate(href.project(info.project)) },
-      { name: 'terminal', description: '到网页终端里接着这个会话（TUI，所有交互命令都能用）', run: toTerminal },
+      { name: 'terminal', description: '切到网页终端（同一个 TUI，所有交互命令都能用）', run: toTerminal },
     ],
     [info],
   )
@@ -155,12 +141,18 @@ export function ChatView({ id }: { id: string }) {
         <NotFound
           title="这个对话已经结束了"
           actions={
-            <Button asChild>
-              <a href={info ? href.project(info.project) : href.home()}>{info ? '去项目里找' : '回首页'}</a>
-            </Button>
+            info?.sessionId && info.project ? (
+              <Button asChild>
+                <a href={href.session(info.project, info.sessionId)}>打开会话记录，接着说</a>
+              </Button>
+            ) : (
+              <Button asChild>
+                <a href={info ? href.project(info.project) : href.home()}>{info ? '去项目里找' : '回首页'}</a>
+              </Button>
+            )
           }
         >
-          可能被结束了，或者 rcweb 重启过。会话记录还在，可以到项目里找到它继续。
+          tmux 里的 {who} 已经退出了（/exit、结束对话，或者机器重启过）。会话记录还在，打开它就能接着说。
         </NotFound>
       </>
     )
@@ -172,7 +164,9 @@ export function ChatView({ id }: { id: string }) {
       ? pending[0].tool === 'AskUserQuestion'
         ? `${who} 有问题想问你`
         : `${who} 等你批准：${pending[0].tool}`
-      : conn === 'retrying'
+      : inTerminal
+        ? `${who} 在终端里等你处理`
+        : conn === 'retrying'
         ? '连接断了，正在重连'
         : result?.ok
           ? `${who} 这一轮做完了`
@@ -186,13 +180,20 @@ export function ChatView({ id }: { id: string }) {
       >
         {info && (
           <>
-            <Badge variant="outline" className="hidden gap-1 sm:inline-flex">
-              <StatusDot status={info.status} />
+            <Badge variant="outline" className={cn('hidden gap-1 sm:inline-flex', statusText[info.status])}>
+              <StatusDot status={info.status} agent={agent} />
               {statusLabel[info.status]}
             </Badge>
+            {/* 先摆的是浏览器里缓存的上次的样子，连上服务器之前标一下 */}
+            {conn === 'connecting' && (
+              <span className="flex items-center gap-1 text-xs text-muted-foreground" role="status">
+                <Loader2Icon className="size-3 animate-spin" />
+                <span className="hidden sm:inline">同步中</span>
+              </span>
+            )}
             {/* 手机上放不下徽标，至少留个点 */}
             <span className="sm:hidden" role="img" aria-label={statusLabel[info.status]}>
-              <StatusDot status={info.status} />
+              <StatusDot status={info.status} agent={agent} />
             </span>
           </>
         )}
@@ -201,11 +202,9 @@ export function ChatView({ id }: { id: string }) {
             <SquareIcon /> 中断
           </Button>
         )}
-        {exited && (
-          <Button size="sm" onClick={restart}>
-            <RotateCcwIcon /> 重新启动
-          </Button>
-        )}
+        <Button variant="outline" size="sm" onClick={toTerminal} aria-label="切到终端" title="切到网页终端：同一个 TUI">
+          <SquareTerminalIcon /> <span className="hidden sm:inline">终端</span>
+        </Button>
         <ViewToggles />
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
@@ -220,7 +219,7 @@ export function ChatView({ id }: { id: string }) {
               </DropdownMenuItem>
             )}
             <DropdownMenuItem onClick={toTerminal}>
-              <SquareTerminalIcon /> 到终端里继续
+              <SquareTerminalIcon /> 切到终端
             </DropdownMenuItem>
             <DropdownMenuItem variant="destructive" onClick={() => close().then((ok) => ok && navigate(href.home()))}>
               <XIcon /> 结束对话
@@ -234,7 +233,7 @@ export function ChatView({ id }: { id: string }) {
         <div className={cn('flex min-w-0 flex-1 flex-col', panelOpen && 'max-md:hidden')}>
           <div className="relative min-h-0 flex-1">
             <div ref={scrollRef} onScroll={onScroll} className="h-full overflow-y-auto">
-              <div className="mx-auto flex max-w-3xl flex-col gap-3 px-4 py-5">
+              <div ref={contentRef} className="mx-auto flex max-w-3xl flex-col gap-3 px-4 py-5">
                 {conn === 'connecting' && !info && <p className="text-center text-sm text-muted-foreground">连接中…</p>}
                 <LoadOlder more={chat.more} loading={older.loading} onLoad={older.trigger} />
                 {info && entries.length === 0 && (
@@ -243,38 +242,37 @@ export function ChatView({ id }: { id: string }) {
                     <p className="mt-1">发条消息开始吧</p>
                   </div>
                 )}
-                <Transcript
-                  entries={entries}
-                  offset={chat.start}
-                  tools={chat.tools}
-                  cwd={info?.cwd}
-                  live={running}
-                  animateFrom={chat.baseline}
-                  thinkingOpen={view.thinking}
-                  toolMode={view.tools}
-                />
+                <SubagentSource.Provider value={`/api/chats/${encodeURIComponent(id)}/agent?`}>
+                  <Transcript
+                    entries={entries}
+                    offset={chat.start}
+                    tools={chat.tools}
+                    cwd={info?.cwd}
+                    live={running}
+                    animateFrom={chat.baseline}
+                    thinkingOpen={view.thinking}
+                    toolMode={view.tools}
+                  />
+                  <AgentsPanel agents={chat.agents} cwd={info?.cwd} />
+                </SubagentSource.Provider>
                 {live && (
                   <div className="animate-in text-sm leading-relaxed whitespace-pre-wrap duration-300 fade-in">
                     {live}
                     <span className="ml-0.5 inline-block h-4 w-1.5 animate-pulse rounded-[1px] bg-primary align-text-bottom" />
                   </div>
                 )}
-                {running && pending.length === 0 && <Activity activity={info?.activity ?? ''} since={turnStart(entries)} />}
-                {!running && !!info?.background?.length && <Background tasks={info.background} who={who} />}
-                {result?.ok && (
+                {running && pending.length === 0 && !inTerminal && <Activity activity={activityOf(info?.activity, entries)} since={turnStart(entries)} color={agentColor[agent]} />}
+                <QueuedMessages items={chat.queue} />
+                {result?.ok && !running && (
                   <p className="text-xs text-muted-foreground">
                     完成 · {(result.durationMs / 1000).toFixed(1)}s{result.cost > 0 && ` · $${result.cost.toFixed(4)}`}
                   </p>
                 )}
-                {exited && stderr.length > 0 && (
+                {info?.status === 'error' && !running && (
                   <Alert variant="destructive">
                     <TriangleAlertIcon />
-                    <AlertTitle>
-                      {agent} 退出了（code {info?.exitCode}）
-                    </AlertTitle>
-                    <AlertDescription>
-                      <pre className="mt-1 max-h-48 overflow-auto font-mono text-xs whitespace-pre-wrap">{stderr.slice(-20).join('\n')}</pre>
-                    </AlertDescription>
+                    <AlertTitle>这一轮出错停下了</AlertTitle>
+                    {info.detail && <AlertDescription className="break-words">{info.detail}</AlertDescription>}
                   </Alert>
                 )}
               </div>
@@ -289,6 +287,17 @@ export function ChatView({ id }: { id: string }) {
           {conn === 'retrying' && (
             <div className="flex items-center justify-center gap-2 border-t bg-amber-500/10 py-1.5 text-xs text-amber-700 dark:text-amber-300">
               <Loader2Icon className="size-3.5 animate-spin" /> 连接断了，正在重连（{who} 在服务器上照常跑）
+            </div>
+          )}
+
+          {inTerminal && (
+            <div className="flex shrink-0 flex-wrap items-center justify-center gap-x-3 gap-y-1.5 border-t bg-amber-500/10 px-4 py-2 text-sm text-amber-800 dark:text-amber-200">
+              <span className="min-w-0 text-center">
+                {who} 在终端里等你处理{info?.detail ? `：${info.detail}` : '（权限确认、提问或者选择列表）'}
+              </span>
+              <Button size="sm" variant="outline" className="shrink-0 bg-background" onClick={toTerminal}>
+                <SquareTerminalIcon /> 去终端处理
+              </Button>
             </div>
           )}
 
@@ -310,8 +319,16 @@ export function ChatView({ id }: { id: string }) {
             live={info && { resolved: info.resolvedModel, actual: info.actualModel }}
             webCommands={webCommands}
             // 有请求等你处理时先别让发消息：桌面上输入框有焦点，一按回车就误发了（TUI 里这时也打不了字）
-            disabled={conn !== 'open' || exited || pending.length > 0}
-            placeholder={pending.length > 0 ? '先处理上面的请求' : undefined}
+            disabled={conn !== 'open' || pending.length > 0 || inTerminal}
+            placeholder={
+              pending.length > 0
+                ? '先处理上面的请求'
+                : inTerminal
+                  ? '先到终端里处理掉那个对话框'
+                  : running
+                    ? `${who} 在忙：现在发的会先排队，它做完手上这一步就看到`
+                    : undefined
+            }
             running={running}
             onSend={chat.sendText}
             onInterrupt={chat.interrupt}
@@ -329,8 +346,16 @@ export function ChatView({ id }: { id: string }) {
   )
 }
 
-// Claude Code 那一行：闪动的星形 + 扫光的「思考中… / 正在回复… / 正在运行 Bash…」
-function Activity({ activity, since }: { activity: string; since?: number }) {
+// hooks 只报「思考中」和「在跑哪个工具」；最后一条是 Claude 刚写出来的字、又没在跑工具，就算正在回复
+function activityOf(activity: string | undefined, entries: Entry[]) {
+  const last = entries.at(-1)
+  if (activity === 'thinking' && last?.role === 'assistant' && last.blocks.some((b) => b.t === 'text')) return 'text'
+  return activity ?? ''
+}
+
+// Claude Code 那一行：逐帧的星（按在干嘛换动作）+ 扫光的「思考中… / 正在回复… / 正在运行 Bash…」
+// 扫光是灰字上扫过一道陶土色的光（claude.ai 的思路），和星踩同一个节拍
+function Activity({ activity, since, color }: { activity: string; since?: number; color: string }) {
   const compacting = activity === 'compacting'
   const label = activity.startsWith('tool:')
     ? `正在运行 ${activity.slice(5)}`
@@ -348,43 +373,22 @@ function Activity({ activity, since }: { activity: string; since?: number }) {
   const beat = useBeat()
   return (
     <div className="flex animate-in items-center gap-2 py-1 text-sm duration-300 fade-in">
-      <ClaudeSpinner className="text-base" />
+      <Spark state={activity.startsWith('tool:') ? 'tool' : activity === 'text' ? 'write' : 'think'} className="text-base" style={{ color }} />
       {secs !== undefined && (
         <span className="text-muted-foreground tabular-nums">{secs < 60 ? `${secs}s` : `${Math.floor(secs / 60)}m ${secs % 60}s`} ·</span>
       )}
-      <span className="shimmer font-medium" style={beat}>{label}…</span>
+      <span className="rc-shine font-medium" style={beat}>
+        {label}…
+      </span>
       {compacting && <span className="progress-indeterminate ml-1 w-28" role="progressbar" aria-label="正在压缩上下文" />}
     </div>
   )
 }
 
-// 这一轮回完了，但后台命令 / 子代理还在跑：跑完 CLI 会自己接着处理，到时候又变成运行中
-function Background({ tasks, who }: { tasks: BgTask[]; who: string }) {
-  return (
-    <div className="flex animate-in items-start gap-2 py-1 text-sm text-muted-foreground duration-300 fade-in">
-      <ClaudeSpinner slow className="mt-0.5 text-base text-muted-foreground" />
-      <div className="min-w-0">
-        <p>
-          后台还有 {tasks.length} 个任务在跑，跑完 {who} 会接着处理
-        </p>
-        <ul className="mt-0.5 space-y-0.5 text-xs">
-          {tasks.map((t) => (
-            <li key={t.id} className="truncate">
-              <span className="font-mono opacity-70">{bgKind(t.kind)}</span> {t.description}
-            </li>
-          ))}
-        </ul>
-      </div>
-    </div>
-  )
-}
-
-const bgKind = (k: string) => ({ local_bash: '命令', local_agent: '子代理', remote_agent: '远程代理' })[k] ?? k
-
 // 这一轮从哪条用户消息开始：往回找最近一条带文字的用户消息（工具结果也是 user，不算）
 function turnStart(entries: Entry[]) {
   for (let i = entries.length - 1; i >= 0; i--) {
     const e = entries[i]
-    if (e.role === 'user' && e.ts && e.blocks.some((b) => b.t === 'text')) return Date.parse(e.ts) || undefined
+    if (e.role === 'user' && !e.mid && e.ts && e.blocks.some((b) => b.t === 'text')) return Date.parse(e.ts) || undefined
   }
 }

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { ArchiveIcon, ArchiveRestoreIcon, ChevronDownIcon, EllipsisIcon, GitBranchIcon, SquareTerminalIcon, Trash2Icon } from 'lucide-react'
+import { ArchiveIcon, ArchiveRestoreIcon, ChevronDownIcon, EllipsisIcon, GitBranchIcon, MessageSquarePlusIcon, SquareTerminalIcon, Trash2Icon } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
@@ -14,24 +14,32 @@ import { AGENTS, agentLabel, agentOf, type Agent } from '@/lib/agents'
 import { api, type SessionInfo } from '@/lib/api'
 import { timeAgo } from '@/lib/format'
 import { href, termName } from '@/lib/route'
+import { statusText } from '@/lib/palette'
+import { readLocal, writeLocal } from '@/lib/cache'
 import { cn } from '@/lib/utils'
 
 type Filter = 'active' | 'archived' | 'all'
 
 export function ProjectView({ project }: { project: string }) {
-  const { projects, chats, agents, loaded, archiveSession, deleteSession } = useData()
+  const { projects, agents, loaded, archiveSession, deleteSession } = useData()
   const p = projects.find((x) => x.name === project)
   const [filter, setFilter] = useState<Filter>('active')
   const [only, setOnly] = useState<Agent | 'all'>('all')
   const [sessions, setSessions] = useState<SessionInfo[] | null>(null)
   const [error, setError] = useState('')
-  const chatBySession = new Map(chats.filter((c) => c.sessionId && c.state !== 'exited').map((c) => [c.sessionId, c]))
 
+  // 上次拿到的列表先摆出来（lib/cache.ts），服务器的到了再换上；连不上但有缓存就不报错
   const load = useCallback(() => {
     setError('')
+    const key = `sessions.${project}.${filter}`
+    const cached = readLocal<SessionInfo[]>(key)
+    if (cached) setSessions((cur) => cur ?? cached)
     api<SessionInfo[]>(`/api/sessions?project=${encodeURIComponent(project)}&limit=500&filter=${filter}`)
-      .then(setSessions)
-      .catch((e) => setError(e.message))
+      .then((list) => {
+        setSessions(list)
+        writeLocal(key, list.slice(0, 200))
+      })
+      .catch((e) => !cached && setError(e.message))
   }, [project, filter])
 
   useEffect(() => {
@@ -60,6 +68,14 @@ export function ProjectView({ project }: { project: string }) {
   return (
     <>
       <PageHeader title={project} subtitle={p?.path}>
+        {/* 新对话：每次新开一个 tmux 会话（claude 是网页对话）；「终端」接回这个项目共用的那个（和 Mac 上 scc 是同一个） */}
+        {p?.exists && (
+          <Button size="sm" asChild>
+            <a href={href.newSession(project)}>
+              <MessageSquarePlusIcon /> <span className="hidden sm:inline">新对话</span>
+            </a>
+          </Button>
+        )}
         {p?.exists && agents.length > 1 ? (
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
@@ -149,15 +165,14 @@ export function ProjectView({ project }: { project: string }) {
             {!!shown?.length && (
               <div className="divide-y rounded-xl border bg-card">
                 {shown.map((s) => {
-                  const chat = chatBySession.get(s.id)
                   return (
                     <div key={s.id} className="group flex items-center gap-2 pr-2 transition-colors first:rounded-t-xl last:rounded-b-xl hover:bg-muted/50">
                       <a
-                        href={chat ? href.chat(chat.id) : href.session(project, s.id, agentOf(s.agent))}
+                        href={s.tmux && s.status ? href.chat(s.tmux) : href.session(project, s.id, agentOf(s.agent))}
                         title={`会话 ${s.id}`}
                         className="flex min-w-0 flex-1 items-center gap-3 py-3 pl-4"
                       >
-                        {chat && <StatusDot status={chat.status} />}
+                        {s.status && <StatusDot status={s.status} agent={agentOf(s.agent)} />}
                         <div className="min-w-0 flex-1">
                           <div className={cn('flex items-center gap-1.5 text-sm', s.archived && 'text-muted-foreground')}>
                             <AgentBadge agent={s.agent} />
@@ -165,7 +180,7 @@ export function ProjectView({ project }: { project: string }) {
                           </div>
                           <div className="mt-0.5 flex items-center gap-2 text-xs text-muted-foreground">
                             <span>{timeAgo(s.mtime)}</span>
-                            {chat && <span className="text-foreground">{statusLabel[chat.status]}</span>}
+                            {s.status && <span className={cn('font-medium text-foreground', statusText[s.status])}>{statusLabel[s.status]}</span>}
                           </div>
                         </div>
                         {s.worktree && (

@@ -30,12 +30,3 @@ func TestClaudeJSONLimits(t *testing.T) {
 		t.Fatalf("updatedAt = %d", got.UpdatedAt)
 	}
 }
-
-func TestNoteRateLimit(t *testing.T) {
-	noteRateLimit([]byte(`{"type":"rate_limit_event","rate_limit_info":{"unifiedWindows":{"five_hour":{"utilization":0.15,"resetsAt":1790224200}}}}`))
-	liveLimits.mu.Lock()
-	defer liveLimits.mu.Unlock()
-	if w := liveLimits.v.FiveHour; w == nil || w.Pct != 15 || w.ResetsAt != 1790224200000 {
-		t.Fatalf("five_hour = %+v", w)
-	}
-}

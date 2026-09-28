@@ -1,4 +1,4 @@
-// 终端的连接状态。单独放一个文件：对话页要显示它，但不该因此把 xterm 拉进首屏的包（见 side-terminal.tsx）
+// 终端的连接状态。单独放一个文件：会话记录页要显示它，但不该因此把 xterm 拉进首屏的包（见 side-terminal.tsx）
 
 export type TermStatus = 'connecting' | 'open' | 'ended' | 'failed' | 'retrying'
 

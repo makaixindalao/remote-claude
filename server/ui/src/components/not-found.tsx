@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react'
 
-// 会话 / 项目 / 对话找不到时占满内容区：说清楚怎么回事，给一条出路（状态栏还在底下，不会被顶到中间）
+// 会话 / 项目找不到时占满内容区：说清楚怎么回事，给一条出路（状态栏还在底下，不会被顶到中间）
 export function NotFound({ title, children, actions }: { title: string; children?: ReactNode; actions: ReactNode }) {
   return (
     <div className="flex min-h-0 flex-1 items-center justify-center overflow-y-auto p-6">

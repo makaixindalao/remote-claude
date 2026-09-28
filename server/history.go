@@ -8,13 +8,10 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
-	"sync"
-	"time"
 )
 
-// 输入历史：直接用 Claude Code 自己的 <ClaudeDir>/history.jsonl（TUI 里按 ↑ 翻的就是它），
-// 按项目路径筛。网页里发的消息也追加进去，这样在 VPS 上开 TUI 按 ↑ 同样翻得到。
-// 发给 codex 的追加进 codex 自己的 history.jsonl（它的 TUI 按 ↑ 翻那个）；grok 的历史不是文件，不写。
+// 输入历史：直接用 Claude Code 自己的 <ClaudeDir>/history.jsonl（TUI 里按 ↑ 翻的就是它），按项目路径筛。
+// 网页对话发的消息是打进 tmux 里的 TUI 的（见 chat.go），TUI 自己会记，这里只读不写。
 
 type historyLine struct {
 	Display        string                     `json:"display"`
@@ -24,38 +21,9 @@ type historyLine struct {
 	SessionID      string                     `json:"sessionId,omitempty"`
 }
 
-var (
-	historyMu  sync.Mutex
-	pastedRefs = regexp.MustCompile(`\[Pasted text #(\d+)(?: \+\d+ lines)?\]`)
-)
+var pastedRefs = regexp.MustCompile(`\[Pasted text #(\d+)(?: \+\d+ lines)?\]`)
 
 func (s *Server) historyPath() string { return filepath.Join(s.cfg.ClaudeDir, "history.jsonl") }
-
-func (s *Server) appendHistory(agent, cwd, sessionID, text string) {
-	var line []byte
-	path := s.historyPath()
-	switch agent {
-	case agentClaude:
-		line, _ = json.Marshal(historyLine{
-			Display: text, PastedContents: map[string]json.RawMessage{},
-			Timestamp: time.Now().UnixMilli(), Project: cwd, SessionID: sessionID,
-		})
-	case agentCodex:
-		path = filepath.Join(s.cfg.CodexDir, "history.jsonl")
-		line, _ = json.Marshal(map[string]any{"session_id": sessionID, "ts": time.Now().Unix(), "text": text})
-	default:
-		return
-	}
-	historyMu.Lock()
-	defer historyMu.Unlock()
-	// O_APPEND + 一次写完：和 CLI 同时追加也不会交错
-	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
-	if err != nil {
-		return
-	}
-	defer f.Close()
-	_, _ = f.Write(append(line, '\n'))
-}
 
 // /api/history?project=  最新的在前，最多 200 条，连续重复的只留一条
 func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
