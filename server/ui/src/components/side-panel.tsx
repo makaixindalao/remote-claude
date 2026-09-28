@@ -4,7 +4,7 @@ import { SideTerminal } from '@/components/side-terminal'
 import { usePanel } from '@/lib/file-panel'
 import { useView } from '@/lib/view'
 
-// 对话页 / 会话页的右半屏：点了文件名就看文件、点了改动卡片就看 diff，否则开着终端开关就是终端。手机上占满整屏
+// 会话记录页的右半屏：点了文件名就看文件、点了改动卡片就看 diff，否则开着终端开关就是终端。手机上占满整屏
 export function SidePanel({ cwd, project }: { cwd?: string; project: string }) {
   const panel = usePanel()
   const view = useView()
@@ -23,7 +23,7 @@ export function SidePanel({ cwd, project }: { cwd?: string; project: string }) {
   return null
 }
 
-// 页面据此决定手机上要不要把对话先藏起来
+// 页面据此决定手机上要不要把记录先藏起来
 export function useSidePanelOpen(hasCwd: boolean) {
   const panel = usePanel()
   const view = useView()

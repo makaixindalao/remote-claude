@@ -1,7 +1,15 @@
 import { useState, type CSSProperties } from 'react'
-import type { ChatStatus } from '@/lib/api'
+import { CheckIcon, XIcon } from 'lucide-react'
+import { Spark } from '@/components/spark'
+import type { Agent } from '@/lib/agents'
+import type { AgentStatus } from '@/lib/api'
+import { agentColor } from '@/lib/palette'
 import { cn } from '@/lib/utils'
 
+// 状态标记。运行中是逐帧的星（components/spark.tsx，不旋转，按状态换动作），颜色跟着 agent 走；
+// 等你回答是琥珀色的呼吸点，已完成 ✓、出错 ✗，空闲是空心圈。
+//
+// 下面的 ClaudeSpinner 是以前那颗会转的星，只剩演示页（views/demo.tsx）拿来做「现在」的对比。
 // 运行中的标志：Claude Code 终端里那颗 ✳。整颗慢慢转，光芒一起收回、再伸出 ——
 // 终端里 ·✢✳✶✻✽ 来回变的那个节奏（动画在 index.css 的 .rc-spark）。
 // 画成 SVG 而不是用 ✻✳ 这类字符 —— 手机上字体不一样，✳ 还会被画成绿底的 emoji。
@@ -40,7 +48,7 @@ export function ClaudeSpinner({ className, slow }: { className?: string; slow?: 
   )
 }
 
-export const statusLabel: Record<ChatStatus, string> = {
+export const statusLabel: Record<AgentStatus, string> = {
   running: '运行中',
   waiting: '等你回答',
   background: '后台运行中',
@@ -49,22 +57,31 @@ export const statusLabel: Record<ChatStatus, string> = {
   error: '出错',
 }
 
-export function StatusDot({ status, className }: { status: ChatStatus; className?: string }) {
-  if (status === 'running') return <ClaudeSpinner className={className} />
-  // 后台任务在跑：同一颗星，灰色、慢一半，和正在回复的区分开
-  if (status === 'background') return <ClaudeSpinner slow className={cn('text-muted-foreground', className)} />
+// plain：不上色，跟着外面的字色走（放在实心按钮里时）
+export function StatusDot({ status, agent = 'claude', plain, className }: { status: AgentStatus; agent?: Agent; plain?: boolean; className?: string }) {
+  // 运行中：小号的星（「思考」那套动作），颜色跟 agent；后台任务在跑：同一颗星，灰色、慢一半
+  if (status === 'running' || status === 'background') {
+    const slow = status === 'background'
+    const color = plain ? undefined : slow ? 'var(--muted-foreground)' : agentColor[agent]
+    return <Spark state="think" slow={slow} className={className} style={color ? { color } : undefined} />
+  }
+  const tone = (c: string) => (plain ? undefined : c)
   return (
     <span className={cn('inline-flex w-3.5 shrink-0 items-center justify-center', className)} title={statusLabel[status]}>
-      <span
-        className={cn(
-          'size-2 rounded-full',
-          // 浅色底上 500 档只有 2:1 左右，换深一档才看得清；深色底上用浅一档
-          status === 'waiting' && 'animate-pulse bg-amber-600 ring-3 ring-amber-600/25 motion-reduce:animate-none dark:bg-amber-400 dark:ring-amber-400/25',
-          status === 'done' && 'bg-emerald-600 dark:bg-emerald-400',
-          status === 'error' && 'bg-destructive',
-          status === 'idle' && 'border border-muted-foreground/50',
-        )}
-      />
+      {status === 'done' ? (
+        <CheckIcon className={cn('size-3.5', tone('text-(--rc-done)'))} strokeWidth={2.5} />
+      ) : status === 'error' ? (
+        <XIcon className={cn('size-3.5', tone('text-(--rc-error)'))} strokeWidth={2.5} />
+      ) : (
+        <span
+          className={cn(
+            'size-2 rounded-full',
+            status === 'waiting' && 'animate-pulse ring-3 motion-reduce:animate-none',
+            status === 'waiting' && (plain ? 'bg-current ring-current/25' : 'bg-(--rc-waiting) ring-(--rc-waiting)/25'),
+            status === 'idle' && (plain ? 'border border-current opacity-60' : 'border border-muted-foreground/50'),
+          )}
+        />
+      )}
     </span>
   )
 }

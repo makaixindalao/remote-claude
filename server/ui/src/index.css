@@ -103,6 +103,28 @@
     --sidebar-accent-foreground: oklch(0.2 0.004 100);
     --sidebar-border: oklch(0.905 0.009 95);
     --sidebar-ring: oklch(0.67 0.13 39);
+
+    /* 有含义的颜色：状态、权限模式、agent、工具类型（components/state-dot.tsx、lib/palette.ts 用）。
+       文字用的颜色在背景、卡片、muted、侧栏四种底色上对比度都 ≥ 4.5:1（按 WCAG 公式算过）；
+       --rc-running-peak 是扫光那一道亮光，一闪而过，不算正文 */
+    --rc-running: oklch(0.52 0.14 39);
+    --rc-running-peak: oklch(0.64 0.13 46);
+    --rc-spark: oklch(0.56 0.14 39);
+    --rc-waiting: oklch(0.52 0.11 70);
+    --rc-done: oklch(0.51 0.12 150);
+    --rc-error: oklch(0.53 0.19 25);
+    --rc-mode-plan: oklch(0.5 0.08 190);
+    --rc-mode-edits: oklch(0.5 0.15 300);
+    --rc-mode-auto: oklch(0.5 0.12 245);
+    --rc-agent-codex: oklch(0.5 0.1 235);
+    --rc-agent-grok: oklch(0.5 0.15 295);
+    --rc-tool-bash: oklch(0.51 0.14 355);
+    --rc-tool-edit: oklch(0.51 0.09 175);
+    --rc-tool-read: oklch(0.51 0.09 240);
+    --rc-tool-web: oklch(0.51 0.11 275);
+    --rc-tool-agent: oklch(0.51 0.12 315);
+    --rc-tool-mcp: oklch(0.51 0.09 115);
+    --rc-tint: 11%;
 }
 
 .dark {
@@ -138,6 +160,25 @@
     --sidebar-accent-foreground: oklch(0.965 0.006 95);
     --sidebar-border: oklch(1 0 0 / 8%);
     --sidebar-ring: oklch(0.67 0.131 39);
+
+    --rc-running: oklch(0.72 0.13 42);
+    --rc-running-peak: oklch(0.86 0.07 52);
+    --rc-spark: oklch(0.7 0.13 40);
+    --rc-waiting: oklch(0.8 0.12 80);
+    --rc-done: oklch(0.76 0.13 150);
+    --rc-error: oklch(0.74 0.15 22);
+    --rc-mode-plan: oklch(0.76 0.09 190);
+    --rc-mode-edits: oklch(0.75 0.12 300);
+    --rc-mode-auto: oklch(0.76 0.1 245);
+    --rc-agent-codex: oklch(0.77 0.1 235);
+    --rc-agent-grok: oklch(0.76 0.11 295);
+    --rc-tool-bash: oklch(0.76 0.11 355);
+    --rc-tool-edit: oklch(0.77 0.09 175);
+    --rc-tool-read: oklch(0.77 0.09 240);
+    --rc-tool-web: oklch(0.77 0.09 275);
+    --rc-tool-agent: oklch(0.77 0.1 315);
+    --rc-tool-mcp: oklch(0.77 0.09 115);
+    --rc-tint: 17%;
 }
 
 @layer base {
@@ -241,6 +282,12 @@
   .rc-spark path { animation: none; }
 }
 
+/* 逐帧的星（components/spark.tsx）在「减少动态效果」下只放整颗星，明暗呼吸 */
+.rc-spark-still {
+  animation: rc-spark-fade 2.4s ease-in-out infinite;
+  animation-delay: var(--rc-beat, 0s);
+}
+
 /* 「思考中 / 正在回复」那行字的扫光：和旁边那颗星同一个 2s 节拍 */
 @keyframes rc-shimmer {
   from { background-position: 150% 0; }
@@ -255,6 +302,39 @@
   animation: rc-shimmer 2s linear infinite;
   animation-delay: var(--rc-beat, 0s);
 }
+
+/* 带颜色的小标签：--c 是颜色，底色是它和背景按 --rc-tint 混出来的浅色 */
+.rc-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  border-radius: 0.4rem;
+  padding: 0.1rem 0.5rem;
+  color: var(--c);
+  background: color-mix(in oklch, var(--c) var(--rc-tint), var(--background));
+  box-shadow: inset 0 0 0 1px color-mix(in oklch, var(--c) 28%, transparent);
+}
+
+/* 新的扫光：同色系的一道光，两头各停一会儿；光带边缘几档 color-mix 过渡，不是硬边。
+   A = 灰字扫过陶土色的光，B（.clay）= 陶土色字扫过更亮的光 */
+@keyframes rc-shine {
+  0%, 15% { background-position: 83.333% 0; animation-timing-function: cubic-bezier(0.65, 0.1, 0.3, 0.9); }
+  85%, 100% { background-position: 16.667% 0; }
+}
+.rc-shine {
+  --b: var(--muted-foreground);
+  --p: var(--rc-running);
+  background-image: linear-gradient(110deg, var(--b) 37.5%, color-mix(in oklch, var(--b) 78%, var(--p)) 41.5%, color-mix(in oklch, var(--b) 35%, var(--p)) 46%, var(--p) 50%,
+    color-mix(in oklch, var(--b) 35%, var(--p)) 54%, color-mix(in oklch, var(--b) 78%, var(--p)) 58.5%, var(--b) 62.5%);
+  background-size: 400% 100%;
+  background-repeat: no-repeat;
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+  animation: rc-shine 2.8s infinite;
+  animation-delay: var(--rc-beat, 0s);
+}
+.rc-shine.clay { --b: var(--rc-running); --p: var(--rc-running-peak); }
 
 /* 压缩上下文时的进度条：claude 不报百分比，只能来回滑 */
 @keyframes rc-indeterminate {
@@ -280,6 +360,8 @@
 }
 @media (prefers-reduced-motion: reduce) {
   .shimmer { animation: none; color: var(--muted-foreground); }
+  .rc-shine { animation: none; background: none; -webkit-text-fill-color: currentColor; color: var(--muted-foreground); }
+  .rc-shine.clay { color: var(--rc-running); }
   .progress-indeterminate::after { animation: none; width: 100%; opacity: 0.5; }
 }
 

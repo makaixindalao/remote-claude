@@ -1,13 +1,16 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { ArchiveIcon, ArchiveRestoreIcon, EllipsisVerticalIcon, MessageSquareIcon, SquareTerminalIcon, Trash2Icon } from 'lucide-react'
+import { ArchiveIcon, ArchiveRestoreIcon, EllipsisVerticalIcon, SquareTerminalIcon, Trash2Icon } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
 import { Skeleton } from '@/components/ui/skeleton'
 import { LoadOlder } from '@/components/load-older'
 import { NotFound } from '@/components/not-found'
 import { PageHeader } from '@/components/page-header'
-import { StartComposer } from '@/components/start-composer'
 import { SidePanel, useSidePanelOpen } from '@/components/side-panel'
+import { StartComposer } from '@/components/start-composer'
+import { SubagentSource } from '@/lib/subagent-source'
+import { readBig, writeBig } from '@/lib/cache'
+import { StatusDot, statusLabel } from '@/components/state-dot'
 import { Transcript } from '@/components/transcript'
 import { ViewToggles } from '@/components/view-toggles'
 import { useData } from '@/hooks/use-data'
@@ -34,11 +37,39 @@ export function SessionView({ project, id, agent: agentParam }: { project: strin
   const query = `project=${encodeURIComponent(project)}&agent=${agent}&id=${encodeURIComponent(id)}`
   const tools = useMemo(() => toolDetails(`/api/session/tools?${query}&`), [query])
 
+  // 先摆上次缓存的最后一页（lib/cache.ts），服务器的到了再换上；服务器连不上就留着缓存，提示一句
+  const [stale, setStale] = useState<'cache' | 'offline' | ''>('')
   useEffect(() => {
+    let alive = true
+    let got = false
     setData(null)
+    setStale('')
+    readBig<Data>(`session:${query}`).then((c) => {
+      if (alive && c && !got) {
+        setData(c)
+        setStale('cache')
+      }
+    })
     api<Data>(`/api/session?${query}`)
-      .then(setData)
-      .catch((e) => setError(e.message))
+      .then((d) => {
+        if (!alive) return
+        got = true
+        setData(d)
+        setStale('')
+        void writeBig(`session:${query}`, d)
+      })
+      .catch((e) => {
+        if (!alive) return
+        got = true
+        setStale((st) => (st === 'cache' ? 'offline' : st))
+        setData((d) => {
+          if (!d) setError(e.message)
+          return d
+        })
+      })
+    return () => {
+      alive = false
+    }
   }, [query])
 
   const older = useLoadOlder(scrollRef, data?.start, !!data?.more, async (before) => {
@@ -48,13 +79,16 @@ export function SessionView({ project, id, agent: agentParam }: { project: strin
     )
   })
 
-  // 会话记录一般是来接着干的，打开就落在最底下（只在刚打开时；往上翻加载的那几页不动）
+  // 会话记录一般是来接着干的，打开就落在最底下（只在刚打开时；往上翻加载的那几页不动）。
+  // 先摆的是缓存：服务器的换上来时人还在底下，就再贴一次底
   const landed = useRef(false)
+  const atBottom = useRef(true)
   useLayoutEffect(() => {
-    if (!data || landed.current || !scrollRef.current) return
+    const el = scrollRef.current
+    if (!data || !el) return
+    if (!landed.current || (stale === '' && atBottom.current)) el.scrollTop = el.scrollHeight
     landed.current = true
-    scrollRef.current.scrollTop = scrollRef.current.scrollHeight
-  }, [data])
+  }, [data, stale])
 
   const s = data?.session
   const root = cwdRoot(projects, project)
@@ -73,16 +107,26 @@ export function SessionView({ project, id, agent: agentParam }: { project: strin
           s && [agent !== 'claude' && agentLabel[agent], project, s.worktree && `worktree ${s.worktree}`, timeAgo(s.mtime)].filter(Boolean).join(' · ')
         }
       >
-        {/* 会话还没拿到（或者不存在）时，页头不给任何针对它的操作 */}
-        {s?.chatId ? (
+        {/* 会话还没拿到（或者不存在）时，页头不给任何针对它的操作。
+            正在 tmux 里跑、挂着 hooks（有状态）的是网页对话，打开它；没挂 hooks 的只能接回终端；
+            没在跑的：claude 在底下的输入框里接着说（起一个网页对话），也能新开一个 tmux 续它 */}
+        {s?.tmux && s.status ? (
           <Button size="sm" asChild>
-            <a href={href.chat(s.chatId)}>
-              <MessageSquareIcon /> 网页里正在跑
+            <a href={href.chat(s.tmux)} aria-label="打开对话">
+              <StatusDot status={s.status} plain />
+              <span className="hidden sm:inline">打开对话 · {statusLabel[s.status]}</span>
+            </a>
+          </Button>
+        ) : s?.tmux ? (
+          <Button size="sm" asChild>
+            <a href={href.term(s.tmux, { mode: 'attach' })} aria-label="接回终端">
+              {s.status ? <StatusDot status={s.status} plain /> : <SquareTerminalIcon />}
+              <span className="hidden sm:inline">接回终端{s.status && ` · ${statusLabel[s.status]}`}</span>
             </a>
           </Button>
         ) : (
           s && (
-            <Button size="sm" variant="outline" asChild>
+            <Button size="sm" variant={agent === 'claude' ? 'outline' : 'default'} asChild>
               <a href={href.term(termName(project, id, agent), { project, mode: agent, resume: id })} aria-label="终端里继续">
                 <SquareTerminalIcon /> <span className="hidden sm:inline">终端里继续</span>
               </a>
@@ -98,6 +142,13 @@ export function SessionView({ project, id, agent: agentParam }: { project: strin
               </Button>
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end">
+              {s.tmux && s.status && (
+                <DropdownMenuItem asChild>
+                  <a href={href.term(s.tmux, { mode: 'attach' })}>
+                    <SquareTerminalIcon /> 接回终端
+                  </a>
+                </DropdownMenuItem>
+              )}
               <DropdownMenuItem onClick={toggleArchive}>
                 {s.archived ? <ArchiveRestoreIcon /> : <ArchiveIcon />}
                 {s.archived ? '取消归档' : '归档'}
@@ -128,23 +179,38 @@ export function SessionView({ project, id, agent: agentParam }: { project: strin
       ) : (
         <div className="flex min-h-0 flex-1">
           <div className={cn('flex min-w-0 flex-1 flex-col', panelOpen && 'max-md:hidden')}>
-            <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto">
+            {stale === 'offline' && (
+              <div className="shrink-0 border-b bg-amber-500/10 px-4 py-1.5 text-center text-xs text-amber-800 dark:text-amber-200">
+                连不上服务器，显示的是这个浏览器上次缓存的内容
+              </div>
+            )}
+            <div
+              ref={scrollRef}
+              onScroll={(e) => {
+                const el = e.currentTarget
+                atBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80
+              }}
+              className="min-h-0 flex-1 overflow-y-auto"
+            >
               <div className="mx-auto flex max-w-3xl flex-col gap-3 px-4 py-5">
                 {!data && [0, 1, 2].map((i) => <Skeleton key={i} className="h-16 rounded-lg" />)}
                 {data && <LoadOlder more={data.more} loading={older.loading} truncated={data.truncated} onLoad={older.trigger} />}
                 {data && (
-                  <Transcript
-                    entries={data.entries}
-                    offset={data.start}
-                    tools={tools}
-                    cwd={s?.cwd}
-                    thinkingOpen={view.thinking}
-                    toolMode={view.tools}
-                  />
+                  // 子代理的过程只有 claude 的会话有（subagents/agent-*.jsonl）
+                  <SubagentSource.Provider value={agent === 'claude' ? `/api/session/agent?${query}&` : undefined}>
+                    <Transcript
+                      entries={data.entries}
+                      offset={data.start}
+                      tools={tools}
+                      cwd={s?.cwd}
+                      thinkingOpen={view.thinking}
+                      toolMode={view.tools}
+                    />
+                  </SubagentSource.Provider>
                 )}
               </div>
             </div>
-            {data && !s?.chatId && <StartComposer project={project} sessionId={id} agent={agent} placeholder="接着这个会话说（/ 看命令）" />}
+            {data && !s?.tmux && agent === 'claude' && <StartComposer project={project} sessionId={id} placeholder="接着这个会话说（/ 看命令）" />}
           </div>
           {s && <SidePanel cwd={sessionCwd} project={project} />}
         </div>

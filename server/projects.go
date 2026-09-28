@@ -56,7 +56,8 @@ type SessionInfo struct {
 	Mtime    int64  `json:"mtime"`
 	Size     int64  `json:"size"`
 	Archived bool   `json:"archived,omitempty"`
-	ChatID   string `json:"chatId,omitempty"`
+	Status   string `json:"status,omitempty"` // 正在终端里跑时的状态（hooks 报的，见 agent_status.go）
+	Tmux     string `json:"tmux,omitempty"`   // 跑在哪个 tmux 会话里
 	path     string // claude / codex：会话文件；grok：会话目录
 }
 
@@ -485,9 +486,11 @@ func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request) {
 		list = list[:n]
 	}
 	s.withTitles(list)
-	running := s.chats.BySession()
+	running := s.status.bySession()
 	for i := range list {
-		list[i].ChatID = running[list[i].ID]
+		if run, ok := running[list[i].ID]; ok {
+			list[i].Status, list[i].Tmux = run.Status, run.Tmux
+		}
 	}
 	writeJSON(w, list)
 }
@@ -504,6 +507,8 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "没有这个会话")
 		return
 	}
-	info.ChatID = s.chats.BySession()[info.ID]
+	if run, ok := s.status.bySession()[info.ID]; ok {
+		info.Status, info.Tmux = run.Status, run.Tmux
+	}
 	s.writeSession(w, r, info) // 带 ETag 和服务端缓存，见 session_cache.go
 }

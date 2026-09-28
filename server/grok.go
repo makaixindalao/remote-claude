@@ -13,7 +13,7 @@ import (
 // grok 的会话：<GrokDir>/sessions/<URL 编码的 cwd>/<id>/。组目录名解码就是 cwd
 // （太长的用 slug+hash，原路径写在组目录下的 .cwd 里）。标题在 summary.json，
 // 对话在 updates.jsonl —— 和 ACP 实时推送的 session/update 是同一种格式，
-// 所以历史回看和网页对话共用下面的 acpBuilder。
+// 历史回看用下面的 acpBuilder 把它拼回完整的消息。
 
 type grokIndex struct {
 	mu    sync.Mutex
@@ -29,7 +29,7 @@ type grokMeta struct {
 	title     string
 	cwd       string
 	subagent  bool
-	hasPrompt bool // 没发过消息的空会话（开了网页对话没说话就关了）不列出来
+	hasPrompt bool // 没发过消息的空会话（开了终端没说话就关了）不列出来
 }
 
 type grokSession struct {

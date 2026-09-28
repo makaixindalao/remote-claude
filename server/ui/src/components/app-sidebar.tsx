@@ -32,10 +32,11 @@ import {
 } from '@/components/ui/sidebar'
 import { AgentBadge } from '@/components/agent-badge'
 import { Logo } from '@/components/logo'
-import { ClaudeSpinner, StatusDot, statusLabel } from '@/components/state-dot'
+import { StatusDot, statusLabel } from '@/components/state-dot'
 import { useData, type SessionFilter } from '@/hooks/use-data'
 import { agentOf } from '@/lib/agents'
-import type { ChatInfo, Project, SessionInfo, TmuxSession } from '@/lib/api'
+import { statusText } from '@/lib/palette'
+import { isChat, type Project, type SessionInfo } from '@/lib/api'
 import { timeAgo } from '@/lib/format'
 import { href, useHash } from '@/lib/route'
 import { cn } from '@/lib/utils'
@@ -48,7 +49,7 @@ function sessionCount(p: Project, f: SessionFilter) {
 }
 
 export function AppSidebar({ onLogout }: { onLogout: () => void }) {
-  const { projects, chats, tmux, sessions, expanded, sessionFilter, setSessionFilter, toggleProject } = useData()
+  const { projects, tmux, sessions, expanded, sessionFilter, setSessionFilter, toggleProject } = useData()
   const hash = useHash()
   const { setOpenMobile } = useSidebar()
   const { resolvedTheme, setTheme } = useTheme()
@@ -56,7 +57,9 @@ export function AppSidebar({ onLogout }: { onLogout: () => void }) {
   // 只比路径部分：终端链接带的 ?mode=attach 之类不影响高亮
   const path = (h: string) => decodeURIComponent(h.split('?')[0])
   const active = (h: string) => path(hash) === path(h)
-  const chatBySession = new Map(chats.filter((c) => c.sessionId && c.state !== 'exited').map((c) => [c.sessionId, c]))
+  // 对话 = tmux 里挂着 hooks 的 claude（点进去是对话页，那里能切到终端）；别的 tmux 会话（scc 接的、shell、codex / grok）在下面
+  const chats = tmux.filter(isChat)
+  const terms = tmux.filter((t) => !isChat(t))
 
   return (
     <Sidebar>
@@ -66,7 +69,7 @@ export function AppSidebar({ onLogout }: { onLogout: () => void }) {
           <span className="font-semibold">remote-claude</span>
         </a>
         <Button className="w-full" asChild>
-          <a href={href.newChat()} onClick={close}>
+          <a href={href.newSession()} onClick={close}>
             <PlusIcon /> 新对话
           </a>
         </Button>
@@ -74,22 +77,20 @@ export function AppSidebar({ onLogout }: { onLogout: () => void }) {
 
       <SidebarContent>
         <SidebarGroup>
-          <SidebarGroupLabel>网页对话</SidebarGroupLabel>
+          <SidebarGroupLabel>对话</SidebarGroupLabel>
           <SidebarGroupContent>
             <SidebarMenu>
-              {chats.length === 0 && <p className="px-2 py-1 text-xs text-muted-foreground">还没有</p>}
-              {chats.map((c) => (
-                <SidebarMenuItem key={c.id}>
-                  <SidebarMenuButton asChild isActive={active(href.chat(c.id))} className="h-auto py-1.5">
-                    <a href={href.chat(c.id)} onClick={close}>
-                      <StatusDot status={c.status} />
+              {chats.length === 0 && <p className="px-2 py-1 text-xs text-muted-foreground">没有在跑的对话</p>}
+              {chats.map((t) => (
+                <SidebarMenuItem key={t.name}>
+                  <SidebarMenuButton asChild isActive={active(href.chat(t.name)) || active(href.term(t.name))} className="h-auto py-1.5">
+                    <a href={href.chat(t.name)} onClick={close} title={[t.title, t.detail, `tmux ${t.name}`].filter(Boolean).join('\n')}>
+                      <StatusDot status={t.status!} agent={agentOf(t.agent)} />
                       <div className="min-w-0">
-                        <div className="flex items-center gap-1.5">
-                          <span className={cn('truncate', c.status === 'done' && 'font-semibold')}>{c.title || '新对话'}</span>
-                          <AgentBadge agent={c.agent} />
-                        </div>
+                        <div className={cn('truncate', t.status === 'done' && 'font-semibold')}>{t.title || '新对话'}</div>
                         <div className="truncate text-xs text-muted-foreground">
-                          {statusLabel[c.status]} · {c.project}
+                          <span className={cn(statusText[t.status!] && 'font-medium', statusText[t.status!])}>{statusLabel[t.status!]}</span> ·{' '}
+                          {t.path.split('/').filter(Boolean).pop()}
                         </div>
                       </div>
                     </a>
@@ -132,7 +133,7 @@ export function AppSidebar({ onLogout }: { onLogout: () => void }) {
                     </CollapsibleTrigger>
                     {p.exists && (
                       <SidebarMenuAction showOnHover asChild title="在这个项目里开新对话">
-                        <a href={href.newChat(p.name)} onClick={close}>
+                        <a href={href.newSession(p.name)} onClick={close}>
                           <PlusIcon />
                         </a>
                       </SidebarMenuAction>
@@ -143,19 +144,15 @@ export function AppSidebar({ onLogout }: { onLogout: () => void }) {
                         {sessions[p.name]?.length === 0 && (
                           <p className="px-2 py-1 text-xs text-muted-foreground">{sessionFilter === 'archived' ? '没有归档的会话' : '没有会话'}</p>
                         )}
-                        {sessions[p.name]?.map((s) => {
-                          const chat = chatBySession.get(s.id)
-                          return (
-                            <SessionItem
-                              key={s.id}
-                              project={p.name}
-                              s={s}
-                              chat={chat}
-                              active={active(href.session(p.name, s.id, agentOf(s.agent))) || (!!chat && active(href.chat(chat.id)))}
-                              onNavigate={close}
-                            />
-                          )
-                        })}
+                        {sessions[p.name]?.map((s) => (
+                          <SessionItem
+                            key={s.id}
+                            project={p.name}
+                            s={s}
+                            active={active(href.session(p.name, s.id, agentOf(s.agent))) || (!!s.tmux && active(href.chat(s.tmux)))}
+                            onNavigate={close}
+                          />
+                        ))}
                         <SidebarMenuSubItem>
                           <SidebarMenuSubButton asChild size="sm" className="text-muted-foreground">
                             <a href={href.project(p.name)} onClick={close}>
@@ -176,13 +173,13 @@ export function AppSidebar({ onLogout }: { onLogout: () => void }) {
           <SidebarGroupLabel>终端 · tmux</SidebarGroupLabel>
           <SidebarGroupContent>
             <SidebarMenu>
-              {tmux.length === 0 && <p className="px-2 py-1 text-xs text-muted-foreground">没有在跑的 tmux 会话</p>}
-              {tmux.map((t) => (
+              {terms.length === 0 && <p className="px-2 py-1 text-xs text-muted-foreground">没有别的 tmux 会话</p>}
+              {terms.map((t) => (
                 <SidebarMenuItem key={t.name}>
                   <SidebarMenuButton asChild isActive={active(href.term(t.name))}>
-                    <a href={href.term(t.name, { mode: 'attach' })} onClick={close}>
-                      {agentPane(t) ? <ClaudeSpinner /> : <SquareTerminalIcon />}
-                      <span>{t.name}</span>
+                    <a href={href.term(t.name, { mode: 'attach' })} onClick={close} title={t.name}>
+                      <SquareTerminalIcon />
+                      <span className="truncate">{t.name}</span>
                     </a>
                   </SidebarMenuButton>
                   <SidebarMenuBadge className="font-mono text-3xs">{t.command}</SidebarMenuBadge>
@@ -222,33 +219,19 @@ export function AppSidebar({ onLogout }: { onLogout: () => void }) {
   )
 }
 
-// tmux 窗格里跑的是不是 CLI：grok 的进程名带版本号（grok-1.0.41-mac），npm 装的 codex 显示成 node，
-// 设置里换成 reclaude 后是 reclaude
-function agentPane(t: TmuxSession) {
-  return /^(claude|reclaude|codex|grok)/.test(t.command) || (t.command === 'node' && /^(cc|cx|gk)-/.test(t.name))
-}
-
-// 侧栏里的一条会话：有网页对话在跑就显示它的状态、点进去是对话，否则点进去看记录
-function SessionItem({
-  project,
-  s,
-  chat,
-  active,
-  onNavigate,
-}: {
-  project: string
-  s: SessionInfo
-  chat?: ChatInfo
-  active: boolean
-  onNavigate: () => void
-}) {
+// 侧栏里的一条会话：点进去看记录；正在 tmux 里跑的（hooks 报了状态）前面标状态，点进去是对话
+function SessionItem({ project, s, active, onNavigate }: { project: string; s: SessionInfo; active: boolean; onNavigate: () => void }) {
   const { archiveSession, deleteSession } = useData()
   return (
     <SidebarMenuSubItem className="group/sub relative">
       <SidebarMenuSubButton asChild isActive={active} className="pr-7">
-        <a href={chat ? href.chat(chat.id) : href.session(project, s.id, agentOf(s.agent))} onClick={onNavigate} title={`${s.title}\n${timeAgo(s.mtime)}`}>
-          {chat ? <StatusDot status={chat.status} /> : <span className="w-3.5 shrink-0" />}
-          <span className={cn('truncate', chat?.status === 'done' && 'font-semibold', s.archived && 'text-muted-foreground')}>{s.title || '（无标题）'}</span>
+        <a
+          href={s.tmux && s.status ? href.chat(s.tmux) : href.session(project, s.id, agentOf(s.agent))}
+          onClick={onNavigate}
+          title={`${s.title}\n${timeAgo(s.mtime)}`}
+        >
+          {s.status ? <StatusDot status={s.status} agent={agentOf(s.agent)} /> : <span className="w-3.5 shrink-0" />}
+          <span className={cn('truncate', s.status === 'done' && 'font-semibold', s.archived && 'text-muted-foreground')}>{s.title || '（无标题）'}</span>
           <AgentBadge agent={s.agent} />
         </a>
       </SidebarMenuSubButton>

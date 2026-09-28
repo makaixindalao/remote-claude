@@ -13,7 +13,6 @@ import {
   RotateCcwIcon,
   XIcon,
 } from 'lucide-react'
-import { agentLabel, type Agent } from '@/lib/agents'
 import {
   deleteUpload,
   MAX_ATTACHMENTS,
@@ -22,14 +21,13 @@ import {
   previewURL,
   uploadFile,
   uploadURL,
-  visionCopy,
   type AttachmentRef,
   type Uploaded,
 } from '@/lib/attachments'
 import { fileSize } from '@/lib/format'
 import { cn } from '@/lib/utils'
 
-// 输入框的附件：选中就开始传（缩图、上传进度都在这里），发消息前等它们传完。
+// 输入框的附件：选中就开始传（上传进度在这里），发消息前等它们传完。终端页也用这里的拖放（useFileDrop、DropOverlay）。
 // 显示在输入框里面、文字上方：图片是缩略图方块，别的文件是一张带图标、名字、大小的小卡片。
 
 export type Att = {
@@ -58,17 +56,7 @@ export function useAttachments() {
 
   async function run(a: Att) {
     try {
-      let vision: Blob | null | undefined = null
-      if (a.file.type.startsWith('image/')) {
-        vision = await visionCopy(a.file)
-        if (a.abort.signal.aborted) return
-        // 原图太大就拿缩图当缩略图；浏览器解不开的（Chrome 里的 HEIC）当普通文件显示
-        if (vision !== undefined) {
-          if (a.thumb) URL.revokeObjectURL(a.thumb)
-          update(a.key, { thumb: vision ? URL.createObjectURL(vision) : undefined })
-        }
-      }
-      const up = await uploadFile(a.file, vision ?? undefined, (progress) => update(a.key, { progress }), a.abort.signal)
+      const up = await uploadFile(a.file, (progress) => update(a.key, { progress }), a.abort.signal)
       update(a.key, { status: 'done', progress: 1, uploaded: up })
     } catch (e) {
       if (a.abort.signal.aborted) return
@@ -338,19 +326,16 @@ export function useFileDrop(onFiles: (files: File[]) => void) {
   return dragging
 }
 
-export function DropOverlay({ agent }: { agent: Agent }) {
-  const who = agentLabel[agent]
+export function DropOverlay({ title, hint }: { title: string; hint?: string }) {
   return (
     <div className="pointer-events-none fixed inset-0 z-50 bg-background/70 p-3 backdrop-blur-[2px] animate-in fade-in-0 duration-150">
       <div className="grid size-full place-items-center rounded-2xl border-2 border-dashed border-primary/60 bg-primary/[0.03]">
-        <div className="grid justify-items-center gap-3 text-center">
+        <div className="flex flex-col items-center gap-3 px-6 text-center">
           <div className="grid size-12 place-items-center rounded-full bg-primary/10 text-primary">
             <PaperclipIcon className="size-5.5" />
           </div>
-          <div className="text-base font-medium">松开，加到消息里</div>
-          <div className="max-w-sm text-sm text-balance text-muted-foreground">
-            {agent === 'grok' ? `${who} 看不了图片，所有文件都给它服务器上的路径` : `图片直接给 ${who} 看，其它文件给它服务器上的路径`}
-          </div>
+          <div className="text-base font-medium">{title}</div>
+          {hint && <div className="max-w-sm text-sm text-balance text-muted-foreground">{hint}</div>}
         </div>
       </div>
     </div>

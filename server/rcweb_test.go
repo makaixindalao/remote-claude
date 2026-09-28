@@ -148,34 +148,6 @@ func TestPromptTitle(t *testing.T) {
 	}
 }
 
-func TestBuildDecision(t *testing.T) {
-	req := &PermissionReq{Tool: "Bash", rawInput: json.RawMessage(`{"command":"ls"}`), CanAlways: true, suggestions: json.RawMessage(`[{"type":"addRules"}]`)}
-	d := buildDecision(req, PermissionAnswer{Choice: "always"})
-	if d["behavior"] != "allow" || d["updatedPermissions"] == nil {
-		t.Errorf("always: %v", d)
-	}
-	if d := buildDecision(req, PermissionAnswer{Choice: "deny"}); d["behavior"] != "deny" || d["interrupt"] != false {
-		t.Errorf("deny: %v", d)
-	}
-	ask := &PermissionReq{Tool: "AskUserQuestion", rawInput: json.RawMessage(`{"questions":[{"question":"Q?"}]}`)}
-	d = buildDecision(ask, PermissionAnswer{Choice: "allow", Answers: map[string]string{"Q?": "A"}})
-	var in map[string]any
-	_ = json.Unmarshal(d["updatedInput"].(json.RawMessage), &in)
-	if in["answers"].(map[string]any)["Q?"] != "A" || in["questions"] == nil {
-		t.Errorf("AskUserQuestion answers not merged: %v", in)
-	}
-}
-
-func TestExpandPasted(t *testing.T) {
-	h := historyLine{
-		Display:        "看这个 [Pasted text #1 +2 lines] 和 [Pasted text #2]",
-		PastedContents: map[string]json.RawMessage{"1": json.RawMessage(`{"id":1,"type":"text","content":"x\ny"}`)},
-	}
-	if got := expandPasted(h); got != "看这个 x\ny 和 [Pasted text #2]" {
-		t.Errorf("got %q", got)
-	}
-}
-
 func TestValidTmuxName(t *testing.T) {
 	for name, ok := range map[string]bool{"cc-myapp": true, "cc-中文": true, "a.b": false, "a:b": false, "-x": false, "": false, "a\nb": false} {
 		if validTmuxName(name) != ok {
@@ -218,5 +190,15 @@ func must(t *testing.T, err error) {
 	t.Helper()
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestEntryModel(t *testing.T) {
+	e := entryFromRecord(rec(`{"type":"assistant","message":{"role":"assistant","model":"claude-opus-4-8","content":[{"type":"text","text":"hi"}]}}`))
+	if e == nil || e.Model != "claude-opus-4-8" {
+		t.Fatalf("%+v", e)
+	}
+	if e := entryFromRecord(rec(`{"type":"assistant","message":{"role":"assistant","model":"<synthetic>","content":[{"type":"text","text":"err"}]}}`)); e == nil || e.Model != "" {
+		t.Fatalf("synthetic: %+v", e)
 	}
 }

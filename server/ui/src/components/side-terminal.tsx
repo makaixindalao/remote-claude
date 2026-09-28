@@ -9,7 +9,7 @@ import { cn } from '@/lib/utils'
 // xterm 很大，打开面板时才下载（和整页终端共用同一个 chunk）
 const TerminalPane = lazy(() => import('@/components/terminal-pane').then((m) => ({ default: m.TerminalPane })))
 
-// 对话页 / 会话页右侧的终端面板：在对话的工作目录里开一个 shell（tmux 会话 sh-<目录名>，
+// 会话记录页右侧的终端面板：在会话的工作目录里开一个 shell（tmux 会话 sh-<目录名>，
 // 关掉面板它也还在，下次打开接着用），Tab 补全、历史都是 shell 自己的。配色跟页面主题走。
 export function SideTerminal({ cwd, project }: { cwd: string; project: string }) {
   const [status, setStatus] = useState<TermStatus>('connecting')

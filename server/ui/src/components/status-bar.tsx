@@ -95,7 +95,7 @@ function ContextSegment({ ctx, compacting }: { ctx?: ContextUsage; compacting: b
       <span className="flex shrink-0 items-center gap-2 whitespace-nowrap">
         <span className="text-muted-foreground">上下文</span>
         <span className="progress-indeterminate w-16 sm:w-24" role="progressbar" aria-label="正在压缩上下文" />
-        <span className="shimmer">正在压缩…</span>
+        <span className="rc-shine">正在压缩…</span>
       </span>
     )
   }

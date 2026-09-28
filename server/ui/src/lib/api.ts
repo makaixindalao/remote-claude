@@ -30,9 +30,10 @@ export type FileChange = {
 export type DiffSummary = { root?: string; branch?: string; files: FileChange[]; more?: boolean; notRepo?: string }
 
 // model：assistant 这条实际是哪个模型回的（只有 claude 有）
-export type Entry = { role: 'user' | 'assistant' | 'note'; blocks: Block[]; ts?: string; model?: string }
+// mid：Claude 忙的时候发的，插进了那一轮（下一次工具调用回来时它看到的），不是新起一轮（../../queue.go）
+export type Entry = { role: 'user' | 'assistant' | 'note'; blocks: Block[]; ts?: string; model?: string; mid?: boolean }
 
-// 会话 / 对话的一页（见 ../../session_page.go）。start 是这一页第一条在整个会话里的下标，往上翻就带 before=start
+// 会话记录的一页（见 ../../session_page.go）。start 是这一页第一条在整个会话里的下标，往上翻就带 before=start
 export type Page = { entries: Entry[]; start: number; total: number; more: boolean }
 
 export type ToolDetail = { input?: Record<string, unknown>; result?: { text: string; isError?: boolean }; files?: FileChange[] }
@@ -57,7 +58,8 @@ export type SessionInfo = {
   mtime: number
   size: number
   archived?: boolean
-  chatId?: string
+  status?: AgentStatus // 正在终端里跑时的状态（hooks 报的，见 ../../agent_status.go）
+  tmux?: string // 跑在哪个 tmux 会话里
 }
 
 export type TmuxSession = {
@@ -68,17 +70,25 @@ export type TmuxSession = {
   activity: number
   path: string
   command: string
+  // rcweb 起的 claude 用 hooks 报上来的（见 ../../agent_status.go），别的会话没有
+  status?: AgentStatus
+  detail?: string // 在等什么 / 最后一句回复 / 出错原因
+  agent?: Agent
+  sessionId?: string
+  title?: string // 这个会话的第一句话
+  since?: number
 }
 
-export type ChatState = 'idle' | 'running' | 'exited'
+// tmux 里 claude 的状态（hooks 报的）：运行中 / 等你回答（批准、提问、计划）/ 已完成（还没看）/ 空闲 / 出错。
+// background（这一轮完了、后台还有任务）现在报不上来，留着给演示页（views/demo.tsx）
+export type AgentStatus = 'running' | 'waiting' | 'background' | 'done' | 'idle' | 'error'
 
-// 侧栏上的状态：运行中 / 等你回答（权限或提问）/ 后台运行中（这一轮完了，后台命令、子代理还在跑）/
-// 已完成（还没看）/ 空闲 / 出错
-export type ChatStatus = 'running' | 'waiting' | 'background' | 'done' | 'idle' | 'error'
+export type ChatState = 'idle' | 'running'
 
-// 还在跑的后台任务（CLI 报的）：kind 是 local_bash / local_agent 之类
-export type BgTask = { id: string; kind: string; description: string }
+// rcweb 起的、挂着 hooks 的 claude（有状态）都能当网页对话打开，对话 ID 就是 tmux 会话名
+export const isChat = (t: Pick<TmuxSession, 'status' | 'agent'>) => !!t.status && (t.agent ?? 'claude') === 'claude'
 
+// 网页对话（见 ../../chat.go）：tmux 里跑着的、挂着 hooks 的 claude，id 就是 tmux 会话名
 export type ChatInfo = {
   id: string
   agent?: Agent
@@ -87,28 +97,42 @@ export type ChatInfo = {
   sessionId: string
   title: string
   state: ChatState
+  status: AgentStatus
+  detail?: string // 在等什么 / 最后一句回复 / 出错原因
+  activity: string // thinking / tool:<名字>
   permissionMode: string
   model: string // 选的（别名，如 opus / default）
-  resolvedModel: string // CLI 解析成的全名
-  actualModel?: string // 最近一条回复实际是哪个模型（claude），和 resolvedModel 不一样就是被降级 / 换了
-  effort: string // 没选时也是具体的一档（CLI 实际在用的）
-  status: ChatStatus
-  background?: BgTask[]
-  activity: string // thinking / text / tool:<名字>
-  createdAt: number
-  exitCode: number
-  clients: number
+  resolvedModel: string // 全名（从目录里查的）
+  actualModel?: string // 最近一条回复实际是哪个模型，和 resolvedModel 不一样就是被降级 / 换了
+  effort: string // 没选时也是具体的一档（模型自己的那档）
   pending: number
+  dialog?: boolean // TUI 里弹着对话框（选择列表、终端里的权限确认），网页上答不了，得去终端
+}
+
+// 还没进记录的消息（../../queue.go）：sending = rcweb 还在往终端里打字；queued = 终端收下了，排着等 Claude 做完手上这一步
+export type QueuedMsg = { id: string; text: string; files?: number; state: 'sending' | 'queued'; at: number }
+
+// 还在跑的子代理（../../subagents.go）：Agent / Task 工具派出去的，step 是它最近一次调用的工具或者最近说的话
+export type Subagent = {
+  kind?: 'shell' // 后台命令（Bash 的 run_in_background）；没有就是子代理
+  toolUseId: string
+  agentId?: string
+  type?: string
+  description?: string
+  background?: boolean
+  startedAt: number
+  step?: string
+  updatedAt?: number
 }
 
 export type PermissionReq = {
   id: string
   tool: string
   input: Record<string, unknown>
-  description?: string
+  description?: string // PermissionRequest hook 不给这两项，卡片上有就显示
   blockedPath?: string
   canAlways: boolean
-  // 「总是允许」会写下的规则，比如 label 是 Bash(rcweb deploy:*)，where 是「项目的 .claude/settings.local.json」（只有 claude 给）
+  // 「总是允许」会写下的规则，比如 label 是 Bash(rcweb deploy:*)，where 是「项目的 .claude/settings.local.json」
   always?: { label: string; where?: string }
 }
 
@@ -136,8 +160,7 @@ export async function api<T>(path: string, init?: { method?: string; body?: unkn
 
 export const wsURL = (path: string) => `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}${path}`
 
-// claude 对 initialize 的应答（../../catalog.go 里裁剪过）：可选模型、斜杠命令、agents。
-// codex / grok 由后端拼成同样的形状
+// claude 对 initialize 的应答（../../catalog.go 里裁剪过）：可选模型、斜杠命令、agents
 export type ModelInfo = {
   value: string
   displayName: string
@@ -151,18 +174,7 @@ export type CommandInfo = { name: string; description?: string; argumentHint?: s
 
 export type Catalog = { models?: ModelInfo[]; commands?: CommandInfo[] }
 
-export type StartOpts = {
-  agent?: Agent
-  project: string
-  sessionId?: string
-  permissionMode: string
-  model: string
-  effort: string
-  prompt?: string
-  attachments?: string[] // 第一条消息带的附件 id（lib/attachments.ts）
-}
-
-// 新对话的默认模型 / effort / 权限模式，按 CLI 各一份（见 ../../prefs.go）。
+// 新对话的默认模型 / effort / 权限模式（见 ../../prefs.go）。
 // defaults 里空着的一项 = 和上次一致（用 last 的）；defaults.effort 是 'model' = 跟着模型走（不指定）
 export type ChatChoice = { model?: string; effort?: string; mode?: string }
 export type ChatPrefs = { defaults: ChatChoice; last?: ChatChoice }

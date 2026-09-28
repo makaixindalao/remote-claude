@@ -2,6 +2,8 @@ package main
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -44,44 +46,6 @@ func TestWithDefaultEfforts(t *testing.T) {
 	}
 }
 
-func TestCarryDefaultEfforts(t *testing.T) {
-	prev := json.RawMessage(`{"models":[{"value":"default","defaultEffort":"medium"},{"value":"haiku","defaultEffort":""}]}`)
-	next := json.RawMessage(`{"commands":[],"models":[{"value":"default"},{"value":"haiku"},{"value":"new"}]}`)
-	var cat struct {
-		Models []map[string]any `json:"models"`
-	}
-	if err := json.Unmarshal(carryDefaultEfforts(prev, next), &cat); err != nil {
-		t.Fatal(err)
-	}
-	if cat.Models[0]["defaultEffort"] != "medium" || cat.Models[1]["defaultEffort"] != "" {
-		t.Fatalf("没抄过来: %v", cat.Models)
-	}
-	if _, ok := cat.Models[2]["defaultEffort"]; ok {
-		t.Fatal("prev 里没有的模型不该有")
-	}
-	if got := carryDefaultEfforts(json.RawMessage(`{}`), next); string(got) != string(next) {
-		t.Fatalf("prev 没有模型时原样返回: %s", got)
-	}
-}
-
-func TestStoreCatalogSkipsWithoutDefaults(t *testing.T) {
-	s := &Server{catalogs: catalogCache{items: map[string]catalogItem{}}}
-	bare := json.RawMessage(`{"models":[{"value":"default"}]}`)
-	s.storeCatalog(agentClaude, "/p", bare)
-	if len(s.catalogs.items) != 0 {
-		t.Fatal("claude 没有默认 effort 的目录不该进缓存")
-	}
-	s.storeCatalog(agentCodex, "/p", bare)
-	if len(s.catalogs.items) != 1 {
-		t.Fatal("codex 的照常缓存")
-	}
-	s.catalogs.items[agentClaude+"\x00/p"] = catalogItem{raw: json.RawMessage(`{"models":[{"value":"default","defaultEffort":"medium"}]}`)}
-	got := s.storeCatalog(agentClaude, "/p", json.RawMessage(`{"commands":[{"name":"new"}],"models":[{"value":"default"}]}`))
-	if !hasDefaultEfforts(got) || string(s.catalogs.items[agentClaude+"\x00/p"].raw) != string(got) {
-		t.Fatalf("应该抄上默认 effort 并更新缓存: %s", got)
-	}
-}
-
 func TestParseApplied(t *testing.T) {
 	m, e, ok := parseApplied(json.RawMessage(`{"effective":{},"applied":{"model":"claude-opus-5-5[1m]","effort":"medium"}}`))
 	if !ok || m != "claude-opus-5-5[1m]" || e != "medium" {
@@ -95,16 +59,6 @@ func TestParseApplied(t *testing.T) {
 	}
 }
 
-func TestEntryModel(t *testing.T) {
-	e := entryFromRecord(rec(`{"type":"assistant","message":{"role":"assistant","model":"claude-opus-4-8","content":[{"type":"text","text":"hi"}]}}`))
-	if e == nil || e.Model != "claude-opus-4-8" {
-		t.Fatalf("%+v", e)
-	}
-	if e := entryFromRecord(rec(`{"type":"assistant","message":{"role":"assistant","model":"<synthetic>","content":[{"type":"text","text":"err"}]}}`)); e == nil || e.Model != "" {
-		t.Fatalf("synthetic: %+v", e)
-	}
-}
-
 func TestChatChoiceValidate(t *testing.T) {
 	ok := []struct {
 		agent    string
@@ -113,8 +67,8 @@ func TestChatChoiceValidate(t *testing.T) {
 	}{
 		{agentClaude, ChatChoice{}, true},
 		{agentClaude, ChatChoice{Model: "opus[1m]", Effort: "xhigh", Mode: "acceptEdits"}, false},
+		{agentClaude, ChatChoice{Effort: "ultracode"}, false}, // TUI 认的档位不止目录里那几个
 		{agentClaude, ChatChoice{Effort: effortByModel}, true},
-		{agentCodex, ChatChoice{Model: "gpt-6-sol", Effort: "ultra", Mode: "full-access"}, false},
 	}
 	for _, c := range ok {
 		if err := c.c.validate(c.agent, c.defaults); err != nil {
@@ -127,7 +81,7 @@ func TestChatChoiceValidate(t *testing.T) {
 		defaults bool
 	}{
 		{agentClaude, ChatChoice{Effort: effortByModel}, false}, // 只有默认值里能写「跟着模型」
-		{agentClaude, ChatChoice{Effort: "ultra"}, true},
+		{agentClaude, ChatChoice{Effort: "Ultra Code"}, true},
 		{agentClaude, ChatChoice{Mode: "full-access"}, true},
 		{agentClaude, ChatChoice{Model: "a b"}, true},
 	}
@@ -135,5 +89,38 @@ func TestChatChoiceValidate(t *testing.T) {
 		if err := c.c.validate(c.agent, c.defaults); err == nil {
 			t.Errorf("%+v 应该不合法", c)
 		}
+	}
+}
+
+func TestWithUserModel(t *testing.T) {
+	dir := t.TempDir()
+	s := &Server{cfg: &Config{ClaudeDir: dir}}
+	raw := json.RawMessage(`{"models":[{"value":"default","displayName":"Default (recommended)","resolvedModel":"claude-opus-5-5","supportedEffortLevels":["low","medium"]},{"value":"opus","displayName":"Opus 5.5","resolvedModel":"claude-opus-5-5","supportedEffortLevels":["low","medium"],"defaultEffort":"medium"},{"value":"haiku","resolvedModel":"claude-haiku-4-5"}]}`)
+	if got := s.withUserModel(raw); string(got) != string(raw) {
+		t.Fatal("没有 settings.json 就原样")
+	}
+	os.WriteFile(filepath.Join(dir, "settings.json"), []byte(`{"model":"opus[1m]"}`), 0o644)
+	var cat struct {
+		Models []struct {
+			Value, DisplayName, ResolvedModel, DefaultEffort string
+			SupportedEffortLevels                            []string
+		} `json:"models"`
+	}
+	if err := json.Unmarshal(s.withUserModel(raw), &cat); err != nil {
+		t.Fatal(err)
+	}
+	if len(cat.Models) != 4 || cat.Models[2].Value != "claude-opus-5-5[1m]" || cat.Models[2].DisplayName != "Opus 5.5 (1M)" ||
+		cat.Models[2].DefaultEffort != "medium" || len(cat.Models[2].SupportedEffortLevels) != 2 {
+		t.Fatalf("补上 1M 那项，紧跟在 opus 后面、档位照抄: %+v", cat.Models)
+	}
+	if cat.Models[0].ResolvedModel != "claude-opus-5-5[1m]" {
+		t.Fatalf("default 指向 1M: %+v", cat.Models[0])
+	}
+	if v := catalogValue(s.withUserModel(raw), "claude-opus-5-5[1m]"); v != "claude-opus-5-5[1m]" {
+		t.Fatalf("对话里的 1M 模型选中补上的那项: %q", v)
+	}
+	os.WriteFile(filepath.Join(dir, "settings.json"), []byte(`{"model":"sonnet"}`), 0o644)
+	if got := s.withUserModel(raw); string(got) != string(raw) {
+		t.Fatal("默认不是 1M 就不补")
 	}
 }

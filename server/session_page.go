@@ -9,12 +9,12 @@ import (
 	"unicode/utf8"
 )
 
-// 打开会话（历史回看、网页对话的快照）只给最后一页，而且工具调用只带摘要：
+// 打开会话（历史回看）只给最后一页，而且工具调用只带摘要：
 //   - 分页：按 Entry 下标切；往上翻带 before=<上一页的 start> 再要一页。一页按「行」数：
 //     合并模式下一串连续的工具调用只占一行，codex 一跑几百次工具也就几行字，按条数切会要好几页才填满一屏。
 //     起点再往前挪到一轮对话的开头（用户说的那句话），第一屏别从一串工具调用中间开始
 //   - 精简：tool_use 的参数只留摘要用得到的（结构不变，长字符串截短、长数组截短），tool_result 的正文拿掉，
-//     都标上 lazy。前端展开卡片时再按 id 取全文：/api/session/tools、/api/chats/{id}/tools
+//     都标上 lazy。前端展开卡片时再按 id 取全文：/api/session/tools
 // 大会话里九成以上的字节是工具的参数和输出，页面默认又停在最底下、工具默认收着，所以第一屏几乎不受影响。
 
 const (
@@ -314,35 +314,4 @@ func (s *Server) handleSessionTools(w http.ResponseWriter, r *http.Request) {
 	}
 	s.anchorTools(tools, cwd)
 	writeJSON(w, map[string]any{"tools": tools})
-}
-
-// chatEntries：对话当前的全部 Entry。只追加不修改（/clear 是整个换掉），拿出锁外读是安全的
-func (s *Server) chatEntries(w http.ResponseWriter, r *http.Request) ([]Entry, bool) {
-	c := s.chats.Get(r.PathValue("id"))
-	if c == nil {
-		writeErr(w, http.StatusNotFound, "没有这个对话")
-		return nil, false
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.entries, true
-}
-
-// handleChatEntries：GET /api/chats/{id}/entries?before=&limit= —— 往上翻时要更早的一页
-func (s *Server) handleChatEntries(w http.ResponseWriter, r *http.Request) {
-	if all, ok := s.chatEntries(w, r); ok {
-		before, limit := pageParams(r)
-		writeJSON(w, pageOf(all, 0, before, limit))
-	}
-}
-
-// handleChatTools：GET /api/chats/{id}/tools?ids=a,b
-func (s *Server) handleChatTools(w http.ResponseWriter, r *http.Request) {
-	if all, ok := s.chatEntries(w, r); ok {
-		tools := findTools(all, toolIDs(r))
-		if c := s.chats.Get(r.PathValue("id")); c != nil {
-			s.anchorTools(tools, c.cwd)
-		}
-		writeJSON(w, map[string]any{"tools": tools})
-	}
 }

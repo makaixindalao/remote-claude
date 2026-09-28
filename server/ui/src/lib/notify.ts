@@ -1,7 +1,7 @@
 import { useSyncExternalStore } from 'react'
 import { api } from '@/lib/api'
 
-// 通知：对话完成了、等你回答、出错了。两层：
+// 通知：终端里的 Claude 做完了、等你回答、出错了。两层：
 // - 服务端发的（../../notify.go）：Web Push 发给订阅了的浏览器，ntfy / Bark 发到手机 App。页面关了、手机锁屏也收得到
 // - 页面自己弹的：这个浏览器订阅不了推送（没有 PushManager 的老浏览器）时退而求其次，得开着页面才行
 // 这个浏览器用哪种记在 localStorage：push 订阅了 / local 页面自己弹 / off
@@ -67,7 +67,7 @@ let registration: Promise<ServiceWorkerRegistration | undefined> = Promise.resol
 export function registerServiceWorker() {
   if (!('serviceWorker' in navigator) || !window.isSecureContext) return
   registration = navigator.serviceWorker.register('/sw.js').catch(() => undefined)
-  // 点了通知：service worker 让已经开着的页面自己跳到那个对话（hash 路由，不整页重新加载）
+  // 点了通知：service worker 让已经开着的页面自己跳到那个终端（hash 路由，不整页重新加载）
   navigator.serviceWorker.addEventListener('message', (e) => {
     if (e.data?.type === 'open') location.hash = new URL(e.data.url, location.origin).hash || '#/'
   })
@@ -126,7 +126,7 @@ export async function testNotify() {
   if (mode === 'push') {
     const sub = await subscribePush()
     await api('/api/notify/test', { method: 'POST', body: { channel: sub.endpoint } })
-  } else await showLocal({ title: 'rcweb 通知试一下', body: '对话完成、等你回答、出错时会这样提醒你', tag: 'rcweb-test', url: location.href })
+  } else await showLocal({ title: 'rcweb 通知试一下', body: '终端里的 Claude 做完了、等你回答、出错时会这样提醒你', tag: 'rcweb-test', url: location.href })
 }
 
 // showLocal：页面自己弹。交给 service worker 弹（手机上的 Chrome 不让页面 new Notification），没有才直接弹

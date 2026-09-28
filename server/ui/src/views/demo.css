@@ -1,0 +1,54 @@
+/* 演示页（views/demo.tsx）专用的几样：呼吸圆点（没选用）、卡住变红、页内的「减少动态」开关。
+   配色、.rc-chip、.rc-shine 已经挪到 index.css 给全站用 */
+
+/* 小号的运行标记：一颗呼吸的圆点 */
+@keyframes rc-bdot {
+  0%, 100% { transform: scale(0.68); opacity: 0.6; }
+  50% { transform: scale(1); opacity: 1; }
+}
+.rc-bdot {
+  display: inline-flex;
+  width: 1em;
+  height: 1em;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+}
+.rc-bdot::before {
+  content: '';
+  width: 0.58em;
+  height: 0.58em;
+  border-radius: 9999px;
+  background: currentColor;
+  animation: rc-bdot 2.4s ease-in-out infinite;
+  animation-delay: var(--rc-beat, 0s);
+}
+.rc-bdot.slow::before { animation-duration: 4.8s; }
+
+
+
+/* 卡住：--stall 从 0 过渡到 1，星和字往红色混；扫光停下 */
+@property --stall {
+  syntax: '<number>';
+  inherits: true;
+  initial-value: 0;
+}
+.rc-stall { transition: --stall 1.2s linear; }
+.rc-stall .rc-stall-spark { color: color-mix(in oklch, var(--rc-spark), var(--rc-error) calc(var(--stall) * 100%)); }
+.rc-stall .rc-shine.clay {
+  --b: color-mix(in oklch, var(--rc-running), var(--rc-error) calc(var(--stall) * 100%));
+  --p: color-mix(in oklch, var(--rc-running-peak), var(--rc-error) calc(var(--stall) * 100%));
+}
+.rc-stall.stuck .rc-shine { animation-play-state: paused; }
+
+/* 演示页里的「减少动态」开关：把系统设置里的效果模拟出来，新旧两边都生效 */
+.rc-demo-rm .rc-spark { animation: rc-spark-fade 2s ease-in-out infinite; }
+.rc-demo-rm .rc-spark path { animation: none; }
+.rc-demo-rm .rc-bdot::before { animation: none; }
+.rc-demo-rm .shimmer { animation: none; color: var(--muted-foreground); }
+.rc-demo-rm .rc-shine { animation: none; background: none; -webkit-text-fill-color: currentColor; color: var(--muted-foreground); }
+.rc-demo-rm .rc-shine.clay { color: var(--rc-running); }
+.rc-demo-rm .rc-ring { animation: none; }
+@media (prefers-reduced-motion: reduce) {
+  .rc-bdot::before { animation: none; }
+}

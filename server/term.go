@@ -3,11 +3,13 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"syscall"
@@ -33,7 +35,18 @@ type TmuxSession struct {
 	Activity int64  `json:"activity"`
 	Path     string `json:"path"`
 	Command  string `json:"command"` // 活动窗格里在跑的程序，界面据此标出哪些是 claude
+
+	// rcweb 起的 claude 用 hooks 报上来的状态（见 agent_status.go），别的会话没有
+	Status    string `json:"status,omitempty"`
+	Detail    string `json:"detail,omitempty"`
+	Agent     string `json:"agent,omitempty"`
+	SessionID string `json:"sessionId,omitempty"`
+	Title     string `json:"title,omitempty"`
+	Since     int64  `json:"since,omitempty"`
 }
+
+// 新对话预先定好的会话 ID（claude / grok 的 --session-id），只收标准 UUID
+var newSessionRe = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
 // tmux 会话名不能含 . 和 :，也别以 - 开头（会被当成参数）
 func validTmuxName(s string) bool {
@@ -64,36 +77,73 @@ func (s *Server) termEnv() []string {
 }
 
 func (s *Server) tmuxSessions() []TmuxSession {
-	const sep = "\x1f"
+	// 用制表符分隔：tmux 3.4 起会把输出里的其它控制字符（比如 \x1f）转义成 \037，按它切就切不开了。
+	// 制表符只在 UTF-8 环境下原样输出（termEnv 保证了 LANG）；路径里什么都可能有，放最后、只切前面几个
+	const sep = "\t"
 	format := strings.Join([]string{"#{session_name}", "#{session_attached}", "#{session_windows}",
-		"#{session_created}", "#{session_activity}", "#{session_path}", "#{pane_current_command}"}, sep)
+		"#{session_created}", "#{session_activity}", "#{pane_current_command}", "#{window_activity}", "#{session_path}"}, sep)
 	out, err := s.tmux("list-sessions", "-F", format).Output()
 	if err != nil {
-		return []TmuxSession{} // 没有 tmux server 在跑
+		// 没有 tmux server 在跑 = 确实一个会话都没有；别的错（tmux 出毛病了）不能拿空列表去清状态
+		var ee *exec.ExitError
+		if errors.As(err, &ee) && (strings.Contains(string(ee.Stderr), "no server running") || strings.Contains(string(ee.Stderr), "error connecting")) {
+			if s.status != nil {
+				s.status.sync(nil, nil, nil)
+			}
+		}
+		return []TmuxSession{}
 	}
 	list := []TmuxSession{}
+	output := map[string]int64{} // 窗口最后一次有输出的时间：判断 running 是不是其实早停了
 	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
-		f := strings.Split(line, sep)
-		if len(f) != 7 {
+		f := strings.SplitN(line, sep, 8)
+		if len(f) != 8 {
 			continue
 		}
 		atoi := func(s string) int64 { n, _ := strconv.ParseInt(s, 10, 64); return n }
 		list = append(list, TmuxSession{
 			Name: f[0], Attached: int(atoi(f[1])), Windows: int(atoi(f[2])),
-			Created: atoi(f[3]) * 1000, Activity: atoi(f[4]) * 1000, Path: f[5], Command: f[6],
+			Created: atoi(f[3]) * 1000, Activity: atoi(f[4]) * 1000, Command: f[5], Path: f[7],
 		})
+		output[f[0]] = atoi(f[6]) * 1000
+	}
+	// 有输出却一行都没认出来：格式对不上（见上面分隔符的事），别当成会话全没了
+	if s.status != nil && (len(list) > 0 || strings.TrimSpace(string(out)) == "") {
+		states := s.status.sync(list, output, s.backgroundOf(list))
+		for i := range list {
+			if a, ok := states[list[i].Name]; ok {
+				t := &list[i]
+				t.Status, t.Detail, t.Agent, t.SessionID, t.Title, t.Since = a.Status, a.Detail, a.Agent, a.SessionID, a.Title, a.Since
+			}
+		}
 	}
 	return list
+}
+
+// backgroundOf：停着（done / idle / background）的那些 claude，后台还有没有命令、子代理在跑
+func (s *Server) backgroundOf(list []TmuxSession) map[string]bool {
+	if s.chats == nil {
+		return nil
+	}
+	out := map[string]bool{}
+	for _, t := range list {
+		if a, ok := s.status.get(t.Name); ok && (a.Status == "done" || a.Status == "idle" || a.Status == "background") {
+			out[t.Name] = s.chats.hasBackground(t.Name)
+		}
+	}
+	return out
 }
 
 func (s *Server) tmuxHas(name string) bool {
 	return s.tmux("has-session", "-t", "="+name).Run() == nil
 }
 
-// agentCommand 是 tmux 里跑的那条命令。claude 和 scc 拼的是同一条：摘掉 TMUX（否则 claude 降到 256 色），
+// agentCommand 是 tmux 会话 name 里跑的那条命令。claude 和 scc 拼的是同一条：摘掉 TMUX（否则 claude 降到 256 色），
 // 默认补 --dangerously-skip-permissions，root 下配 IS_SANDBOX=1（见 docs/03-scc.md）。
 // codex / grok 照此补各自「不再逐个确认」的开关，续会话各用各的参数。
-func (s *Server) agentCommand(agent, resume string) string {
+// newID 是新对话预先定好的会话 ID（claude / grok 的 --session-id），和 resume 二选一。
+// claude 另外：--add-dir 网页上传目录（上传的文件在这，见 uploads.go），--settings 挂上报状态的 hooks（见 hooks.go）
+func (s *Server) agentCommand(agent, name, resume, newID string) string {
 	skip := s.cfg.TermSkipPermissions
 	parts := []string{"env", "-u", "TMUX", "-u", "TMUX_PANE"}
 	if skip && agent == agentClaude {
@@ -109,6 +159,9 @@ func (s *Server) agentCommand(agent, resume string) string {
 			parts = append(parts, "resume", resume)
 		}
 	case agentGrok:
+		if newID != "" {
+			parts = append(parts, "--session-id", newID)
+		}
 		if skip {
 			parts = append(parts, "--always-approve")
 		}
@@ -119,11 +172,26 @@ func (s *Server) agentCommand(agent, resume string) string {
 		if skip {
 			parts = append(parts, "--dangerously-skip-permissions")
 		}
-		if resume != "" {
-			parts = append(parts, "--resume", resume)
-		}
+		parts = append(parts, s.claudeTail(name, resume, newID)...)
 	}
 	return strings.Join(parts, " ")
+}
+
+// claudeTail：claude 命令行的后半截 —— 续哪个会话 / 新会话的 ID，上传目录，上报状态的 hooks
+func (s *Server) claudeTail(name, resume, newID string) []string {
+	var parts []string
+	if resume != "" {
+		parts = append(parts, "--resume", resume)
+	}
+	if newID != "" {
+		parts = append(parts, "--session-id", newID)
+	}
+	// --add-dir 后面能跟好几个目录，所以放在最后几个，后面只能再跟 --xxx 形式的参数
+	parts = append(parts, "--add-dir", shq(uploadDir()))
+	if hooks := s.claudeHookSettings(name); hooks != "" {
+		parts = append(parts, "--settings", shq(hooks))
+	}
+	return parts
 }
 
 // 新建会话。在 systemd 服务里跑时，第一次起 tmux 会连 tmux server 一起起，而 server 会落在
@@ -162,23 +230,31 @@ func (s *Server) handleTmuxList(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, s.tmuxSessions())
 }
 
-// /ws/term?session=<名字>&mode=attach|claude|codex|grok|shell&project=<项目>&resume=<会话 ID>&dir=<目录>&status=off&cols=&rows=
+// /ws/term?session=<名字>&mode=attach|claude|codex|grok|shell&project=<项目>&resume=<会话 ID>&new=<UUID>&dir=<目录>&status=off&cols=&rows=
 //
 //	attach             只接回已有会话，不存在就报错（从会话列表点进来的）
 //	claude/codex/grok  不存在就新建并在里面跑对应的 CLI（默认 claude），resume 是那个 CLI 的会话 ID
 //	shell              不存在就新建一个普通 shell
 //
+// new 是「新对话」预先定好的会话 ID：claude / grok 用 --session-id 起，tmux 名和「终端里继续」拼的一样
+// （cc-<目录名>-<ID 前 8 位>）。这个 ID 的会话已经有记录了（刷新页面时 claude 已经退出）就改成续它。
+// 连上以后页面发 {"type":"presence","visible":true|false}：在前台看着这个终端时不发通知（见 agent_status.go）
+//
 // dir 指定新建时的工作目录（必须在 RCWEB_ROOT 下，比如 worktree 里的对话）；
-// status=off 关掉 tmux 状态栏：对话页右侧的终端面板要看起来像一个普通 shell
+// status=off 关掉 tmux 状态栏：会话记录页右侧的终端面板要看起来像一个普通 shell
 func (s *Server) handleTermWS(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	name, mode, resume := q.Get("session"), q.Get("mode"), q.Get("resume")
+	name, mode, resume, newID := q.Get("session"), q.Get("mode"), q.Get("resume"), q.Get("new")
 	if !validTmuxName(name) {
 		writeErr(w, http.StatusBadRequest, "会话名不合法")
 		return
 	}
 	if resume != "" && !sessionIDRe.MatchString(resume) {
 		writeErr(w, http.StatusBadRequest, "会话 ID 不合法")
+		return
+	}
+	if newID != "" && (!newSessionRe.MatchString(newID) || resume != "") {
+		writeErr(w, http.StatusBadRequest, "new 要是 UUID，而且不能和 resume 一起用")
 		return
 	}
 	agent := agentClaude
@@ -201,6 +277,11 @@ func (s *Server) handleTermWS(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			dir = path
+			if newID != "" {
+				if _, ok := s.findSession(path, agent, newID); ok {
+					resume, newID = newID, ""
+				}
+			}
 			if resume != "" {
 				if info, ok := s.findSession(path, agent, resume); ok && isDir(info.Cwd) {
 					dir = info.Cwd
@@ -221,7 +302,10 @@ func (s *Server) handleTermWS(w http.ResponseWriter, r *http.Request) {
 		}
 		command := ""
 		if mode != "shell" {
-			command = s.agentCommand(agent, resume)
+			if agent == agentCodex {
+				newID = "" // codex 没有 --session-id
+			}
+			command = s.agentCommand(agent, name, resume, newID)
 		}
 		if err := s.tmuxCreate(name, dir, command, cols, rows); err != nil {
 			writeErr(w, http.StatusInternalServerError, "建 tmux 会话失败: "+err.Error())
@@ -296,6 +380,13 @@ func (s *Server) handleTermWS(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
+	watching := false
+	defer func() {
+		if watching {
+			s.status.watch(name, false)
+			s.chats.termVisible(name, false)
+		}
+	}()
 	for {
 		typ, data, err := conn.Read(ctx)
 		if err != nil {
@@ -310,9 +401,22 @@ func (s *Server) handleTermWS(w http.ResponseWriter, r *http.Request) {
 		var msg struct {
 			Type       string `json:"type"`
 			Cols, Rows int
+			Visible    bool `json:"visible"`
 		}
-		if json.Unmarshal(data, &msg) == nil && msg.Type == "resize" && msg.Cols > 0 && msg.Rows > 0 {
-			_ = pty.Setsize(ptmx, &pty.Winsize{Cols: uint16(min(msg.Cols, 500)), Rows: uint16(min(msg.Rows, 200))})
+		if json.Unmarshal(data, &msg) != nil {
+			continue
+		}
+		switch msg.Type {
+		case "resize":
+			if msg.Cols > 0 && msg.Rows > 0 {
+				_ = pty.Setsize(ptmx, &pty.Winsize{Cols: uint16(min(msg.Cols, 500)), Rows: uint16(min(msg.Rows, 200))})
+			}
+		case "presence":
+			if msg.Visible != watching {
+				watching = msg.Visible
+				s.status.watch(name, watching)
+				s.chats.termVisible(name, watching) // 终端页在前台：等着的权限请求交给 TUI 自己问
+			}
 		}
 	}
 }

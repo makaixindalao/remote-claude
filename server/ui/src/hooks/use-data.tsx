@@ -2,16 +2,17 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import { toast } from 'sonner'
 import { AttentionSignals } from '@/components/attention'
 import { agentOf, type Agent } from '@/lib/agents'
-import { api, type ChatInfo, type Project, type SessionInfo, type TmuxSession } from '@/lib/api'
+import { api, type Project, type SessionInfo, type TmuxSession } from '@/lib/api'
+import { readLocal, writeLocal } from '@/lib/cache'
 
-// 侧栏和首页共用的数据：项目、网页对话、tmux 会话，以及侧栏里展开了的项目各自的会话列表。
-// 页面可见时每 10 秒全刷一次；在后台时只拉对话列表，好让标签页标题 / 通知知道有对话在等你。
+// 侧栏和首页共用的数据：项目、tmux 会话（带 claude 的状态），以及侧栏里展开了的项目各自的会话列表。
+// 页面可见时每 10 秒全刷一次；在后台时只拉 tmux 列表，好让标签页标题 / 通知知道有会话在等你。
+// 上次拿到的存在浏览器里（lib/cache.ts）：打开页面先摆出来，服务器的到了再换上
 
 export type SessionFilter = 'active' | 'archived' | 'all'
 
 type Data = {
   projects: Project[]
-  chats: ChatInfo[]
   tmux: TmuxSession[]
   sessions: Record<string, SessionInfo[]> // 只有展开了的项目才有，按 sessionFilter 筛过
   expanded: Set<string>
@@ -36,14 +37,20 @@ function loadExpanded() {
   }
 }
 
+type Cached = { projects: Project[]; tmux: TmuxSession[]; sessions: Record<string, SessionInfo[]>; agents: Agent[] }
+const CACHE_KEY = 'data'
+
 export function DataProvider({ children }: { children: ReactNode }) {
-  const [projects, setProjects] = useState<Project[]>([])
-  const [chats, setChats] = useState<ChatInfo[]>([])
-  const [tmux, setTmux] = useState<TmuxSession[]>([])
-  const [sessions, setSessions] = useState<Record<string, SessionInfo[]>>({})
+  const [cached] = useState(() => readLocal<Cached>(CACHE_KEY))
+  const [projects, setProjects] = useState<Project[]>(cached?.projects ?? [])
+  const [tmux, setTmux] = useState<TmuxSession[]>(cached?.tmux ?? [])
+  const [sessions, setSessions] = useState<Record<string, SessionInfo[]>>(cached?.sessions ?? {})
   const [expanded, setExpanded] = useState(loadExpanded)
-  const [loaded, setLoaded] = useState(false)
-  const [agents, setAgents] = useState<Agent[]>(['claude'])
+  // fresh：服务器的已经到了一次。loaded（页面据此不再显示骨架）有缓存就算；通知只看 fresh ——
+  // 缓存和最新的之间的差别不是「刚刚发生的」，别拿来弹通知
+  const [fresh, setFresh] = useState(false)
+  const loaded = fresh || !!cached
+  const [agents, setAgents] = useState<Agent[]>(cached?.agents ?? ['claude'])
   const [sessionFilter, setFilter] = useState<SessionFilter>('active')
   const expandedRef = useRef(expanded)
   expandedRef.current = expanded
@@ -65,16 +72,14 @@ export function DataProvider({ children }: { children: ReactNode }) {
   }, [])
 
   const refresh = useCallback(async () => {
-    const [p, c, t] = await Promise.allSettled([
+    const [p, t] = await Promise.allSettled([
       api<Project[]>('/api/projects'),
-      api<ChatInfo[]>('/api/chats'),
       api<TmuxSession[]>('/api/tmux'),
       loadSessions([...expandedRef.current]),
     ])
     if (p.status === 'fulfilled') setProjects(p.value)
-    if (c.status === 'fulfilled') setChats(c.value)
     if (t.status === 'fulfilled') setTmux(t.value)
-    setLoaded(true)
+    setFresh(true)
   }, [loadSessions])
 
   // 装了哪些 CLI 不会变，登录后问一次
@@ -84,22 +89,22 @@ export function DataProvider({ children }: { children: ReactNode }) {
       .catch(() => {})
   }, [])
 
-  const refreshChats = useCallback(() => {
-    api<ChatInfo[]>('/api/chats')
-      .then(setChats)
+  const refreshTmux = useCallback(() => {
+    api<TmuxSession[]>('/api/tmux')
+      .then(setTmux)
       .catch(() => {})
   }, [])
 
   useEffect(() => {
     refresh()
-    const timer = setInterval(() => (document.visibilityState === 'visible' ? refresh() : refreshChats()), 10_000)
+    const timer = setInterval(() => (document.visibilityState === 'visible' ? refresh() : refreshTmux()), 10_000)
     const onVisible = () => document.visibilityState === 'visible' && refresh()
     document.addEventListener('visibilitychange', onVisible)
     return () => {
       clearInterval(timer)
       document.removeEventListener('visibilitychange', onVisible)
     }
-  }, [refresh, refreshChats])
+  }, [refresh, refreshTmux])
 
   const toggleProject = useCallback(
     (name: string) => {
@@ -165,10 +170,14 @@ export function DataProvider({ children }: { children: ReactNode }) {
     [refresh],
   )
 
+  // 服务器的到了就记下来，下次打开先用它
+  useEffect(() => {
+    if (fresh) writeLocal(CACHE_KEY, { projects, tmux, sessions, agents } satisfies Cached)
+  }, [fresh, projects, tmux, sessions, agents])
+
   const value = useMemo(
     () => ({
       projects,
-      chats,
       tmux,
       sessions,
       expanded,
@@ -181,11 +190,11 @@ export function DataProvider({ children }: { children: ReactNode }) {
       archiveSession,
       deleteSession,
     }),
-    [projects, chats, tmux, sessions, expanded, sessionFilter, setSessionFilter, loaded, agents, refresh, toggleProject, archiveSession, deleteSession],
+    [projects, tmux, sessions, expanded, sessionFilter, setSessionFilter, loaded, agents, refresh, toggleProject, archiveSession, deleteSession],
   )
   return (
     <DataContext.Provider value={value}>
-      <AttentionSignals chats={chats} loaded={loaded} />
+      <AttentionSignals tmux={tmux} loaded={fresh} />
       {children}
     </DataContext.Provider>
   )

@@ -1,0 +1,463 @@
+package main
+
+import (
+	"encoding/json"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+// 子代理（Agent / Task 工具派出去的）：claude 把每个子代理的来回写在
+// <会话文件去掉 .jsonl>/subagents/agent-<agentId>.jsonl，旁边的 .meta.json 记着类型、描述和派它的那次 tool_use id。
+//
+//   - 哪些还在跑：跟着主会话文件读（见 room.syncLocked → noteAgents）。Agent 调用发出去算开始；同步的等到它的
+//     tool_result 算完，后台的（run_in_background）tool_result 只是「已启动」，等 <task-notification> 报了状态才算完，
+//     TaskStop 停掉的也算完；SendMessage 能把停了的子代理叫回来接着干（结果里带 resumedAgentId），那就又算在跑。
+//     rcweb 起来之前就结束、又没留下通知的，看它的文件一刻钟没动就不算了
+//   - 在干嘛：读它文件的最后一截，最近一次调用的工具（或者最近说的话）
+//   - 点开看过程：/api/chats/{id}/agent、/api/session/agent 按 tool_use id 找到它的文件，和会话记录一样分页、精简
+
+// 后台命令（Bash 的 run_in_background）也记在这张表里（Kind = shell）：结果里带 backgroundTaskId，完了同样有
+// <task-notification>、也能被 TaskStop 停掉。它不写自己的会话文件、可以一跑一小时不出声，所以不按「一刻钟没动」判断，
+// 而是看 TUI 状态栏上那个「N shells」（见 chat.go lookAtPane、runningTasks）
+type Subagent struct {
+	Kind        string `json:"kind,omitempty"` // 空 = 子代理，shell = 后台命令
+	ToolUseID   string `json:"toolUseId"`
+	AgentID     string `json:"agentId,omitempty"`
+	Type        string `json:"type,omitempty"` // subagent_type：general-purpose、Explore …
+	Description string `json:"description,omitempty"`
+	Background  bool   `json:"background,omitempty"`
+	StartedAt   int64  `json:"startedAt"`
+	Step        string `json:"step,omitempty"`      // 最近一次调用的工具：「Bash · go test ./...」，或者最近说的一句话
+	UpdatedAt   int64  `json:"updatedAt,omitempty"` // 它的文件最后一次写入
+
+	done bool
+}
+
+const agentStale = 15 * time.Minute
+
+var (
+	notifTaskRe   = regexp.MustCompile(`<task-id>([^<]+)</task-id>`)
+	notifToolRe   = regexp.MustCompile(`<tool-use-id>([^<]+)</tool-use-id>`)
+	notifStatusRe = regexp.MustCompile(`<status>([^<]+)</status>`)
+)
+
+// agentRecord：主会话文件一行里和子代理有关的
+type agentRecord struct {
+	Type          string          `json:"type"`
+	IsSidechain   bool            `json:"isSidechain"`
+	Timestamp     string          `json:"timestamp"`
+	ToolUseResult json.RawMessage `json:"toolUseResult"`
+	Message       *struct {
+		Content json.RawMessage `json:"content"`
+	} `json:"message"`
+	// 插进这一轮的通知（queued_command）：后台任务在 Claude 忙的时候做完，通知就走这里，不是 user 消息
+	Attachment *struct {
+		Type   string          `json:"type"`
+		Prompt json.RawMessage `json:"prompt"`
+	} `json:"attachment"`
+}
+
+// noteAgents 按主会话文件的一行更新子代理表（key 是派它的 tool_use id）
+func noteAgents(agents map[string]*Subagent, line []byte) {
+	var r agentRecord
+	if json.Unmarshal(line, &r) != nil || r.IsSidechain {
+		return
+	}
+	if r.Type == "attachment" {
+		var text string
+		if r.Attachment != nil && r.Attachment.Type == "queued_command" && json.Unmarshal(r.Attachment.Prompt, &text) == nil {
+			noteTaskDone(agents, text)
+		}
+		return
+	}
+	if r.Message == nil {
+		return
+	}
+	var text string
+	var blocks []struct {
+		Type      string          `json:"type"`
+		ID        string          `json:"id"`
+		Name      string          `json:"name"`
+		Input     json.RawMessage `json:"input"`
+		ToolUseID string          `json:"tool_use_id"`
+		Text      string          `json:"text"`
+	}
+	if json.Unmarshal(r.Message.Content, &text) != nil {
+		_ = json.Unmarshal(r.Message.Content, &blocks)
+	}
+	switch r.Type {
+	case "assistant":
+		for _, b := range blocks {
+			if b.Type != "tool_use" {
+				continue
+			}
+			switch b.Name {
+			case "Bash":
+				var in struct {
+					Command     string `json:"command"`
+					Description string `json:"description"`
+					Background  any    `json:"run_in_background"`
+				}
+				_ = json.Unmarshal(b.Input, &in)
+				if in.Background == true || in.Background == "true" {
+					agents[b.ID] = &Subagent{Kind: "shell", ToolUseID: b.ID, Description: in.Description, Step: oneLine(in.Command, 120),
+						Background: true, StartedAt: stampedAt("", r.Timestamp).t}
+				}
+			case "Agent", "Task":
+				var in struct {
+					Description string `json:"description"`
+					Type        string `json:"subagent_type"`
+					Background  any    `json:"run_in_background"` // true，或者字符串 "true"
+				}
+				_ = json.Unmarshal(b.Input, &in)
+				bg := in.Background == true || in.Background == "true"
+				agents[b.ID] = &Subagent{ToolUseID: b.ID, Type: in.Type, Description: in.Description, Background: bg, StartedAt: stampedAt("", r.Timestamp).t}
+			case "TaskStop":
+				var in struct {
+					TaskID string `json:"task_id"`
+				}
+				_ = json.Unmarshal(b.Input, &in)
+				for _, a := range agents {
+					if in.TaskID != "" && (a.AgentID == in.TaskID || a.ToolUseID == in.TaskID) {
+						a.done = true
+					}
+				}
+			}
+		}
+	case "user":
+		for _, b := range blocks {
+			if b.Type == "text" {
+				text += b.Text
+			}
+			if b.Type != "tool_result" {
+				continue
+			}
+			var res struct {
+				IsAsync bool   `json:"isAsync"`
+				AgentID string `json:"agentId"`
+				Resumed string `json:"resumedAgentId"`
+				TaskID  string `json:"backgroundTaskId"` // 后台命令
+			}
+			_ = json.Unmarshal(r.ToolUseResult, &res)
+			if res.Resumed != "" {
+				resumeAgent(agents, res.Resumed, stampedAt("", r.Timestamp).t)
+				continue
+			}
+			a := agents[b.ToolUseID]
+			if a == nil {
+				continue
+			}
+			if a.Kind == "shell" {
+				// 真在后台跑起来了才有 task id；被拦下、出错的就没有
+				if a.AgentID = res.TaskID; res.TaskID == "" {
+					a.done = true
+				}
+				continue
+			}
+			if res.AgentID != "" {
+				a.AgentID = res.AgentID
+			}
+			if res.IsAsync {
+				a.Background = true // 后台的：这只是「已启动」
+			} else {
+				a.done = true
+			}
+		}
+		noteTaskDone(agents, text)
+	}
+}
+
+// noteTaskDone：<task-notification> 报了做完（或失败、被停）的，标成结束
+func noteTaskDone(agents map[string]*Subagent, text string) {
+	if !strings.Contains(text, "<task-notification>") {
+		return
+	}
+	// 一条通知里可能报好几个（「6 background agents …」），状态是同一个
+	st := notifStatusRe.FindStringSubmatch(text)
+	if st == nil || st[1] == "running" {
+		return
+	}
+	ids := map[string]bool{}
+	for _, m := range notifTaskRe.FindAllStringSubmatch(text, -1) {
+		ids[m[1]] = true
+	}
+	for _, m := range notifToolRe.FindAllStringSubmatch(text, -1) {
+		ids[m[1]] = true
+	}
+	for _, a := range agents {
+		if ids[a.ToolUseID] || (a.AgentID != "" && ids[a.AgentID]) {
+			a.done = true
+		}
+	}
+}
+
+// resumeAgent：SendMessage 把一个子代理叫回来了。之前没见过它（派它的那次在更早的会话里）就按 agentId 记一条
+func resumeAgent(agents map[string]*Subagent, id string, at int64) {
+	for _, a := range agents {
+		if a.AgentID == id {
+			a.done, a.StartedAt, a.Background = false, at, true
+			return
+		}
+	}
+	agents["agent:"+id] = &Subagent{AgentID: id, Background: true, StartedAt: at}
+}
+
+// ---- 找子代理的文件 ----
+
+func subagentDir(sessionFile string) string {
+	return filepath.Join(strings.TrimSuffix(sessionFile, ".jsonl"), "subagents")
+}
+
+// agentMetas：tool_use id → agentId，按目录缓存，目录变了（多了子代理）再读
+var agentMetas struct {
+	sync.Mutex
+	m map[string]agentMetaCache
+}
+
+type agentMetaCache struct {
+	mtime  time.Time
+	byTool map[string]string
+	types  map[string]string // agentId → agentType（同步子代理的结果里没有 agentId 时也能显示类型）
+}
+
+func agentByTool(sessionFile, toolUseID string) string {
+	dir := subagentDir(sessionFile)
+	fi, err := os.Stat(dir)
+	if err != nil {
+		return ""
+	}
+	agentMetas.Lock()
+	defer agentMetas.Unlock()
+	if agentMetas.m == nil {
+		agentMetas.m = map[string]agentMetaCache{}
+	}
+	c, ok := agentMetas.m[dir]
+	if !ok || !c.mtime.Equal(fi.ModTime()) {
+		c = agentMetaCache{mtime: fi.ModTime(), byTool: map[string]string{}, types: map[string]string{}}
+		files, _ := filepath.Glob(filepath.Join(dir, "agent-*.meta.json"))
+		for _, f := range files {
+			data, err := os.ReadFile(f)
+			if err != nil {
+				continue
+			}
+			var m struct {
+				ToolUseID string `json:"toolUseId"`
+				AgentType string `json:"agentType"`
+			}
+			if json.Unmarshal(data, &m) != nil || m.ToolUseID == "" {
+				continue
+			}
+			id := strings.TrimSuffix(strings.TrimPrefix(filepath.Base(f), "agent-"), ".meta.json")
+			c.byTool[m.ToolUseID] = id
+			c.types[id] = m.AgentType
+		}
+		agentMetas.m[dir] = c
+	}
+	return c.byTool[toolUseID]
+}
+
+type agentMetaFile struct {
+	ToolUseID   string `json:"toolUseId"`
+	AgentType   string `json:"agentType"`
+	Description string `json:"description"`
+}
+
+func agentMeta(sessionFile, agentID string) *agentMetaFile {
+	p := agentFile(sessionFile, agentID)
+	if p == "" {
+		return nil
+	}
+	data, err := os.ReadFile(strings.TrimSuffix(p, ".jsonl") + ".meta.json")
+	if err != nil {
+		return nil
+	}
+	var m agentMetaFile
+	if json.Unmarshal(data, &m) != nil {
+		return nil
+	}
+	return &m
+}
+
+func agentFile(sessionFile, agentID string) string {
+	if agentID == "" || strings.ContainsAny(agentID, "/\\.") {
+		return ""
+	}
+	return filepath.Join(subagentDir(sessionFile), "agent-"+agentID+".jsonl")
+}
+
+// agentStep：子代理最近在干嘛 —— 文件最后一截里最近的一次工具调用，或者最近说的一句话
+func agentStep(path string) (step string, updated int64) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", 0
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return "", 0
+	}
+	const tail = 96 << 10
+	if fi.Size() > tail {
+		_, _ = f.Seek(fi.Size()-tail, io.SeekStart)
+	}
+	data, _ := io.ReadAll(f)
+	lines := strings.Split(string(data), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		var r record
+		if json.Unmarshal([]byte(lines[i]), &r) != nil || r.Type != "assistant" || r.Message == nil {
+			continue
+		}
+		var blocks []rawBlock
+		if json.Unmarshal(r.Message.Content, &blocks) != nil {
+			continue
+		}
+		for j := len(blocks) - 1; j >= 0; j-- {
+			b := blocks[j]
+			switch {
+			case b.Type == "tool_use":
+				if hint := inputHint(b.Input); hint != "" {
+					return b.Name + " · " + hint, fi.ModTime().UnixMilli()
+				}
+				return b.Name, fi.ModTime().UnixMilli()
+			case b.Type == "text" && strings.TrimSpace(b.Text) != "":
+				return oneLine(b.Text, 120), fi.ModTime().UnixMilli()
+			}
+		}
+	}
+	return "", fi.ModTime().UnixMilli()
+}
+
+// inputHint：工具参数里最能说明在干嘛的一个短字段
+func inputHint(raw json.RawMessage) string {
+	var in map[string]any
+	if json.Unmarshal(raw, &in) != nil {
+		return ""
+	}
+	for _, k := range []string{"description", "command", "file_path", "path", "pattern", "query", "url", "prompt"} {
+		if v, ok := in[k].(string); ok && strings.TrimSpace(v) != "" {
+			return oneLine(v, 100)
+		}
+	}
+	return ""
+}
+
+// runningAgents：还在跑的子代理，补上文件、最近一步；按开始时间排
+func runningAgents(sessionFile string, agents map[string]*Subagent) []Subagent {
+	out := []Subagent{}
+	now := time.Now()
+	for _, a := range agents {
+		if a.done {
+			continue
+		}
+		if a.Kind == "shell" {
+			out = append(out, *a)
+			continue
+		}
+		if a.AgentID == "" {
+			a.AgentID = agentByTool(sessionFile, a.ToolUseID)
+		}
+		if a.ToolUseID == "" { // 叫回来的、派它的那次不在这个会话文件里：类型、描述从 .meta.json 补
+			if m := agentMeta(sessionFile, a.AgentID); m != nil {
+				a.ToolUseID, a.Type, a.Description = m.ToolUseID, m.AgentType, m.Description
+			}
+		}
+		c := *a
+		c.Step, c.UpdatedAt = agentStep(agentFile(sessionFile, a.AgentID))
+		last := max(c.UpdatedAt, c.StartedAt)
+		if last > 0 && now.Sub(time.UnixMilli(last)) > agentStale {
+			a.done = true // 早就不动了：多半是 rcweb 起来之前就结束了，又没留下通知
+			continue
+		}
+		out = append(out, c)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].StartedAt < out[j].StartedAt })
+	return out
+}
+
+// ---- HTTP：子代理的过程 ----
+
+func readAgentEntries(path string) ([]Entry, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	var out []Entry
+	err = eachLine(f, 32<<20, func(line []byte) bool {
+		var r record
+		if json.Unmarshal(line, &r) == nil {
+			if e := entryFrom(&r, true); e != nil {
+				out = append(out, *e)
+			}
+		}
+		return true
+	})
+	if n := len(out) - sessionLimit; n > 0 {
+		out = out[n:]
+	}
+	return out, err
+}
+
+// writeAgent：?tool=<派它的 tool_use id>（或 agent=<agentId>）给一页（before= 往上翻）；再带 ids= 就是取那几个工具的全文
+func (s *Server) writeAgent(w http.ResponseWriter, r *http.Request, sessionFile, cwd string) {
+	q := r.URL.Query()
+	id := q.Get("agent")
+	if id == "" {
+		id = agentByTool(sessionFile, q.Get("tool"))
+	}
+	path := agentFile(sessionFile, id)
+	if path == "" {
+		writeErr(w, http.StatusNotFound, "找不到这个子代理的记录")
+		return
+	}
+	entries, err := readAgentEntries(path)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "读不了这个子代理的记录")
+		return
+	}
+	if q.Get("ids") != "" {
+		tools := findTools(entries, toolIDs(r))
+		s.anchorTools(tools, cwd)
+		writeJSON(w, map[string]any{"tools": tools})
+		return
+	}
+	before, limit := pageParams(r)
+	writeJSON(w, map[string]any{"agentId": id, "page": pageOf(entries, 0, before, limit)})
+}
+
+// GET /api/chats/{id}/agent?tool=
+func (s *Server) handleChatAgent(w http.ResponseWriter, r *http.Request) {
+	a, ok := s.status.get(r.PathValue("id"))
+	if !ok {
+		writeErr(w, http.StatusNotFound, "没有这个对话")
+		return
+	}
+	s.writeAgent(w, r, s.transcriptPath(a), a.Cwd)
+}
+
+// GET /api/session/agent?project=&id=&tool=（会话记录页，只有 claude 的会话有子代理文件）
+func (s *Server) handleSessionAgent(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	path, ok := s.projectPath(q.Get("project"))
+	if !ok {
+		writeErr(w, http.StatusNotFound, "没有这个项目")
+		return
+	}
+	info, ok := s.findSession(path, agentClaude, q.Get("id"))
+	if !ok {
+		writeErr(w, http.StatusNotFound, "没有这个会话")
+		return
+	}
+	cwd := info.Cwd
+	if !isDir(cwd) || !underDir(path, cwd) {
+		cwd = path
+	}
+	s.writeAgent(w, r, info.path, cwd)
+}

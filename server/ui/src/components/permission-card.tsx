@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from 'react'
-import { MessageCircleQuestionIcon, ShieldQuestionIcon, TriangleAlertIcon } from 'lucide-react'
+import { ShieldQuestionIcon, TriangleAlertIcon } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from '@/components/ui/card'
@@ -156,21 +156,16 @@ function ToolPermissionCard({ req, onAnswer, agent = 'claude', autoFocus }: Prop
   )
 }
 
-// 选项按钮和键盘操作在 ask-question.tsx，会话记录里显示历史选择也用它
+// 选项列表和键盘操作在 ask-question.tsx（会话记录里显示当时选了什么也在那）。卡片本身不另起标题，题目那一行就是标题
 function QuestionCard({ req, onAnswer, agent = 'claude' }: Props) {
   const questions = questionsOf(req.input)
   const [busy, setBusy] = useState(false)
   return (
-    <Card size="sm" className="border-primary/30 ring-primary/15">
-      <CardHeader>
-        <CardTitle className="flex items-center gap-2 text-sm">
-          <MessageCircleQuestionIcon className="size-4 text-primary" />
-          {agentLabel[agent]} 有问题想问你
-        </CardTitle>
-      </CardHeader>
+    <Card size="sm" className="gap-0 border-primary/30 py-3 ring-primary/15">
       <CardContent>
         <QuestionForm
           questions={questions}
+          who={agentLabel[agent]}
           busy={busy}
           onSubmit={(answers) => setBusy(onAnswer({ id: req.id, choice: 'allow', answers }))}
           onSkip={() => setBusy(onAnswer({ id: req.id, choice: 'deny', message: 'The user declined to answer.' }))}

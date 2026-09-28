@@ -2,7 +2,7 @@ import { useSyncExternalStore } from 'react'
 import type { ToolDetails } from '@/lib/tool-details'
 
 // 右侧面板里打开的东西：一个文件，或者改动（diff）。消息里的文件名、工具卡片里的路径点一下就调 openFile，
-// 每轮末尾的改动卡片点一下调 openDiff。面板在对话页 / 会话页里按那一页的工作目录去解析相对路径
+// 每轮末尾的改动卡片点一下调 openDiff。面板在会话记录页里按那一页的工作目录去解析相对路径
 
 // 一轮对话里改过的一个文件：路径是工具给的（一般是绝对路径），行数是这一轮里几次改动加起来的
 export type TurnChange = { path: string; add: number; del: number; status?: string; tools: string[] }

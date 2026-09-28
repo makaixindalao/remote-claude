@@ -23,6 +23,7 @@ import type { Catalog, CommandInfo, ModelInfo } from '@/lib/api'
 import { isTouch } from '@/lib/format'
 import { modelName, optionName, sameModel } from '@/lib/models'
 import type { Settings } from '@/lib/prefs'
+import { modeColor } from '@/lib/palette'
 import { cn } from '@/lib/utils'
 
 // 输入框：打 / 弹出斜杠命令菜单（CLI 报的全部命令 + 网页自己的几个），
@@ -31,7 +32,7 @@ import { cn } from '@/lib/utils'
 // 三样都显示具体的值：模型是 Opus 5.5 (1M) 而不是「Default」，effort 没选也写出实际用的那一档；
 // 对话里实际回复的模型和选的不一样（被降级）时，模型那一格标黄。
 
-// 网页自己处理的命令（TUI 专有、headless 下没有的）
+// 网页自己处理的命令（结束对话、切到终端这类不是发给 claude 的）
 export type WebCommand = { name: string; description: string; argumentHint?: string; run: (args: string) => void }
 
 type Item = CommandInfo & { web?: WebCommand }
@@ -277,7 +278,7 @@ export function Composer({
           </div>
         )}
 
-        {dragging && <DropOverlay agent={agent} />}
+        {dragging && <DropOverlay title="松开，加到消息里" hint={`文件传到服务器上，把路径告诉 ${agentLabel[agent]}；图片它会自己打开看`} />}
         {/* 输入框一进页面就聚焦，焦点态常驻，所以只换边框色，不加一圈光晕 */}
         <div className="rounded-xl border bg-card shadow-xs transition-colors focus-within:border-ring/70">
           <AttachmentTray att={att} />
@@ -374,18 +375,31 @@ type PickerProps = {
 function pickerOptions(agent: Agent, catalog: Catalog | undefined, settings: Settings, live?: LiveModel) {
   const models = catalog?.models ?? []
   const current = models.find((m) => m.value === settings.model)
+  // 全名（上次实际用的具体模型，比如 claude-opus-5-5[1m]）在目录里没有同名的一项：档位、默认 effort 看同一个模型的那项
+  const family = current ?? findModel(models, settings.model)
   // 目录还没到时 claude 先给全部档位（codex / grok 的档位随模型变，等目录）；Haiku 这种不支持 effort 的就不显示
-  const efforts = catalog?.models ? (current?.supportedEffortLevels ?? []) : agent === 'claude' ? ALL_EFFORTS : []
-  // 模型：对话里以最近一条回复实际用的为准，其次是 CLI 解析成的全名；还没开的新对话看目录里这一项是哪个模型
-  const requested = live?.resolved || current?.resolvedModel
-  const shown = live?.actual || requested
+  const base = catalog?.models ? (family?.supportedEffortLevels ?? []) : agent === 'claude' ? ALL_EFFORTS : []
+  // 对话里的 effort 是从会话里实时读的（../../chat.go），可能是目录里没列的档（比如 ultracode），照样列出来、显示它
+  const efforts = live && settings.effort && !base.includes(settings.effort) ? [...base, settings.effort] : base
+  // 模型：对话里是会话里现在用的那个（全名，带 1M），最近一条回复实际换了别的模型就显示实际的；
+  // 还没开的新对话看目录里这一项是哪个模型
+  const requested = live?.resolved || (isFullId(settings.model) ? settings.model : current?.resolvedModel)
+  const shown = live?.actual && requested && sameModel(live.actual, requested) ? requested : live?.actual || requested
   const model = shown ? modelName(shown, catalog) : current ? optionName(current) : catalog || settings.model !== 'default' ? settings.model : '…'
   const degraded = !!(live?.actual && requested && !sameModel(live.actual, requested))
   const degradedText = degraded ? `选的是 ${modelName(requested!, catalog)}，最近一条回复实际来自 ${modelName(live!.actual!, catalog)}` : ''
   // effort：没指定就是模型自己的那一档（对话里 CLI 会报具体值，新对话看目录里问来的）
-  const effort = (settings.effort && efforts.includes(settings.effort) ? settings.effort : '') || current?.defaultEffort || ''
+  const effort = (settings.effort && efforts.includes(settings.effort) ? settings.effort : '') || family?.defaultEffort || ''
   const effortLabel = effort || (catalog ? 'effort' : '…')
-  return { models, current, efforts, model, degraded, degradedText, effortLabel }
+  return { models, current, family, efforts, model, degraded, degradedText, effortLabel }
+}
+
+// 模型全名：claude-opus-5-5[1m] 这种（别名是 opus、default）
+const isFullId = (id: string) => id.startsWith('claude-')
+
+// findModel：全名在目录里对应的模型（不看 [1m] 和日期后缀，只拿来查档位）
+function findModel(models: ModelInfo[], id: string) {
+  return isFullId(id) ? models.find((m) => m.resolvedModel && sameModel(m.resolvedModel, id)) : undefined
 }
 
 // 窄屏：一个按钮上写着现在的选择，点开从底下弹出同一套下拉框
@@ -436,7 +450,7 @@ function Pickers({
   allowDefaultEffort,
   stacked,
 }: PickerProps & { stacked?: boolean }) {
-  const { models, current, efforts, model, degraded, degradedText, effortLabel } = pickerOptions(agent, catalog, settings, live)
+  const { models, current, family, efforts, model, degraded, degradedText, effortLabel } = pickerOptions(agent, catalog, settings, live)
   const set = (patch: Partial<Settings>) => onSettings({ ...settings, ...patch })
   // stacked：弹出面板里一项一行，前面带名字
   const trigger = stacked ? 'w-full data-[size=sm]:h-10 [&>span]:flex-1 [&>span]:text-left' : triggerCls
@@ -524,7 +538,7 @@ function Pickers({
             <SelectContent position="popper" side="top" align="start">
               {/* 不指定：各模型用自己的那一档（换模型时跟着变）。只有新对话能选回来，聊天中没有对应的命令 */}
               {(allowDefaultEffort || !settings.effort) && (
-                <SelectItem value={DEFAULT_EFFORT}>跟着模型{current?.defaultEffort && `（${current.defaultEffort}）`}</SelectItem>
+                <SelectItem value={DEFAULT_EFFORT}>跟着模型{family?.defaultEffort && `（${family.defaultEffort}）`}</SelectItem>
               )}
               {efforts.map((e) => (
                 <SelectItem key={e} value={e}>
@@ -538,8 +552,8 @@ function Pickers({
       {field(
         '权限模式',
         <Select value={settings.mode} onValueChange={(v) => set({ mode: v })}>
-          <SelectTrigger size="sm" className={cn(trigger, settings.mode === dangerMode[agent] && 'text-destructive')} aria-label="权限模式">
-            <ShieldIcon className="size-3.5" />
+          <SelectTrigger size="sm" className={trigger} style={{ color: modeColor[settings.mode] }} aria-label="权限模式">
+            {settings.mode === dangerMode[agent] ? <TriangleAlertIcon className="size-3.5" /> : <ShieldIcon className="size-3.5" />}
             {/* 下拉项里带了说明，触发器上只显示名字（default 除外，见 modeText） */}
             <span className="truncate">{modeText(agent, settings.mode)}</span>
           </SelectTrigger>
@@ -551,8 +565,8 @@ function Pickers({
                 danger && <SelectSeparator key={`${m}-sep`} />,
                 <SelectItem key={m} value={m} className={cn(danger && 'text-destructive focus:text-destructive')}>
                   <span className="grid">
-                    <span className="flex items-center gap-1 font-mono text-xs">
-                      {danger && <TriangleAlertIcon className="size-3 text-destructive" />}
+                    <span className="flex items-center gap-1 font-mono text-xs" style={{ color: modeColor[m] }}>
+                      {danger ? <TriangleAlertIcon className="size-3" /> : <ShieldIcon className="size-3" />}
                       {m}
                     </span>
                     {modeHint[agent][m] && (
@@ -571,7 +585,7 @@ function Pickers({
 
 // 模型不支持当前 effort 时就不带 effort，免得 CLI 拒绝启动
 export function effectiveEffort(catalog: Catalog | undefined, s: Settings) {
-  const m = catalog?.models?.find((x) => x.value === s.model)
+  const m = catalog?.models?.find((x) => x.value === s.model) ?? findModel(catalog?.models ?? [], s.model)
   if (catalog?.models && !m?.supportedEffortLevels?.includes(s.effort)) return ''
   return s.effort
 }

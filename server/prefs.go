@@ -6,7 +6,7 @@ import (
 	"net/http"
 )
 
-// 新对话用什么模型 / effort / 权限模式。设置页里按 CLI 各设各的，每一项都可以选「和上次一致」；
+// 新对话用什么模型 / effort / 权限模式（只有 claude 有网页对话）。设置页里每一项都可以选「和上次一致」；
 // 上次用的也记在这里（输入框里一改就记），所以手机和电脑是同一套。存在 settings.json 的 chat 下。
 
 // ChatPrefs：Defaults 里空着的一项 = 和上次一致（用 Last 里的）
@@ -37,6 +37,32 @@ func (c ChatChoice) validate(agent string, defaults bool) error {
 	return nil
 }
 
+// rememberUsed：会话里实际用上的模型（全名，带 [1m]）和 effort 记成「上次用的」，权限模式不动。
+// 新对话默认就是它 —— 具体的模型，而不是 opus 这种别名（别名会丢掉 1M 这类区别）
+func (s *Server) rememberUsed(model, effort string) {
+	if !modelRe.MatchString(model) || (effort != "" && !validEffort(agentClaude, effort)) {
+		return
+	}
+	_ = s.settings.update(func(v *Settings) {
+		next := map[string]*ChatPrefs{}
+		for a, p := range v.Chat {
+			next[a] = p
+		}
+		p := ChatPrefs{}
+		if old := next[agentClaude]; old != nil {
+			p = *old
+		}
+		last := ChatChoice{}
+		if p.Last != nil {
+			last = *p.Last
+		}
+		last.Model, last.Effort = model, effort
+		p.Last = &last
+		next[agentClaude] = &p
+		v.Chat = next
+	})
+}
+
 func (s *Server) handlePrefs(w http.ResponseWriter, r *http.Request) {
 	out := map[string]ChatPrefs{}
 	for a, p := range s.settings.get().Chat {
@@ -60,8 +86,8 @@ func (s *Server) handlePrefsSave(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	agent := normAgent(body.Agent)
-	if !validAgent(agent) {
-		writeErr(w, http.StatusBadRequest, "不认识的 agent")
+	if agent != agentClaude {
+		writeErr(w, http.StatusBadRequest, "只有 claude 有网页对话")
 		return
 	}
 	for _, c := range []struct {

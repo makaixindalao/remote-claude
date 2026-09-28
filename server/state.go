@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 )
@@ -145,8 +146,8 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "没有这个会话")
 		return
 	}
-	if s.chats.BySession()[info.ID] != "" {
-		writeErr(w, http.StatusConflict, "这个会话正在网页里跑，先结束对话再删")
+	if name := s.runningTmux(info.ID); name != "" {
+		writeErr(w, http.StatusConflict, "这个会话正在终端里跑（tmux "+name+"），先退出再删")
 		return
 	}
 	dest, err := s.trashSession(body.Project, info)
@@ -156,4 +157,22 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = s.archive.set(info.ID, false)
 	writeJSON(w, map[string]string{"trash": dest})
+}
+
+// runningTmux：这个会话是不是正在某个 tmux 会话里跑。hooks 报过的直接查；没报过的（没挂 hooks 的老会话）
+// 看有没有「终端里继续」拼出来的那种会话名：cc-<目录名>-<ID 前 8 位>
+func (s *Server) runningTmux(id string) string {
+	if run, ok := s.status.bySession()[id]; ok {
+		return run.Tmux
+	}
+	if len(id) < 8 {
+		return ""
+	}
+	for _, t := range s.tmuxSessions() {
+		if (strings.HasPrefix(t.Name, "cc-") || strings.HasPrefix(t.Name, "cx-") || strings.HasPrefix(t.Name, "gk-")) &&
+			strings.HasSuffix(t.Name, "-"+id[:8]) {
+			return t.Name
+		}
+	}
+	return ""
 }

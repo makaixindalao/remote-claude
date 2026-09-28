@@ -1,6 +1,7 @@
 import { useSyncExternalStore } from 'react'
 import { agentModes, agentOf, defaultMode, type Agent } from '@/lib/agents'
 import { api, type ChatChoice, type ChatPrefs } from '@/lib/api'
+import { readLocal, writeLocal } from '@/lib/cache'
 
 // 新对话用什么模型 / effort / 权限模式：设置页里的默认值（每一项都可以是「和上次一致」）+ 上次用的，按 CLI 各一份。
 // 都存在 VPS 上（/api/prefs，见 ../../prefs.go），手机和电脑是同一套；浏览器里另存一份上次用的，
@@ -13,11 +14,13 @@ export const EFFORT_BY_MODEL = 'model'
 
 type AllPrefs = Partial<Record<Agent, ChatPrefs>>
 
-let prefs: AllPrefs | undefined
+// 上次从服务器拿到的先用着（lib/cache.ts），新对话的输入框一出来就是上次的具体模型，不用等请求
+let prefs: AllPrefs | undefined = readLocal<AllPrefs>('prefs')
 let loading: Promise<void> | undefined
 const subs = new Set<() => void>()
 const publish = (next: AllPrefs) => {
   prefs = next
+  writeLocal('prefs', next)
   subs.forEach((f) => f())
 }
 
@@ -36,6 +39,13 @@ function subscribe(cb: () => void) {
   return () => {
     subs.delete(cb)
   }
+}
+
+// 重新问一次：「上次用的」是会话里实际用上的具体模型，别的对话一换它就变了（见 ../../prefs.go rememberUsed），
+// 开新对话的输入框出来时要最新的
+export function refreshPrefs() {
+  loading = undefined
+  return loadPrefs()
 }
 
 // 服务端的那份；还没到时是 undefined

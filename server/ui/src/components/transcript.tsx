@@ -1,11 +1,13 @@
-import { createContext, memo, useContext, useEffect, useMemo, useState } from 'react'
-import { BrainIcon, CheckIcon, ChevronRightIcon, CircleDotIcon, CpuIcon, Loader2Icon, XIcon } from 'lucide-react'
+import { createContext, memo, useContext, useEffect, useMemo, useState, type CSSProperties } from 'react'
+import { BrainIcon, CheckCheckIcon, CheckIcon, ChevronRightIcon, CircleDotIcon, CpuIcon, Loader2Icon, XIcon } from 'lucide-react'
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible'
 import { AskedQuestion } from '@/components/ask-question'
 import { AttachmentList } from '@/components/attachments'
 import { ChangeCard } from '@/components/change-card'
 import { Markdown } from '@/components/markdown'
-import { ClaudeSpinner } from '@/components/state-dot'
+import { Spark } from '@/components/spark'
+import { SubagentLog } from '@/components/subagents'
+import { useSubagentSource } from '@/lib/subagent-source'
 import { hasHunks, Pre, ToolInput, ToolResult, toolIcon, toolSummary } from '@/components/tool-view'
 import type { Block, Entry, ToolDetail } from '@/lib/api'
 import { splitAttachments, type AttachmentRef } from '@/lib/attachments'
@@ -13,6 +15,7 @@ import type { TurnChange } from '@/lib/file-panel'
 import { modelName, sameModel } from '@/lib/models'
 import type { ToolDetails } from '@/lib/tool-details'
 import type { ToolMode } from '@/lib/view'
+import { toolColor } from '@/lib/palette'
 import { cn } from '@/lib/utils'
 
 // 会话记录的渲染。历史回看和实时聊天共用：Entry 流 → 行（Row）→ 每行一个 memo 组件。
@@ -22,7 +25,7 @@ import { cn } from '@/lib/utils'
 
 type Row = RowBody & { ei: number }
 type RowBody =
-  | { kind: 'user'; key: string; text: string; files?: AttachmentRef[]; images?: string[] } // 附件见 lib/attachments.ts
+  | { kind: 'user'; key: string; text: string; files?: AttachmentRef[]; images?: string[]; mid?: boolean } // 附件见 lib/attachments.ts；mid 见 Entry
   | { kind: 'command'; key: string; text: string }
   | { kind: 'output'; key: string; text: string }
   | { kind: 'text'; key: string; text: string }
@@ -86,13 +89,14 @@ function toRows(entries: Entry[], offset: number) {
             break
           }
           const att = splitAttachments(b.text ?? '')
-          const r = userRow(key, att ? att.text : (b.text ?? ''))
+          const row = userRow(key, att ? att.text : (b.text ?? ''))
+          const r = row?.kind === 'user' && e.mid ? { ...row, mid: true } : row
           if (!att) {
             if (r) push(r)
           } else if (r?.kind === 'user') push({ ...r, files: att.files, images })
           else {
             if (r) push(r) // 带附件的斜杠命令之类：命令照常显示，附件另起一行
-            push({ kind: 'user', key: `${key}-att`, text: '', files: att.files, images })
+            push({ kind: 'user', key: `${key}-att`, text: '', files: att.files, images, mid: e.mid })
           }
           break
         }
@@ -145,7 +149,8 @@ function withChanges(rows: Row[], results: Map<string, Block>, partialFirst: boo
     turn = []
   }
   for (const r of rows) {
-    if (r.kind === 'user') {
+    // 插进这一轮中间的话不算新的一轮，这一轮的改动还是一张卡片
+    if (r.kind === 'user' && !r.mid) {
       flush()
       first = false
     }
@@ -218,11 +223,16 @@ const ToolGroup = memo(function ToolGroup({
 }) {
   const running = live ? tools.find((t) => !results.has(t.block.id ?? '')) : undefined
   const errors = tools.filter((t) => results.get(t.block.id ?? '')?.isError).length
+  // 这一组的图标按工具类型上色（lib/palette.ts）：在跑的那个换成星，那一行字扫过同色的光
+  const lead = (running ?? tools[tools.length - 1]).block.name ?? ''
+  const color = toolColor(lead)
   return (
     <Collapsible defaultOpen={defaultOpen}>
       <CollapsibleTrigger className="group/tg flex max-w-full min-w-0 items-center gap-1.5 py-0.5 text-left text-sm text-muted-foreground transition-colors hover:text-foreground">
-        {running && <ClaudeSpinner />}
-        <span className="truncate">{groupLabel(tools, cwd)}</span>
+        {running ? <Spark state="tool" style={{ color }} /> : <span className="inline-flex" style={{ color }}>{toolIcon(lead)}</span>}
+        <span className={cn('truncate', running && 'rc-shine')} style={running ? ({ '--p': color } as CSSProperties) : undefined}>
+          {groupLabel(tools, cwd)}
+        </span>
         {running && tools.length > 1 && (
           <span className="min-w-0 truncate font-mono text-xs opacity-70">· {toolSummary(running.block.name ?? '', running.block.input, cwd)}</span>
         )}
@@ -325,6 +335,15 @@ const RowView = memo(function RowView({ row, thinkingOpen }: { row: Row; thinkin
               {row.text}
             </div>
           )}
+          {row.mid && (
+            <span
+              className="flex items-center gap-1 text-[11px] text-muted-foreground"
+              title="Claude 干活的时候发的，没等这一轮做完：插进了这一轮，它在下一次工具调用之后看到"
+            >
+              <CheckCheckIcon className="size-3 text-(--rc-done)" />
+              中途送达
+            </span>
+          )}
         </div>
       )
     case 'command':
@@ -409,14 +428,16 @@ const ToolCard = memo(function ToolCard({
   return (
     <Collapsible open={open} onOpenChange={setOpen} className="rounded-lg border bg-card">
       <CollapsibleTrigger className="flex w-full min-w-0 items-center gap-2 px-3 py-1.5 text-left text-xs">
-        {toolIcon(name)}
+        <span className="inline-flex" style={{ color: toolColor(name) }}>
+          {toolIcon(name)}
+        </span>
         <span className="shrink-0 font-medium">{name}</span>
         <span className="min-w-0 flex-1 truncate font-mono text-muted-foreground">{toolSummary(name, block.input, cwd)}</span>
         {result ? (
           result.isError ? (
             <XIcon className="size-3.5 shrink-0 text-destructive" />
           ) : (
-            <CheckIcon className="size-3.5 shrink-0 text-emerald-500" />
+            <CheckIcon className="size-3.5 shrink-0 text-(--rc-done)" />
           )
         ) : live ? (
           <Loader2Icon className="size-3.5 shrink-0 animate-spin text-muted-foreground" />
@@ -427,10 +448,27 @@ const ToolCard = memo(function ToolCard({
       </CollapsibleTrigger>
       <CollapsibleContent className="space-y-2 border-t px-3 py-2">
         <ToolBody name={name} block={block} result={result} full={mode === 'expanded'} />
+        {(name === 'Agent' || name === 'Task') && block.id && <AgentLogToggle toolUseId={block.id} cwd={cwd} live={live && !result} />}
       </CollapsibleContent>
     </Collapsible>
   )
 })
+
+// Agent / Task 调用：点开看这个子代理自己的过程（它的会话文件，见 components/subagents.tsx）
+function AgentLogToggle({ toolUseId, cwd, live }: { toolUseId: string; cwd?: string; live?: boolean }) {
+  const source = useSubagentSource()
+  const [open, setOpen] = useState(false)
+  if (!source) return null
+  return (
+    <Collapsible open={open} onOpenChange={setOpen}>
+      <CollapsibleTrigger className="flex items-center gap-1 text-xs font-medium text-muted-foreground hover:text-foreground">
+        <ChevronRightIcon className={cn('size-3.5 transition-transform duration-150', open && 'rotate-90')} />
+        子代理的过程{live && '（还在跑）'}
+      </CollapsibleTrigger>
+      <CollapsibleContent className="mt-2 border-l pl-3">{open && <SubagentLog toolUseId={toolUseId} cwd={cwd} live={live} />}</CollapsibleContent>
+    </Collapsible>
+  )
+}
 
 // 卡片展开后的参数和输出。CollapsibleContent 收着时不挂载，所以挂上了就是展开了：精简过的这时才去取全文。
 // 改文件的工具，结果里没带 diff 的也去取一次：服务端会在文件里找到改动的位置，补上行号和上下文

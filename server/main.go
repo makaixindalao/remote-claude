@@ -62,13 +62,14 @@ func main() {
 		Handler:           s.routes(),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
+	// 挂着等网页批准的 PermissionRequest hook 先回空，claude 在 TUI 里接着问，不然 Shutdown 要等它们
+	srv.RegisterOnShutdown(s.chats.releaseAll)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	go func() {
 		<-ctx.Done()
-		log.Printf("收到退出信号，结束所有聊天进程")
-		s.chats.StopAll()
+		log.Printf("收到退出信号")
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(shutdownCtx)
