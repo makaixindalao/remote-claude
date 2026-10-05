@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -314,11 +315,16 @@ func (s *Server) claudeSessions(projectPath string) []SessionInfo {
 	return out
 }
 
-// findSession 在项目里找某个 CLI 的某个会话（agent 为空当 claude）
-func (s *Server) findSession(projectPath, agent, id string) (SessionInfo, bool) {
+// findSession 在项目里找某个 CLI 的某个会话（agent 为空当 claude）。标题：手动改的名称优先
+func (s *Server) findSession(projectPath, agent, id string) (info SessionInfo, ok bool) {
 	if !sessionIDRe.MatchString(id) {
 		return SessionInfo{}, false
 	}
+	defer func() {
+		if ok {
+			info.Title = cmp.Or(s.titles.get(id), info.Title)
+		}
+	}()
 	switch normAgent(agent) {
 	case agentClaude:
 		for _, d := range s.sessionDirs(projectPath) {
@@ -530,7 +536,12 @@ func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request) {
 	for i := range list {
 		if run, ok := running[list[i].ID]; ok {
 			list[i].Status, list[i].Tmux = run.Status, run.Tmux
+			// 正在跑的：和对话页、侧栏写同一个名称（claude 刚起的名可能还没写进会话文件）
+			if a, ok := s.status.get(run.Tmux); ok && a.SessionID == list[i].ID {
+				list[i].Title = cmp.Or(s.title(a), list[i].Title)
+			}
 		}
+		list[i].Title = cmp.Or(s.titles.get(list[i].ID), list[i].Title)
 	}
 	writeJSON(w, list)
 }

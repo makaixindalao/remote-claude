@@ -28,6 +28,8 @@ type Data = {
   agents: Agent[] // VPS 上装了的 CLI
   archiveSession: (project: string, s: Pick<SessionInfo, 'id' | 'agent'>, archived: boolean) => Promise<void>
   deleteSession: (project: string, s: Pick<SessionInfo, 'id' | 'title' | 'agent'>) => Promise<boolean>
+  // 手动改对话的名称（按会话 ID 记，见 ../../../titles.go）；title 为空 = 回到自动起的
+  renameSession: (id: string, title: string) => Promise<boolean>
   // 结束对话 = 关掉它的 tmux 会话，会话记录还在；remove 再把会话记录挪进回收站
   closeChat: (t: Pick<TmuxSession, 'name' | 'title' | 'agent'>, remove?: boolean) => Promise<boolean>
   closeTerminal: (t: Pick<TmuxSession, 'name' | 'command' | 'agent' | 'idle'>) => Promise<boolean>
@@ -215,6 +217,21 @@ export function DataProvider({ children }: { children: ReactNode }) {
     [refresh],
   )
 
+  const renameSession = useCallback(
+    async (id: string, title: string) => {
+      try {
+        await api('/api/session/title', { method: 'POST', body: { id, title } })
+        return true
+      } catch (e) {
+        toast.error((e as Error).message)
+        return false
+      } finally {
+        refresh()
+      }
+    },
+    [refresh],
+  )
+
   const closeChat = useCallback(
     async (t: Pick<TmuxSession, 'name' | 'title' | 'agent'>, remove = false) => {
       const who = agentLabel[agentOf(t.agent)]
@@ -278,6 +295,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
       hideProject,
       archiveSession,
       deleteSession,
+      renameSession,
       closeChat,
       closeTerminal,
     }),
@@ -296,6 +314,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
       hideProject,
       archiveSession,
       deleteSession,
+      renameSession,
       closeChat,
       closeTerminal,
     ],

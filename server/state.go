@@ -96,6 +96,7 @@ func (s *Server) trashSession(project string, info SessionInfo) (string, error) 
 		"originalPaths": moved, "deletedAt": time.Now().Format(time.RFC3339),
 	}, "", "  ")
 	_ = os.WriteFile(filepath.Join(dest, "meta.json"), meta, 0o600)
+	_ = s.titles.set(info.ID, "") // 手动改的名称已经记在 meta.json 的 title 里了
 	return dest, nil
 }
 

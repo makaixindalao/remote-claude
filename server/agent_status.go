@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"encoding/json"
 	"log"
 	"os"
@@ -32,6 +33,7 @@ type agentState struct {
 	Status    string `json:"status"`
 	Detail    string `json:"detail,omitempty"`   // 在等什么 / 最后一句回复 / 出错原因
 	Title     string `json:"title,omitempty"`    // 这个会话的第一句话
+	Name      string `json:"name,omitempty"`     // claude 自己给它起的名称（终端的标题，见 titles.go）；显示时比 Title 优先
 	Pending   string `json:"pending,omitempty"`  // 正在等批准的工具
 	Since     int64  `json:"since"`              // 进入当前状态的时间（毫秒）
 	Activity  string `json:"activity,omitempty"` // running 时在干嘛：thinking / tool:<工具名>
@@ -83,8 +85,9 @@ type statusStore struct {
 	m        map[string]*agentState // tmux 会话名 →
 	watchers map[string]int         // 正开着这个终端 / 对话、页面在前台的浏览器数
 	onNotice func(Notice)
-	onChange func(name string)          // 状态变了（网页对话据此马上推给页面，见 chat.go）
-	onModel  func(model, effort string) // 某个会话实际换了模型 / effort（状态栏报的）：记成「上次用的」，新对话默认用它
+	onChange func(name string)             // 状态变了（网页对话据此马上推给页面，见 chat.go）
+	onModel  func(model, effort string)    // 某个会话实际换了模型 / effort（状态栏报的）：记成「上次用的」，新对话默认用它
+	manual   func(sessionID string) string // 手动改的对话名称（titles.go）；通知里写是哪个会话时用
 }
 
 func newStatusStore(dir string) *statusStore {
@@ -148,7 +151,7 @@ func (st *statusStore) event(name, agent string, in hookInput) {
 			a.Model, a.ModelAt = in.Model, time.Now().UnixMilli()
 		}
 		if in.Source == "clear" {
-			a.Title, a.Detail, a.Pending, a.Activity = "", "", "", ""
+			a.Title, a.Name, a.Detail, a.Pending, a.Activity = "", "", "", "", ""
 			st.setLocked(a, "idle")
 		}
 	case "UserPromptSubmit":
@@ -219,7 +222,7 @@ func (st *statusStore) event(name, agent string, in hookInput) {
 	}
 	if notice != nil {
 		notice.Tmux = name
-		notice.Body = strings.TrimSpace(a.Detail + "\n" + a.where(name))
+		notice.Body = strings.TrimSpace(a.Detail + "\n" + st.where(a, name))
 	}
 	st.saveLocked()
 	send, changed := st.onNotice, st.onChange
@@ -308,7 +311,7 @@ func (st *statusStore) note(name string, n Notice) {
 		return
 	}
 	n.Tmux = name
-	n.Body = strings.TrimSpace(n.Body + "\n" + a.where(name))
+	n.Body = strings.TrimSpace(n.Body + "\n" + st.where(a, name))
 	send := st.onNotice
 	st.mu.Unlock()
 	if send != nil {
@@ -341,11 +344,11 @@ func (st *statusStore) update(name string, create bool, fn func(a *agentState)) 
 	}
 }
 
-// where：通知里写是哪个会话 —— 第一句话（没有就用 tmux 名）· 目录名
-func (a *agentState) where(name string) string {
-	w := a.Title
-	if w == "" {
-		w = name
+// where：通知里写是哪个会话 —— 对话的名称（手动改的 > claude 起的 > 第一句话，都没有就用 tmux 名）· 目录名
+func (st *statusStore) where(a *agentState, name string) string {
+	w := cmp.Or(a.Name, a.Title, name)
+	if st.manual != nil {
+		w = cmp.Or(st.manual(a.SessionID), w)
 	}
 	if a.Cwd != "" {
 		w += " · " + filepath.Base(a.Cwd)
@@ -427,6 +430,29 @@ func (st *statusStore) sync(list []TmuxSession, activity map[string]int64, bg ma
 		st.saveLocked()
 	}
 	return out
+}
+
+// named：claude 给各个窗格起的名称（tmux 会话名 → 名称，见 titles.go），变了的记下来。
+// 只管 claude：codex / grok 的标题是从它们自己的会话记录里读的
+func (st *statusStore) named(names map[string]string) {
+	st.mu.Lock()
+	var changed []string
+	for name, a := range st.m {
+		if n, ok := names[name]; ok && normAgent(a.Agent) == agentClaude && a.Name != n {
+			a.Name = n
+			changed = append(changed, name)
+		}
+	}
+	if len(changed) > 0 {
+		st.saveLocked()
+	}
+	fn := st.onChange
+	st.mu.Unlock()
+	for _, name := range changed {
+		if fn != nil {
+			fn(name)
+		}
+	}
 }
 
 // bySession：claude 会话 ID → 在哪个 tmux 会话里、什么状态

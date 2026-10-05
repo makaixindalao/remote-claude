@@ -55,9 +55,10 @@ type TmuxSession struct {
 	Title     string `json:"title,omitempty"`
 	Since     int64  `json:"since,omitempty"`
 
-	pid   int  // 活动窗格的进程
-	dead  bool // 窗格里的程序已经退了（remain-on-exit 留着的）
-	panes int  // 活动窗口里有几个窗格
+	pid       int    // 活动窗格的进程
+	dead      bool   // 窗格里的程序已经退了（remain-on-exit 留着的）
+	panes     int    // 活动窗口里有几个窗格
+	paneTitle string // 活动窗格的标题：claude 把自己起的名称设在这上面（见 titles.go）
 }
 
 // 新对话预先定好的会话 ID（claude / grok 的 --session-id），只收标准 UUID
@@ -97,7 +98,7 @@ func (s *Server) tmuxSessions() []TmuxSession {
 	const sep = "\t"
 	format := strings.Join([]string{"#{session_name}", "#{session_attached}", "#{session_windows}",
 		"#{session_created}", "#{session_activity}", "#{pane_current_command}", "#{window_activity}",
-		"#{pane_pid}", "#{pane_dead}", "#{window_panes}", "#{session_path}"}, sep)
+		"#{pane_pid}", "#{pane_dead}", "#{window_panes}", "#{pane_title}", "#{session_path}"}, sep)
 	out, err := s.tmux("list-sessions", "-F", format).Output()
 	if err != nil {
 		// 没有 tmux server 在跑 = 确实一个会话都没有；别的错（tmux 出毛病了）不能拿空列表去清状态
@@ -112,15 +113,15 @@ func (s *Server) tmuxSessions() []TmuxSession {
 	list := []TmuxSession{}
 	output := map[string]int64{} // 窗口最后一次有输出的时间：判断 running 是不是其实早停了
 	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
-		f := strings.SplitN(line, sep, 11)
-		if len(f) != 11 {
+		f := strings.SplitN(line, sep, 12)
+		if len(f) != 12 {
 			continue
 		}
 		atoi := func(s string) int64 { n, _ := strconv.ParseInt(s, 10, 64); return n }
 		t := TmuxSession{
 			Name: f[0], Attached: int(atoi(f[1])), Windows: int(atoi(f[2])),
 			Created: atoi(f[3]) * 1000, Activity: atoi(f[4]) * 1000, Command: f[5], Output: atoi(f[6]) * 1000,
-			pid: int(atoi(f[7])), dead: f[8] == "1", panes: int(atoi(f[9])), Path: f[10],
+			pid: int(atoi(f[7])), dead: f[8] == "1", panes: int(atoi(f[9])), paneTitle: f[10], Path: f[11],
 		}
 		t.LastActive = max(t.Activity, t.Output, t.Created)
 		list = append(list, t)
@@ -129,11 +130,16 @@ func (s *Server) tmuxSessions() []TmuxSession {
 	// 有输出却一行都没认出来：格式对不上（见上面分隔符的事），别当成会话全没了
 	if s.status != nil && (len(list) > 0 || strings.TrimSpace(string(out)) == "") {
 		s.scanAgents(list)
+		names := make(map[string]string, len(list))
+		for _, t := range list {
+			names[t.Name] = claudeName(t.paneTitle)
+		}
+		s.status.named(names)
 		states := s.status.sync(list, output, s.backgroundOf(list))
 		for i := range list {
 			if a, ok := states[list[i].Name]; ok {
 				t := &list[i]
-				t.Status, t.Detail, t.Agent, t.SessionID, t.Title, t.Since = a.Status, a.Detail, a.Agent, a.SessionID, a.Title, a.Since
+				t.Status, t.Detail, t.Agent, t.SessionID, t.Title, t.Since = a.Status, a.Detail, a.Agent, a.SessionID, s.title(a), a.Since
 				t.Chat = normAgent(a.Agent) == agentClaude
 				if t.Doing == "" {
 					t.Doing = doingOf(a)

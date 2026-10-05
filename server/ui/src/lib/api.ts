@@ -85,7 +85,7 @@ export type TmuxSession = {
   detail?: string // 在等什么 / 最后一句回复 / 出错原因
   agent?: Agent
   sessionId?: string
-  title?: string // 这个会话的第一句话
+  title?: string // 对话的名称：手动改的 > claude 自己起的（终端窗口上那个）> 第一句话（../../titles.go）
   since?: number
 }
 

@@ -524,7 +524,7 @@ func catalogValue(raw json.RawMessage, id string) string {
 // 返回的第二个值是现在这个模型是什么时候定的：那之前的回复是旧模型回的，不算「实际回复的模型」
 func (s *Server) chatInfo(name string, a agentState, pending int, tm, te stamped) (ChatInfo, int64) {
 	c := ChatInfo{
-		ID: name, Agent: agentClaude, Cwd: a.Cwd, SessionID: a.SessionID, Title: a.Title,
+		ID: name, Agent: agentClaude, Cwd: a.Cwd, SessionID: a.SessionID, Title: s.title(a),
 		Status: a.Status, Detail: a.Detail, Activity: a.Activity, PermissionMode: a.Mode,
 		Pending: pending, State: "idle",
 	}
@@ -591,13 +591,10 @@ func (h *chatHub) infoLocked(rm *room, a agentState) ChatInfo {
 	if rm.actual != "" && stampedAt(rm.actual, rm.actualT).t >= modelAt {
 		c.ActualModel = rm.actual
 	}
-	if c.Title == "" && c.SessionID != "" {
-		c.Title = h.s.sessionTitle(a)
-	}
 	return c
 }
 
-// sessionTitle：hooks 还没记下第一句话时（续的老会话），用会话文件的标题
+// sessionTitle：会话文件里的标题（/rename 的 > claude 自动起的 > 第一句话）
 func (s *Server) sessionTitle(a agentState) string {
 	path := s.transcriptPath(a)
 	fi, err := os.Stat(path)
@@ -810,6 +807,12 @@ func (h *chatHub) lookAtPane(rm *room, a agentState) {
 		dlg = &d // 网页上已经有权限卡片（hook 在等）时不重复显示：在卡片上答，终端里那个也就关了
 	}
 	h.trackDialog(rm.name, dlg)
+	// claude 起的名称（窗格的标题）：列 tmux 会话时也会看，对话页开着时看勤一点，刚起好名页面上就换
+	if title, err := h.s.paneTitle(rm.name); err == nil {
+		if n := claudeName(title); n != a.Name {
+			h.s.status.update(rm.name, false, func(a *agentState) { a.Name = n })
+		}
+	}
 	rm.mu.Lock()
 	rm.dialog = !ready
 	if j := mustString(dlg); j != rm.lastDialog {
@@ -1629,9 +1632,6 @@ func (s *Server) chatList() []ChatInfo {
 			continue
 		}
 		c, _ := s.chatInfo(t.Name, a, 0, stamped{}, stamped{})
-		if c.Title == "" {
-			c.Title = s.sessionTitle(a)
-		}
 		out = append(out, c)
 	}
 	return out
@@ -1712,11 +1712,7 @@ func (s *Server) trashChat(a agentState, pid int) (string, error) {
 	if _, err := os.Stat(path); err != nil {
 		return "", nil
 	}
-	title := a.Title
-	if title == "" {
-		title = s.sessionTitle(a)
-	}
-	dest, err := s.trashSession(s.projectOf(a.Cwd), SessionInfo{ID: a.SessionID, Agent: agentClaude, Title: title, path: path})
+	dest, err := s.trashSession(s.projectOf(a.Cwd), SessionInfo{ID: a.SessionID, Agent: agentClaude, Title: s.title(a), path: path})
 	if err == nil {
 		_ = s.archive.set(a.SessionID, false)
 	}
