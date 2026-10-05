@@ -905,13 +905,47 @@ func (h *chatHub) catchUpLocked(rm *room, a agentState) {
 
 // turnOpen：主对话这一轮还在跑吗。扫出来的 claude（tmux_scan.go）自己记的 busy 分不出「这一轮在跑」和
 // 「这一轮完了，只是后台的子代理 / 命令还在跑」—— 后一种输入框是空着等你的，得看会话文件里最后一轮收尾了没有。
-// 会话文件还没有（刚起、第一句还没落盘）就当在跑
-func (h *chatHub) turnOpen(name string, a agentState) bool {
+// 会话文件还没有（刚起、第一句还没落盘）就当在跑。在跑的顺带说出在干嘛（activityLocked）：扫出来的没有 hooks 报
+func (h *chatHub) turnOpen(name string, a agentState) (open bool, activity string) {
 	rm := h.room(name)
 	rm.mu.Lock()
 	defer rm.mu.Unlock()
 	h.catchUpLocked(rm, a)
-	return rm.turnOpen || rm.offset == 0
+	if !rm.turnOpen && rm.offset != 0 {
+		return false, ""
+	}
+	return true, rm.activityLocked()
+}
+
+// activityLocked：这一轮现在在干嘛，按会话文件的尾巴算 —— 有还没回结果的工具调用就是在跑它（并行的算最后发起的那个），
+// 最后一条是写出来的字就是正在回复，其余算思考中。只往回看到这一轮开头的那句话；子代理内部的来回不在 entries 里，
+// 前台子代理没回来之前一直算在跑 Agent
+func (rm *room) activityLocked() string {
+	returned := map[string]bool{}
+	for i := len(rm.entries) - 1; i >= 0; i-- {
+		e := rm.entries[i]
+		results := 0
+		for j := len(e.Blocks) - 1; j >= 0; j-- {
+			switch b := e.Blocks[j]; {
+			case b.T == "tool_result":
+				returned[b.ID] = true
+				results++
+			case b.T == "tool_use" && e.Role == "assistant" && !returned[b.ID]:
+				return "tool:" + b.Name
+			}
+		}
+		if e.Role == "user" && !e.Mid && results == 0 {
+			break // 这一轮是从这句话开始的
+		}
+	}
+	if n := len(rm.entries); n > 0 && rm.entries[n-1].Role == "assistant" {
+		for _, b := range rm.entries[n-1].Blocks {
+			if b.T == "text" {
+				return "text"
+			}
+		}
+	}
+	return "thinking"
 }
 
 // paneFooter：输入框下沿那道横线下面的几行（状态栏、权限模式那一行）。只看这里：

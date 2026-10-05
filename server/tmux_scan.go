@@ -256,16 +256,22 @@ func (s *Server) scanAgents(list []TmuxSession) {
 
 // adoptClaude：按 claude 自己记的状态更新。后台还有活的两种情况都归成 shell（后台运行中）：
 // 它记的就是 shell（后台的命令、监视在跑）；记的是 busy、但会话文件里这一轮已经收尾了（后台的子代理在跑）——
-// 这两种主对话都是空着等你的
+// 这两种主对话都是空着等你的。真在跑的，在干嘛（跑哪个工具 / 正在回复 / 思考中）也是从会话文件里看出来的：
+// claude 自己只记 busy，不看的话一轮跑上一个多小时，页面上从头到尾都写着「思考中」
 func (s *Server) adoptClaude(name string, a agentState, known bool, c claudeProc) {
-	if c.Status == "busy" && s.chats != nil && !s.chats.turnOpen(name, agentState{SessionID: c.SessionID, Cwd: c.Cwd}) {
-		c.Status = "shell"
+	activity := ""
+	if c.Status == "busy" && s.chats != nil {
+		open, doing := s.chats.turnOpen(name, agentState{SessionID: c.SessionID, Cwd: c.Cwd})
+		if !open {
+			c.Status = "shell"
+		}
+		activity = doing
 	}
 	title := ""
 	if !known || a.Title == "" || a.SessionID != c.SessionID {
 		title = s.sessionTitle(agentState{SessionID: c.SessionID, Cwd: c.Cwd})
 	}
-	info := scanInfo{Agent: agentClaude, Pid: c.Pid, SessionID: c.SessionID, Cwd: c.Cwd, Status: c.Status, Model: c.model}
+	info := scanInfo{Agent: agentClaude, Pid: c.Pid, SessionID: c.SessionID, Cwd: c.Cwd, Status: c.Status, Activity: activity, Model: c.model}
 	if c.Status == "waiting" {
 		info.Detail = "在终端里等你处理"
 		if c.WaitingFor != "" {
