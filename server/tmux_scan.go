@@ -273,12 +273,23 @@ func (s *Server) adoptClaude(name string, a agentState, known bool, c claudeProc
 	}
 	info := scanInfo{Agent: agentClaude, Pid: c.Pid, SessionID: c.SessionID, Cwd: c.Cwd, Status: c.Status, Activity: activity, Model: c.model}
 	if c.Status == "waiting" {
-		info.Detail = "在终端里等你处理"
-		if c.WaitingFor != "" {
-			info.Detail += "：" + oneLine(c.WaitingFor, 80)
-		}
+		info.Detail = waitingText(c.WaitingFor)
 	}
 	s.status.scanned(name, info, title)
+}
+
+// claude 记的 waitingFor 是英文短语，换成页面上的说法；不认识的原样。只说在等什么，不说去哪处理：
+// 认得出来的对话框网页上直接能选（tui_dialog.go），认不出来的对话页自己会提示去终端
+var waitingFor = map[string]string{
+	"permission prompt": "权限确认",
+	"sandbox request":   "沙箱权限确认",
+	"input needed":      "有问题要你回答",
+	"dialog open":       "有个对话框开着",
+	"goal proposal":     "目标要你确认",
+}
+
+func waitingText(what string) string {
+	return cmp.Or(waitingFor[what], oneLine(what, 80))
 }
 
 // rescanClaude：对话页开着时扫勤一点（chat.go 的 follow），只重读那个文件，不用再问 tmux

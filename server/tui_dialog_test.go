@@ -288,6 +288,16 @@ func TestDialogRealTmux(t *testing.T) {
 	if got, _ := s.readDialog("cc-skip"); got.ID != d.ID {
 		t.Fatal("对话框应该还在")
 	}
+	// 刚打开对话页：没人看着的时候没在跟，第一份快照里就得带着这个对话框，不能先当成认不出来的（闪一条「去终端处理」）
+	_, sub, snap, ok := h.subscribe("cc-skip")
+	var first struct {
+		Chat   ChatInfo   `json:"chat"`
+		Dialog *TUIDialog `json:"dialog"`
+	}
+	if !ok || json.Unmarshal(snap, &first) != nil || first.Dialog == nil || first.Dialog.ID != d.ID || !first.Chat.Dialog {
+		t.Fatalf("第一份快照 = %s", snap)
+	}
+	h.unsubscribe(rm, sub)
 
 	// 终端页在前台开着时不数；关了重新数，到点选 Yes，记一条通知
 	d, out = start("cc-auto")
