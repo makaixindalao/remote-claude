@@ -133,6 +133,9 @@ func securityHeaders(next http.Handler) http.Handler {
 			"frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("Referrer-Policy", "no-referrer")
+		if uiBuild != "" {
+			h.Set("X-Rcweb-Build", uiBuild)
+		}
 		next.ServeHTTP(w, r)
 	})
 }

@@ -1,5 +1,6 @@
 // 和 rcweb 后端（../../*.go）对应的类型与请求封装
 import type { Agent } from '@/lib/agents'
+import { checkBuild } from '@/lib/build'
 
 export type Block = {
   t: 'text' | 'thinking' | 'tool_use' | 'tool_result' | 'image'
@@ -185,6 +186,7 @@ export async function api<T>(path: string, init?: { method?: string; body?: unkn
     headers: init?.body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
     body: init?.body !== undefined ? JSON.stringify(init.body) : undefined,
   })
+  checkBuild(res.headers.get('X-Rcweb-Build'))
   if (res.status === 401) {
     window.dispatchEvent(new Event('rcweb:unauthorized'))
     throw new Error('登录已失效')

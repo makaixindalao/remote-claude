@@ -256,3 +256,16 @@ func TestHideProject(t *testing.T) {
 		t.Errorf("项目没了以后取消隐藏: %d %v", code, s.settings.get().HiddenProjects)
 	}
 }
+
+// 前端的版本：首页引用的入口脚本和样式（和 ui 的 lib/build.ts 取的是同一样东西），懒加载的 chunk 不算
+func TestBuildOf(t *testing.T) {
+	index := `<script type="module" crossorigin src="/assets/index-gL-10o-l.js"></script>
+<link rel="modulepreload" crossorigin href="/assets/format-RSB9-v5i.js">
+<link rel="stylesheet" crossorigin href="/assets/index-Lh6nSrvs.css">`
+	if got := buildOf(index); got != "/assets/index-Lh6nSrvs.css,/assets/index-gL-10o-l.js" {
+		t.Fatalf("buildOf = %q", got)
+	}
+	if got := buildOf("前端没有编进来"); got != "" {
+		t.Fatalf("没有前端时 = %q", got)
+	}
+}

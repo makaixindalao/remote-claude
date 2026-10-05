@@ -664,6 +664,18 @@ func (h *chatHub) subscribe(name string) (*room, *subscriber, []byte, bool) {
 	}
 	rm := h.room(name)
 	rm.mu.Lock()
+	cold := rm.stop == nil
+	rm.mu.Unlock()
+	if cold {
+		// 没人看着的时候没在跟：屋子里记的对话框、扫出来的状态都是上次有人看时的。先看一眼，快照里才是现在的 ——
+		// 不然刚打开那一下，等你回答的对话会先闪一条「去终端处理」，或者一张早就答掉了的卡
+		h.s.rescanClaude(name)
+		h.lookAtPane(rm, a)
+		if a, ok = h.s.status.chat(name); !ok {
+			return nil, nil, nil, false
+		}
+	}
+	rm.mu.Lock()
 	defer rm.mu.Unlock()
 	rm.syncLocked(h.s.transcriptPath(a))
 	rm.running = rm.runningTasksLocked()

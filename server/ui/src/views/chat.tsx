@@ -100,7 +100,8 @@ export function ChatView({ id }: { id: string }) {
   // 网页上有卡片时 TUI 可能也同时弹着同一个框，在这里答了它那边也就关了，不用提
   // 终端里那个框认得出来（选择列表）的话直接显示成卡片，在这里就能选；认不出来的才提示去终端
   const dialog = pending.length === 0 ? chat.dialog : undefined
-  const inTerminal = pending.length === 0 && !dialog && (info?.status === 'waiting' || !!info?.dialog)
+  // 还没连上时摆的是浏览器里缓存的上次的样子，终端里现在有没有框、认不认得出来都还不知道，先不下结论
+  const inTerminal = conn === 'open' && pending.length === 0 && !dialog && (info?.status === 'waiting' || !!info?.dialog)
 
   // 结束：关掉 tmux 里的 claude，会话记录还在；remove 是删除：记录也挪进回收站
   const close = (remove = false) => closeChat({ name: id, title: info?.title, agent }, remove)

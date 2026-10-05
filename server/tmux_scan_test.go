@@ -181,7 +181,7 @@ func TestScanAndReapRealTmux(t *testing.T) {
 		t.Fatalf("做完: %+v %+v", c, notices)
 	}
 	writeProc("waiting", "dialog open")
-	if c := find("cc-app"); c.Status != "waiting" || len(notices) != 2 || notices[1].Kind != "waiting" || c.Detail != "在终端里等你处理：dialog open" {
+	if c := find("cc-app"); c.Status != "waiting" || len(notices) != 2 || notices[1].Kind != "waiting" || c.Detail != "有个对话框开着" {
 		t.Fatalf("等你: %+v %+v", c, notices)
 	}
 	// 认出来以后那个文件一时读不成（claude 正在改写）：不当成对话没了

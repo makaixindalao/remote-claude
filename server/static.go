@@ -8,6 +8,8 @@ import (
 	"mime"
 	"net/http"
 	"path"
+	"regexp"
+	"slices"
 	"strings"
 	"sync"
 )
@@ -18,6 +20,22 @@ import (
 //
 //go:embed all:ui/dist
 var uiFS embed.FS
+
+// uiBuild：编进来的前端是哪一版 —— 首页引用的入口脚本和样式的文件名（带内容 hash）。每个应答的
+// X-Rcweb-Build 都带着它：页面开着不刷新的话跑的一直是打开那一刻的前端，拿它和自己的一对就知道该刷新了
+// （见 ui 的 lib/build.ts）。只改了后端的话它不变，页面不用动
+var uiBuild = func() string {
+	index, _ := fs.ReadFile(uiFS, "ui/dist/index.html")
+	return buildOf(string(index))
+}()
+
+var entryRe = regexp.MustCompile(`/assets/index-[\w-]+\.(?:js|css)`)
+
+func buildOf(index string) string {
+	names := entryRe.FindAllString(index, -1)
+	slices.Sort(names)
+	return strings.Join(slices.Compact(names), ",")
+}
 
 type staticFiles struct {
 	fs   fs.FS
