@@ -1091,15 +1091,24 @@ func (s *Server) paste(name, text string) error {
 	return nil
 }
 
+// keys 往 TUI 里按键。窗格要是停在 tmux 的复制模式里（在终端里往上翻过记录、没翻回底就走了），
+// send-keys 的键会被复制模式吃掉、到不了 TUI（粘贴倒是照样进去），所以先退出来（copy-mode -q，不在模式里就什么都不做）
 func (s *Server) keys(name string, keys ...string) error {
-	args := append([]string{"send-keys", "-t", s.tmuxTarget(name)}, keys...)
-	if out, err := s.tmux(args...).CombinedOutput(); err != nil {
+	send := append([]string{"send-keys", "-t", s.tmuxTarget(name)}, keys...)
+	if s.tmux(append([]string{"copy-mode", "-q", "-t", s.tmuxTarget(name), ";"}, send...)...).Run() == nil {
+		return nil
+	}
+	// 老版本 tmux 没有 copy-mode -q：照原样直接按
+	if out, err := s.tmux(send...).CombinedOutput(); err != nil {
 		return fmt.Errorf("tmux send-keys: %v %s", err, strings.TrimSpace(string(out)))
 	}
 	return nil
 }
 
-var errDialog = errors.New("终端里有个对话框在等你（权限确认、选择列表之类），先到终端里处理掉")
+var (
+	errDialog  = errors.New("终端里有个对话框在等你（权限确认、选择列表之类），先到终端里处理掉")
+	errNotSent = errors.New("字打进了终端的输入框，但回车没被收下，消息没发出去。到终端里看一眼")
+)
 
 // submit：把一段话打进输入框再回车
 func (h *chatHub) submit(name, text string) error {
@@ -1131,15 +1140,19 @@ func (h *chatHub) submit(name, text string) error {
 	if err := h.s.keys(name, "Enter"); err != nil {
 		return err
 	}
-	// 等它真的交出去了（输入框空了、或者弹了对话框）再放下一条进来
-	for i := 0; i < 15; i++ {
+	// 等它真的交出去了（输入框空了、或者弹了对话框）再放下一条进来。字一直还在输入框里就是回车没被收下
+	// （被当成粘贴的一部分吞了）：再按一次；还不行就报出来，别当成发出去了
+	for i := 0; i < 20; i++ {
 		time.Sleep(200 * time.Millisecond)
 		styled, plain, err := h.s.captureStyled(name)
 		if err != nil || !inputReady(plain) || promptText(styled) == "" {
-			break
+			return nil
+		}
+		if i == 9 {
+			_ = h.s.keys(name, "Enter")
 		}
 	}
-	return nil
+	return errNotSent
 }
 
 func (h *chatHub) send(name, text string, attachments []string) error {
