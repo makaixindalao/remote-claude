@@ -394,6 +394,71 @@ func TestSubmitRealTmux(t *testing.T) {
 	}
 }
 
+// 窗格停在 tmux 的复制模式里（在终端里往上翻过记录）：回车以前会被复制模式吃掉，消息只进了输入框、发不出去
+func TestSubmitInCopyMode(t *testing.T) {
+	if _, err := exec.LookPath("tmux"); err != nil {
+		t.Skip("没有 tmux")
+	}
+	t.Setenv("TMUX_TMPDIR", t.TempDir())
+	s := &Server{cfg: &Config{TmuxBin: "tmux"}}
+	s.chats = newChatHub(s)
+	out := filepath.Join(t.TempDir(), "got")
+	script := `printf '────────────────────\n❯ \n────────────────────\n'; stty -echo; cat > ` + shq(out)
+	if b, err := s.tmux("new-session", "-d", "-s", "rc-copy", "-x", "80", "-y", "20", "sh -c "+shq(script)).CombinedOutput(); err != nil {
+		t.Fatalf("%v %s", err, b)
+	}
+	defer s.tmux("kill-server").Run()
+	if err := s.waitReady("rc-copy", 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	inMode := func() string {
+		b, _ := s.tmux("display-message", "-p", "-t", "=rc-copy:", "#{pane_in_mode}").Output()
+		return strings.TrimSpace(string(b))
+	}
+	if b, err := s.tmux("copy-mode", "-t", "=rc-copy:").CombinedOutput(); err != nil || inMode() != "1" {
+		t.Fatalf("进不了复制模式: %v %s", err, b)
+	}
+	if err := s.chats.submit("rc-copy", "复制模式里发的"); err != nil {
+		t.Fatal(err)
+	}
+	if inMode() != "0" {
+		t.Error("发消息前应该先退出复制模式")
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		b, _ := os.ReadFile(out)
+		if regexp.MustCompile(`复制模式里发的\s*\n$`).Match(b) { // 末尾的换行就是回车到了
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("窗格里收到的: %q", b)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// 回车怎么都没被收下（字一直留在输入框里）：报错，不能当成发出去了
+func TestSubmitNotSent(t *testing.T) {
+	if _, err := exec.LookPath("tmux"); err != nil {
+		t.Skip("没有 tmux")
+	}
+	t.Setenv("TMUX_TMPDIR", t.TempDir())
+	s := &Server{cfg: &Config{TmuxBin: "tmux"}}
+	s.chats = newChatHub(s)
+	// 假 TUI：光标停在 ❯ 后面，打进去的字回显在那儿，回车只是换行，输入框那行不会清
+	script := `printf '────────────────────\n❯ '; cat > /dev/null`
+	if b, err := s.tmux("new-session", "-d", "-s", "rc-stuck", "-x", "80", "-y", "20", "sh -c "+shq(script)).CombinedOutput(); err != nil {
+		t.Fatalf("%v %s", err, b)
+	}
+	defer s.tmux("kill-server").Run()
+	if err := s.waitReady("rc-stuck", 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.chats.submit("rc-stuck", "发不出去的"); err != errNotSent {
+		t.Fatalf("got %v", err)
+	}
+}
+
 func TestNoteAgents(t *testing.T) {
 	agents := map[string]*Subagent{}
 	for _, l := range []string{
