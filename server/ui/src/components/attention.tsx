@@ -2,6 +2,7 @@ import { useEffect, useRef } from 'react'
 import { useTheme } from 'next-themes'
 import { agentLabel, agentOf } from '@/lib/agents'
 import { api, isChat, type AgentStatus, type TmuxSession } from '@/lib/api'
+import { CLAUDE_MARK, LOGO_MARK_TRANSFORM } from '@/lib/claude-logo'
 import { showLocal, useNotifyMode, type NoticeKind, type NotifyInfo } from '@/lib/notify'
 import { href } from '@/lib/route'
 
@@ -70,11 +71,11 @@ function localNotice(was: AgentStatus | undefined, now: AgentStatus): NoticeKind
   if (now === 'done') return 'done'
 }
 
-// 侧栏标志那颗 ✻ 画成 SVG（favicon 里的字形各平台不一样）；等你回答时右上角加一个琥珀点
+// 和侧栏的标志（components/logo.tsx）同一个图形；等你回答时右上角加一个琥珀点。
+// 不带点的那个在 index.html 里还写死了一份（脚本跑起来之前先用它），改这里记得一起改
 export function faviconSvg(dot: boolean) {
-  const spokes = [0, 45, 90, 135].map((a) => `<line x1="16" y1="8" x2="16" y2="24" transform="rotate(${a} 16 16)"/>`).join('')
   const badge = dot ? '<circle cx="25" cy="7" r="6.5" fill="#d97706" stroke="#fff" stroke-width="2"/>' : ''
-  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="7" fill="#b7522f"/><g stroke="#fff" stroke-width="3" stroke-linecap="round">${spokes}</g>${badge}</svg>`
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="7" fill="#b7522f"/><path fill="#fff" transform="${LOGO_MARK_TRANSFORM}" d="${CLAUDE_MARK}"/>${badge}</svg>`
 }
 
 function setFavicon(dot: boolean) {
