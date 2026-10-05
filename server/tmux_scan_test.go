@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http/httptest"
 	"os"
@@ -169,6 +170,42 @@ func TestScanAndReapRealTmux(t *testing.T) {
 	if !c.Chat || c.Agent != agentClaude || c.Status != "running" || c.SessionID != sid || c.Title != "修一下登录" {
 		t.Fatalf("认出来的 claude: %+v", c)
 	}
+	// 名称：claude 设在窗格标题上的那个比会话文件里的第一句话优先；手动改的最优先，清掉回到自动的；
+	// claude 还没起名（标题是 Claude Code）、标题不是它设的，都用会话文件里的
+	paneTitle := func(title string) {
+		t.Helper()
+		must(t, s.tmux("select-pane", "-t", "=cc-app:", "-T", title).Run())
+	}
+	rename := func(title string) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		body, _ := json.Marshal(map[string]string{"id": sid, "title": title})
+		if s.handleSessionTitle(rec, httptest.NewRequest("POST", "/api/session/title", bytes.NewReader(body))); rec.Code != 200 {
+			t.Fatalf("改名: %d %s", rec.Code, rec.Body)
+		}
+	}
+	paneTitle("◐ 登录修复")
+	if c := find("cc-app"); c.Title != "登录修复" || s.chatList()[0].Title != "登录修复" {
+		t.Fatalf("claude 起的名称: %+v", c)
+	}
+	rename("我改的名字")
+	if c := find("cc-app"); c.Title != "我改的名字" || s.chatList()[0].Title != "我改的名字" {
+		t.Fatalf("手动改的名称: %+v", c)
+	}
+	if info, ok := s.findSession(proj, agentClaude, sid); !ok || info.Title != "我改的名字" {
+		t.Fatalf("会话记录里的名称: %+v", info)
+	}
+	rename("")
+	if c := find("cc-app"); c.Title != "登录修复" {
+		t.Fatalf("清掉手动的: %+v", c)
+	}
+	for _, title := range []string{"✳ Claude Code", "dev"} {
+		paneTitle(title)
+		if c := find("cc-app"); c.Title != "修一下登录" {
+			t.Fatalf("窗格标题 %q 时: %+v", title, c)
+		}
+	}
+	paneTitle("✳ 登录修复")
 	if a, _ := s.status.get("cc-app"); !a.Scanned || a.Pid != pid || s.transcriptPath(a) != transcript {
 		t.Fatalf("状态: %+v", a)
 	}

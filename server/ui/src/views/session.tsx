@@ -1,11 +1,12 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { ArchiveIcon, ArchiveRestoreIcon, EllipsisVerticalIcon, SquareTerminalIcon, Trash2Icon } from 'lucide-react'
+import { ArchiveIcon, ArchiveRestoreIcon, EllipsisVerticalIcon, PencilIcon, SquareTerminalIcon, Trash2Icon } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
 import { Skeleton } from '@/components/ui/skeleton'
 import { LoadOlder } from '@/components/load-older'
 import { NotFound } from '@/components/not-found'
 import { PageHeader } from '@/components/page-header'
+import { useRenaming } from '@/components/title-input'
 import { SidePanel, useSidePanelOpen } from '@/components/side-panel'
 import { StartComposer } from '@/components/start-composer'
 import { SubagentSource } from '@/lib/subagent-source'
@@ -31,7 +32,8 @@ export function SessionView({ project, id, agent: agentParam }: { project: strin
   const [data, setData] = useState<Data | null>(null)
   const [error, setError] = useState('')
   const scrollRef = useRef<HTMLDivElement>(null)
-  const { projects, archiveSession, deleteSession } = useData()
+  const { projects, archiveSession, deleteSession, renameSession } = useData()
+  const renaming = useRenaming()
   const view = useView()
 
   const query = `project=${encodeURIComponent(project)}&agent=${agent}&id=${encodeURIComponent(id)}`
@@ -99,10 +101,17 @@ export function SessionView({ project, id, agent: agentParam }: { project: strin
     await archiveSession(project, s, !s.archived)
     setData((d) => d && { ...d, session: { ...d.session, archived: !s.archived } })
   }
+  // 改完名（清空的话是回到自动起的）以服务器算出来的为准
+  async function rename(title: string) {
+    if (!(await renameSession(id, title))) return
+    const d = await api<Data>(`/api/session?${query}`).catch(() => null)
+    if (d) setData((old) => old && { ...old, session: { ...old.session, title: d.session.title } })
+  }
   return (
     <>
       <PageHeader
         title={s?.title || '会话记录'}
+        rename={s && { value: s.title, ...renaming, onSave: rename }}
         subtitle={
           s && [agent !== 'claude' && agentLabel[agent], project, s.worktree && `worktree ${s.worktree}`, timeAgo(s.mtime)].filter(Boolean).join(' · ')
         }
@@ -141,7 +150,10 @@ export function SessionView({ project, id, agent: agentParam }: { project: strin
                 <EllipsisVerticalIcon />
               </Button>
             </DropdownMenuTrigger>
-            <DropdownMenuContent align="end">
+            <DropdownMenuContent align="end" onCloseAutoFocus={renaming.onMenuClosed}>
+              <DropdownMenuItem onClick={renaming.fromMenu}>
+                <PencilIcon /> 重命名
+              </DropdownMenuItem>
               {s.tmux && s.status && agent === 'claude' && (
                 <DropdownMenuItem asChild>
                   <a href={href.term(s.tmux, { mode: 'attach' })}>

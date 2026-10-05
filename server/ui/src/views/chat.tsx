@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { ArrowDownIcon, EllipsisVerticalIcon, Loader2Icon, SquareIcon, SquareTerminalIcon, Trash2Icon, TriangleAlertIcon, XIcon } from 'lucide-react'
+import { ArrowDownIcon, EllipsisVerticalIcon, Loader2Icon, PencilIcon, SquareIcon, SquareTerminalIcon, Trash2Icon, TriangleAlertIcon, XIcon } from 'lucide-react'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -8,6 +8,7 @@ import { Composer, type WebCommand } from '@/components/composer'
 import { LoadOlder } from '@/components/load-older'
 import { NotFound } from '@/components/not-found'
 import { PageHeader } from '@/components/page-header'
+import { useRenaming } from '@/components/title-input'
 import { PermissionCard } from '@/components/permission-card'
 import { TerminalDialogCard } from '@/components/terminal-dialog'
 import { QueuedMessages } from '@/components/queued'
@@ -34,7 +35,8 @@ import { cn } from '@/lib/utils'
 // 网页对话：tmux 里的 claude（见 ../../chat.go）。id 就是 tmux 会话名，右上角「终端」切到同一个 TUI
 export function ChatView({ id }: { id: string }) {
   const chat = useChat(id)
-  const { refresh, closeChat } = useData()
+  const { refresh, closeChat, renameSession } = useData()
+  const renaming = useRenaming()
   const { info, entries, pending, live, conn, result } = chat
   const agent = agentOf(info?.agent)
   const who = agentLabel[agent]
@@ -171,6 +173,8 @@ export function ChatView({ id }: { id: string }) {
       <PageHeader
         title={info?.title || '新对话'}
         subtitle={info && [agent !== 'claude' && who, info.project, shownModel && modelName(shownModel, chat.catalog)].filter(Boolean).join(' · ')}
+        // 名称是 claude 自己起的；双击（或者右边菜单里的「重命名」）手动改，改了的优先
+        rename={info?.sessionId ? { value: info.title, ...renaming, onSave: (title) => renameSession(info.sessionId, title) } : undefined}
       >
         {info && (
           <>
@@ -206,7 +210,12 @@ export function ChatView({ id }: { id: string }) {
               <EllipsisVerticalIcon />
             </Button>
           </DropdownMenuTrigger>
-          <DropdownMenuContent align="end">
+          <DropdownMenuContent align="end" onCloseAutoFocus={renaming.onMenuClosed}>
+            {info?.sessionId && (
+              <DropdownMenuItem onClick={renaming.fromMenu}>
+                <PencilIcon /> 重命名
+              </DropdownMenuItem>
+            )}
             {info?.sessionId && (
               <DropdownMenuItem asChild>
                 <a href={href.session(info.project, info.sessionId, agent)}>查看会话记录</a>

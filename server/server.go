@@ -13,6 +13,7 @@ type Server struct {
 	auth       *Auth
 	metas      metaCache
 	archive    *archiveStore
+	titles     *titleStore // 手动改的对话名称（见 titles.go）
 	settings   *settingsStore
 	push       *pushStore
 	status     *statusStore // 终端里 claude 的状态，hooks 报上来的（见 agent_status.go）
@@ -32,6 +33,7 @@ func newServer(cfg *Config) *Server {
 		auth:     newAuth(cfg.Password, cfg.Secret),
 		metas:    metaCache{m: map[string]cachedMeta{}},
 		archive:  newArchiveStore(stateDir()),
+		titles:   newTitleStore(stateDir()),
 		settings: newSettingsStore(stateDir()),
 		push:     newPushStore(stateDir()),
 		status:   newStatusStore(stateDir()),
@@ -41,6 +43,7 @@ func newServer(cfg *Config) *Server {
 	s.status.onNotice = s.notify
 	s.status.onChange = s.chats.changed
 	s.status.onModel = s.rememberUsed
+	s.status.manual = s.titles.get
 	if tok, err := loadHookToken(); err != nil {
 		log.Printf("终端里的 claude 不报状态: %v", err)
 	} else {
@@ -109,6 +112,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /api/rc", a.require(s.handleRCSave))
 	mux.HandleFunc("POST /api/rc/restart", a.require(s.handleRCRestart))
 	mux.HandleFunc("POST /api/session/archive", a.require(s.handleArchive))
+	mux.HandleFunc("POST /api/session/title", a.require(s.handleSessionTitle))
 	mux.HandleFunc("POST /api/session/delete", a.require(s.handleDeleteSession))
 	mux.HandleFunc("POST /api/uploads", a.require(s.handleUpload))
 	mux.HandleFunc("GET /api/uploads/{id}", a.require(s.handleUploadFile))

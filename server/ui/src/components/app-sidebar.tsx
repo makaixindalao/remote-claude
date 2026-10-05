@@ -44,6 +44,7 @@ import { AgentBadge } from '@/components/agent-badge'
 import { HealthMark, healthText } from '@/components/agent-health'
 import { Logo } from '@/components/logo'
 import { ActivityDot, StatusDot, statusLabel } from '@/components/state-dot'
+import { TitleInput, useRenaming } from '@/components/title-input'
 import { useData, type SessionFilter } from '@/hooks/use-data'
 import { agentOf } from '@/lib/agents'
 import { statusText } from '@/lib/palette'
@@ -185,8 +186,11 @@ export function AppSidebar({ onLogout }: { onLogout: () => void }) {
 // 侧栏里的一个 tmux 会话。对话（认出了 CLI 的）：状态 · 目录 · 多久没动静，claude 点进去是对话页，codex / grok 是终端；
 // 普通终端：活跃度的点 · 在跑什么 · 多久没动静，闲着的写上什么时候自动关。右边的 … 里结束 / 删除 / 关闭
 function TmuxItem({ t, active, onNavigate }: { t: TmuxSession; active: (h: string) => boolean; onNavigate: () => void }) {
-  const { closeChat, closeTerminal } = useData()
+  const { closeChat, closeTerminal, renameSession } = useData()
   const agent = isAgent(t)
+  // 认出了会话的才有名称可改：双击名称，或者右边 … 里的「重命名」
+  const renaming = useRenaming()
+  const sessionId = agent ? t.sessionId : undefined
   const here = active(href.chat(t.name)) || active(href.term(t.name))
   // 关掉的正是开着的这一页：回首页
   const leave = (ok: boolean) => ok && here && navigate(href.home())
@@ -201,13 +205,20 @@ function TmuxItem({ t, active, onNavigate }: { t: TmuxSession; active: (h: strin
       <SidebarMenuButton asChild isActive={here} className="h-auto py-1.5">
         <a
           href={t.chat ? href.chat(t.name) : href.term(t.name, { mode: 'attach' })}
-          onClick={onNavigate}
+          onClick={(e) => (renaming.editing ? e.preventDefault() : onNavigate())}
+          draggable={!renaming.editing}
           title={[t.title, t.doing, t.detail, healthText(t.health), `tmux ${t.name}`, t.path, closing && `闲置的终端，${closing}`].filter(Boolean).join('\n')}
         >
           {t.status ? <StatusDot status={t.status} agent={agentOf(t.agent)} /> : <ActivityDot at={t.lastActive} />}
           <div className="min-w-0">
             <div className="flex items-center gap-1.5">
-              <span className={cn('truncate', t.status === 'done' && 'font-semibold')}>{agent ? t.title || (t.chat ? '新对话' : t.name) : t.name}</span>
+              {renaming.editing && sessionId ? (
+                <TitleInput value={t.title ?? ''} onSave={(title) => renameSession(sessionId, title)} onClose={() => renaming.setEditing(false)} />
+              ) : (
+                <span className={cn('truncate', t.status === 'done' && 'font-semibold')} onDoubleClick={sessionId ? () => renaming.setEditing(true) : undefined}>
+                  {agent ? t.title || (t.chat ? '新对话' : t.name) : t.name}
+                </span>
+              )}
               <AgentBadge agent={t.agent} />
               <HealthMark health={t.health} />
             </div>
@@ -228,7 +239,8 @@ function TmuxItem({ t, active, onNavigate }: { t: TmuxSession; active: (h: strin
             <EllipsisIcon />
           </SidebarMenuAction>
         </DropdownMenuTrigger>
-        <DropdownMenuContent side="right" align="start">
+        <DropdownMenuContent side="right" align="start" onCloseAutoFocus={renaming.onMenuClosed}>
+          {sessionId && <DropdownMenuItem onClick={renaming.fromMenu}>重命名</DropdownMenuItem>}
           {t.chat ? (
             <>
               <DropdownMenuItem onClick={() => closeChat(t).then(leave)}>结束对话</DropdownMenuItem>
@@ -318,17 +330,25 @@ function ProjectItem({ p, active, onNavigate }: { p: Project; active: (h: string
 
 // 侧栏里的一条会话：点进去看记录；正在 tmux 里跑的（hooks 报了状态）前面标状态，点进去是对话
 function SessionItem({ project, s, active, onNavigate }: { project: string; s: SessionInfo; active: boolean; onNavigate: () => void }) {
-  const { archiveSession, deleteSession } = useData()
+  const { archiveSession, deleteSession, renameSession } = useData()
+  const renaming = useRenaming()
   return (
     <SidebarMenuSubItem className="group/sub relative">
       <SidebarMenuSubButton asChild isActive={active} className="pr-7">
         <a
           href={s.tmux && s.status ? href.running(s.tmux, s.agent) : href.session(project, s.id, agentOf(s.agent))}
-          onClick={onNavigate}
+          onClick={(e) => (renaming.editing ? e.preventDefault() : onNavigate())}
+          draggable={!renaming.editing}
           title={`${s.title}\n${timeAgo(s.mtime)}`}
         >
           {s.status ? <StatusDot status={s.status} agent={agentOf(s.agent)} /> : <span className="w-3.5 shrink-0" />}
-          <span className={cn('truncate', s.status === 'done' && 'font-semibold', s.archived && 'text-muted-foreground')}>{s.title || '（无标题）'}</span>
+          {renaming.editing ? (
+            <TitleInput value={s.title} onSave={(title) => renameSession(s.id, title)} onClose={() => renaming.setEditing(false)} />
+          ) : (
+            <span className={cn('truncate', s.status === 'done' && 'font-semibold', s.archived && 'text-muted-foreground')} onDoubleClick={() => renaming.setEditing(true)}>
+              {s.title || '（无标题）'}
+            </span>
+          )}
           <AgentBadge agent={s.agent} />
         </a>
       </SidebarMenuSubButton>
@@ -342,7 +362,8 @@ function SessionItem({ project, s, active, onNavigate }: { project: string; s: S
             <EllipsisIcon className="size-3.5" />
           </button>
         </DropdownMenuTrigger>
-        <DropdownMenuContent side="right" align="start">
+        <DropdownMenuContent side="right" align="start" onCloseAutoFocus={renaming.onMenuClosed}>
+          <DropdownMenuItem onClick={renaming.fromMenu}>重命名</DropdownMenuItem>
           <DropdownMenuItem onClick={() => archiveSession(project, s, !s.archived)}>{s.archived ? '取消归档' : '归档'}</DropdownMenuItem>
           <DropdownMenuItem variant="destructive" onClick={() => deleteSession(project, s)}>
             删除

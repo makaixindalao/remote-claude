@@ -319,7 +319,7 @@ func (st *statusStore) scanned(name string, c scanInfo, title string) {
 	}
 	before := *a
 	if a.SessionID != c.SessionID { // 窗格里换了会话（/clear、/resume、退出后又开了一个）
-		a.Title, a.Detail, a.Transcript = "", "", ""
+		a.Title, a.Name, a.Detail, a.Transcript = "", "", "", ""
 	}
 	if a.Pid != c.Pid {
 		// 起的时候选的模型；之后在会话里 /model 切的看会话文件里的回显（比这个新，见 chat.go 的 newer）
@@ -380,7 +380,7 @@ func (st *statusStore) scanned(name string, c scanInfo, title string) {
 	}
 	if notice != nil {
 		notice.Tmux = name
-		notice.Body = strings.TrimSpace(a.Detail + "\n" + a.where(name))
+		notice.Body = strings.TrimSpace(a.Detail + "\n" + st.where(a, name))
 	}
 	changed := *a != before
 	if changed {
