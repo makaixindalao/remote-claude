@@ -406,6 +406,44 @@ func TestTurnOpen(t *testing.T) {
 	}
 }
 
+// 扫出来的 claude 在干嘛：没有 hooks 报，按会话文件的尾巴算
+func TestScannedActivity(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "s.jsonl")
+	rm := &room{}
+	add := func(line, want string) {
+		t.Helper()
+		f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+		must(t, err)
+		f.WriteString(line + "\n")
+		f.Close()
+		rm.syncLocked(path)
+		if got := rm.activityLocked(); got != want {
+			t.Fatalf("%s\nactivity = %q, want %q", line, got, want)
+		}
+	}
+	use := func(id, name string) string {
+		return `{"type":"assistant","message":{"role":"assistant","model":"claude-opus-5-5","content":[{"type":"tool_use","id":"` + id + `","name":"` + name + `","input":{}}]}}`
+	}
+	result := func(id string) string {
+		return `{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"` + id + `","content":"ok"}]}}`
+	}
+	// 上一轮留下的没回结果的调用（被打断的）不算这一轮的
+	add(use("t0", "Read"), "tool:Read")
+	add(`{"type":"user","message":{"role":"user","content":"修一下"}}`, "thinking")
+	add(`{"type":"assistant","message":{"role":"assistant","model":"claude-opus-5-5","content":[{"type":"thinking","thinking":"想想"}]}}`, "thinking")
+	add(use("t1", "Bash"), "tool:Bash")
+	add(result("t1"), "thinking")
+	// 并行调用：回来一个，另一个还在跑
+	add(use("t2", "Grep"), "tool:Grep")
+	add(use("t3", "Agent"), "tool:Agent")
+	add(result("t2"), "tool:Agent")
+	// 子代理内部的来回、插进这一轮的话都不改变主对话在等 Agent
+	add(`{"type":"assistant","isSidechain":true,"message":{"role":"assistant","model":"claude-opus-5-5","content":[{"type":"text","text":"子代理在干活"}]}}`, "tool:Agent")
+	add(`{"type":"attachment","attachment":{"type":"queued_command","commandMode":"prompt","prompt":"顺便看下日志"}}`, "tool:Agent")
+	add(result("t3"), "thinking")
+	add(`{"type":"assistant","message":{"role":"assistant","model":"claude-opus-5-5","content":[{"type":"text","text":"改好了"}]}}`, "text")
+}
+
 func TestScannedBackground(t *testing.T) {
 	st := newStatusStore(t.TempDir())
 	var notices []Notice
