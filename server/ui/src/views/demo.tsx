@@ -3,7 +3,8 @@ import { CheckIcon, ChevronRightIcon, ShieldIcon, SquareIcon, TriangleAlertIcon,
 import { useTheme } from 'next-themes'
 import { AgentBadge } from '@/components/agent-badge'
 import { PageHeader } from '@/components/page-header'
-import { Spark } from '@/components/spark'
+// 这一页调的是自己画的那颗逐帧星（现在给 codex / grok 用）；正式页面上 claude 用的是官方标志（ClaudeMark）
+import { DrawnSpark as Spark, Spark as ClaudeMark } from '@/components/spark'
 import { ClaudeSpinner, StatusDot, statusLabel, useBeat } from '@/components/state-dot'
 import { toolIcon } from '@/components/tool-view'
 import type { AgentStatus } from '@/lib/api'
@@ -57,6 +58,10 @@ export function DemoView() {
             <div className="rounded-xl border bg-card p-3 md:p-4">
               <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-5">
                 <Cell title="现在" desc="8 秒转一圈 + 2 秒伸缩" mark={(cls) => <ClaudeSpinner className={cls} />} />
+                {/* 本机有官方的逐帧画面（lib/claude-frames.local.ts）就按帧播，没有就是官方标志整颗呼吸 */}
+                <Cell title="Claude · 思考" desc="正式页面上的：手绘的星一直在抖（没有官方帧时缩成点再绽开）" mark={(cls) => <ClaudeMark state="think" reduced={reduced} className={cls} style={spark} />} />
+                <Cell title="Claude · 回复" desc="同上（没有官方帧时整颗轻轻起伏）" mark={(cls) => <ClaudeMark state="write" reduced={reduced} className={cls} style={spark} />} />
+                <Cell title="Claude · 跑工具" desc="光芒散成一圈点再聚回（没有官方帧时明暗呼吸）" mark={(cls) => <ClaudeMark state="tool" reduced={reduced} className={cls} style={spark} />} />
                 <Cell title="思考" desc="一个点绽放成星再收回（发出去、还没回字时）" mark={(cls) => <Spark state="think" tuning={tuning} reduced={reduced} className={cls} style={spark} />} />
                 <Cell title="回复" desc="星一直在，轻轻起伏（正在输出文字）" mark={(cls) => <Spark state="write" tuning={tuning} reduced={reduced} className={cls} style={spark} />} />
                 <Cell title="跑工具" desc="光芒散成一圈点、转一格、再聚回" mark={(cls) => <Spark state="tool" tuning={tuning} reduced={reduced} className={cls} style={spark} />} />

@@ -6,3 +6,5 @@ server/.env
 server/dist/
 server/ui/dist/
 server/ui/node_modules/
+# Claude 网页端的逐帧动画（Anthropic 的图稿，不随仓库分发；没有它就用官方标志呼吸，见 server/ui/src/components/spark.tsx）
+server/ui/src/lib/claude-frames.local.ts
