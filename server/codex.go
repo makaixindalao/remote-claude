@@ -31,7 +31,8 @@ type codexIndex struct {
 
 type codexFile struct {
 	path, id, cwd string
-	skip          bool // 子代理线程、读不出 session_meta 的：不列出来
+	originator    string // codex-tui（终端里的 TUI）/ codex_exec（codex exec）…：认窗格里的进程对应哪份文件时用（tmux_agents.go）
+	skip          bool   // 子代理线程、读不出 session_meta 的：不列出来
 	mtime, size   int64
 	prompt        string // 第一句提问
 	promptAt      int64  // 读 prompt 时的文件大小：还没找到的话，文件变大了再找
@@ -131,9 +132,10 @@ func readCodexMeta(f *codexFile) {
 		var l struct {
 			Type    string `json:"type"`
 			Payload struct {
-				ID     string          `json:"id"`
-				Cwd    string          `json:"cwd"`
-				Source json.RawMessage `json:"source"`
+				ID         string          `json:"id"`
+				Cwd        string          `json:"cwd"`
+				Originator string          `json:"originator"`
+				Source     json.RawMessage `json:"source"`
 			} `json:"payload"`
 		}
 		if json.Unmarshal(line, &l) != nil || l.Type != "session_meta" {
@@ -142,7 +144,7 @@ func readCodexMeta(f *codexFile) {
 		if l.Payload.ID != "" {
 			f.id = l.Payload.ID
 		}
-		f.cwd = l.Payload.Cwd
+		f.cwd, f.originator = l.Payload.Cwd, l.Payload.Originator
 		// source 是字符串（cli / exec / vscode …）或者 {"subagent": …}：子代理线程是主线程的内部过程，不单列
 		f.skip = f.cwd == "" || bytes.Contains(l.Payload.Source, []byte(`"subagent"`))
 		return false

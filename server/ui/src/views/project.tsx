@@ -1,5 +1,17 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { ArchiveIcon, ArchiveRestoreIcon, ChevronDownIcon, EllipsisIcon, GitBranchIcon, MessageSquarePlusIcon, SquareTerminalIcon, Trash2Icon } from 'lucide-react'
+import {
+  ArchiveIcon,
+  ArchiveRestoreIcon,
+  ChevronDownIcon,
+  EllipsisIcon,
+  EllipsisVerticalIcon,
+  EyeIcon,
+  EyeOffIcon,
+  GitBranchIcon,
+  MessageSquarePlusIcon,
+  SquareTerminalIcon,
+  Trash2Icon,
+} from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
@@ -21,7 +33,7 @@ import { cn } from '@/lib/utils'
 type Filter = 'active' | 'archived' | 'all'
 
 export function ProjectView({ project }: { project: string }) {
-  const { projects, agents, loaded, archiveSession, deleteSession } = useData()
+  const { projects, agents, loaded, archiveSession, deleteSession, hideProject } = useData()
   const p = projects.find((x) => x.name === project)
   const [filter, setFilter] = useState<Filter>('active')
   const [only, setOnly] = useState<Agent | 'all'>('all')
@@ -67,7 +79,7 @@ export function ProjectView({ project }: { project: string }) {
 
   return (
     <>
-      <PageHeader title={project} subtitle={p?.path}>
+      <PageHeader title={project} subtitle={p && [p.hidden && '已隐藏', p.path].filter(Boolean).join(' · ')}>
         {/* 新对话：每次新开一个 tmux 会话（claude 是网页对话）；「终端」接回这个项目共用的那个（和 Mac 上 scc 是同一个） */}
         {p?.exists && (
           <Button size="sm" asChild>
@@ -105,6 +117,21 @@ export function ProjectView({ project }: { project: string }) {
               )}
             </Button>
           )
+        )}
+        {p && (
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button variant="ghost" size="icon-sm" aria-label="项目操作">
+                <EllipsisVerticalIcon />
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end">
+              <DropdownMenuItem onClick={() => hideProject(project, !p.hidden)}>
+                {p.hidden ? <EyeIcon /> : <EyeOffIcon />}
+                {p.hidden ? '取消隐藏' : '隐藏项目'}
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
         )}
       </PageHeader>
       {loaded && !p ? (
@@ -168,7 +195,7 @@ export function ProjectView({ project }: { project: string }) {
                   return (
                     <div key={s.id} className="group flex items-center gap-2 pr-2 transition-colors first:rounded-t-xl last:rounded-b-xl hover:bg-muted/50">
                       <a
-                        href={s.tmux && s.status ? href.chat(s.tmux) : href.session(project, s.id, agentOf(s.agent))}
+                        href={s.tmux && s.status ? href.running(s.tmux, s.agent) : href.session(project, s.id, agentOf(s.agent))}
                         title={`会话 ${s.id}`}
                         className="flex min-w-0 flex-1 items-center gap-3 py-3 pl-4"
                       >

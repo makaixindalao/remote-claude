@@ -8,6 +8,20 @@ export function timeAgo(ms: number) {
   return new Date(ms).toLocaleDateString()
 }
 
+// 多久没动静了；一分钟以内的不写（状态已经说明了）
+export function quietFor(ms?: number) {
+  return ms && Date.now() - ms >= 60_000 ? timeAgo(ms) : ''
+}
+
+// 还有多久：给「N 小时后自动关闭」用
+export function timeUntil(ms: number) {
+  const s = (ms - Date.now()) / 1000
+  if (s < 60) return '马上'
+  if (s < 3600) return `${Math.ceil(s / 60)} 分钟后`
+  if (s < 86400) return `${Math.ceil(s / 3600)} 小时后`
+  return `${Math.ceil(s / 86400)} 天后`
+}
+
 export function fileSize(n: number) {
   if (n < 1024) return `${n} B`
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(0)} KB`

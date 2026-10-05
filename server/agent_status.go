@@ -15,7 +15,7 @@ import (
 //
 // 按 tmux 会话名记：一个 tmux 会话里跑一个 claude。同时记下 claude 的会话 ID，会话列表据此标出哪条正在跑。
 // 落盘到 $RCWEB_STATE_DIR/agent-status.json：rcweb 重启了，tmux 里的 claude 还在跑，状态接着用。
-// 不是 rcweb 起的 claude（Mac 上 scc 接的 cc-<目录名>、Remote Control）没注入 hooks，就没有状态。
+// 不是 rcweb 起的 claude（Mac 上 scc 接的 cc-<目录名>、手动在 tmux 里开的）没注入 hooks，状态靠扫（见 tmux_scan.go）。
 //
 //	running  在干活（发了话、在跑工具）
 //	waiting  等你：批准工具、回答提问、审批计划
@@ -44,6 +44,10 @@ type agentState struct {
 	ModelAt    int64  `json:"modelAt,omitempty"`    // Model 是什么时候定的（毫秒）：和会话文件里 /model 的回显比谁新
 	EffortAt   int64  `json:"effortAt,omitempty"`   // 同上，Effort 的
 	Window     int    `json:"window,omitempty"`     // 上下文窗口多大（状态栏 JSON 的 context_window_size）；0 = 不知道
+
+	// 没挂 hooks 的 claude：状态是扫出来的（tmux_scan.go），Pid 是那个 claude 进程
+	Scanned bool `json:"scanned,omitempty"`
+	Pid     int  `json:"pid,omitempty"`
 }
 
 // hookInput：claude 传给 hook 的 JSON（stdin），只取用得到的字段
@@ -121,6 +125,7 @@ func (st *statusStore) event(name, agent string, in hookInput) {
 		a = &agentState{Agent: agent, Status: "idle", Since: time.Now().UnixMilli()}
 		st.m[name] = a
 	}
+	a.Scanned, a.Pid = false, 0 // 会报 hook 的就按 hooks 记，不用扫
 	if in.SessionID != "" {
 		a.SessionID = in.SessionID
 	}
@@ -275,6 +280,42 @@ func (st *statusStore) get(name string) (agentState, bool) {
 	return *a, true
 }
 
+// chat：name 里是个能当网页对话用的 claude（codex / grok 扫出来的也记在这张表里，但只有状态，没有网页对话）
+func (st *statusStore) chat(name string) (agentState, bool) {
+	a, ok := st.get(name)
+	return a, ok && normAgent(a.Agent) == agentClaude
+}
+
+// chats：现在所有的 claude 对话（tmux 会话名 → 状态）
+func (st *statusStore) chats() map[string]agentState {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	out := map[string]agentState{}
+	for name, a := range st.m {
+		if normAgent(a.Agent) == agentClaude {
+			out[name] = *a
+		}
+	}
+	return out
+}
+
+// note：不是状态变化带出来的通知（超时自动同意了什么）。正文后面带上是哪个会话；有人正开着它的页面就不发
+func (st *statusStore) note(name string, n Notice) {
+	st.mu.Lock()
+	a := st.m[name]
+	if a == nil || st.watchers[name] > 0 {
+		st.mu.Unlock()
+		return
+	}
+	n.Tmux = name
+	n.Body = strings.TrimSpace(n.Body + "\n" + a.where(name))
+	send := st.onNotice
+	st.mu.Unlock()
+	if send != nil {
+		send(n)
+	}
+}
+
 // update 改一个会话的状态（网页对话起 claude、切模型、按 Esc 打断时用）；没有这个会话且 create=false 就不动
 func (st *statusStore) update(name string, create bool, fn func(a *agentState)) {
 	st.mu.Lock()
@@ -364,7 +405,8 @@ func (st *statusStore) sync(list []TmuxSession, activity map[string]int64, bg ma
 			changed = true
 			continue
 		}
-		if a.Status == "running" && activity[name] > 0 && now.Sub(time.UnixMilli(activity[name])) > staleRunning &&
+		// 扫出来的状态是 claude 自己记的，不用按输出猜
+		if !a.Scanned && a.Status == "running" && activity[name] > 0 && now.Sub(time.UnixMilli(activity[name])) > staleRunning &&
 			now.Sub(time.UnixMilli(a.Since)) > staleRunning {
 			st.setLocked(a, "idle")
 			changed = true

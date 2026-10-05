@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -45,6 +46,7 @@ type Project struct {
 	Agents     map[string]int `json:"agents"`     // 没归档的会话按 CLI 分：claude / codex / grok
 	LastActive int64          `json:"lastActive"` // unix 毫秒
 	Discovered bool           `json:"discovered,omitempty"`
+	Hidden     bool           `json:"hidden,omitempty"` // 页面上隐藏了（见 handleProjectHide）
 }
 
 type SessionInfo struct {
@@ -149,8 +151,10 @@ func (s *Server) projects() []Project {
 	refs := s.projectList()
 	out := make([]Project, len(refs))
 	byPath := map[string]*Project{}
+	hidden := s.settings.get().HiddenProjects
 	for i, r := range refs {
 		p := Project{Name: r.name, Path: r.path, Discovered: r.discovered, Agents: map[string]int{}}
+		p.Hidden = slices.Contains(hidden, r.name)
 		p.Exists = isDir(p.Path)
 		for _, d := range s.sessionDirs(p.Path) {
 			entries, _ := os.ReadDir(d.dir)
@@ -457,6 +461,42 @@ func readEntries(path string, limit int) ([]Entry, bool, error) {
 
 func (s *Server) handleProjects(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, s.projects())
+}
+
+// handleProjectHide：POST /api/project/hide {project, hidden}。隐藏只是 rcweb 自己记的标记
+// （settings.json 的 hiddenProjects，所有浏览器共用）：侧栏、首页、选项目的下拉里不再列它，
+// 目录和会话都不动，按名字照样打得开，随时能改回来
+func (s *Server) handleProjectHide(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Project string `json:"project"`
+		Hidden  bool   `json:"hidden"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求格式不对")
+		return
+	}
+	// 取消隐藏不查项目还在不在：目录没了、会话删光了的也得能从名单里拿掉
+	if _, ok := s.projectPath(body.Project); body.Hidden && !ok {
+		writeErr(w, http.StatusNotFound, "没有这个项目")
+		return
+	}
+	err := s.settings.update(func(v *Settings) {
+		var next []string
+		for _, name := range v.HiddenProjects {
+			if name != body.Project {
+				next = append(next, name)
+			}
+		}
+		if body.Hidden {
+			next = append(next, body.Project)
+		}
+		v.HiddenProjects = next
+	})
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, map[string]bool{"ok": true})
 }
 
 func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request) {

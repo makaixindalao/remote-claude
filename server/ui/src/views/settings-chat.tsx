@@ -1,12 +1,12 @@
-import type { ReactNode } from 'react'
+import { useEffect, useState, type ReactNode } from 'react'
 import { TriangleAlertIcon } from 'lucide-react'
 import { toast } from 'sonner'
-import { Select, SelectContent, SelectItem, SelectSeparator, SelectTrigger } from '@/components/ui/select'
+import { Select, SelectContent, SelectItem, SelectSeparator, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { effectiveEffort, modeText, optionHint } from '@/components/composer'
 import { SettingsSection as Section } from '@/components/settings-section'
 import { useCatalog } from '@/hooks/use-catalog'
 import { agentLabel, agentModes, dangerMode, modeHint, type Agent } from '@/lib/agents'
-import type { Catalog, ChatChoice, ChatPrefs } from '@/lib/api'
+import { api, type Catalog, type ChatChoice, type ChatPrefs } from '@/lib/api'
 import { modelName, optionName, sameModel } from '@/lib/models'
 import { EFFORT_BY_MODEL, newChatSettings, saveDefaults, useChatPrefs, type Settings } from '@/lib/prefs'
 import { cn } from '@/lib/utils'
@@ -14,6 +14,7 @@ import { Field } from '@/views/settings-rc'
 
 // 设置页的「对话」一页：新对话一开始用什么模型 / effort / 权限模式（只有 claude 有网页对话，codex / grok 只开终端）。
 // 每一项都可以选「和上次一致」—— 跟着上次在输入框里选的走。都存在 VPS 上（见 ../../prefs.go），手机和电脑共用。
+// 下面还有一项：权限确认等多久没人处理就自动同意（见 ../../tui_dialog.go）
 
 const LAST = '__last__' // Select 的选项值不能是空串，「和上次一致」用它代替
 const CLAUDE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max']
@@ -26,7 +27,69 @@ export function ChatSettings() {
         新对话一开始用什么。每一项都可以选「和上次一致」：跟着上次在输入框里选的走。开始以后在输入框下面照样能换。
       </p>
       <AgentDefaults agent="claude" prefs={prefs?.claude} loaded={!!prefs} />
+      <AutoApproveSetting />
     </>
+  )
+}
+
+type AutoApproveCfg = { secs: number; defaultSecs: number }
+
+const AUTO_CHOICES: [number, string][] = [
+  [0, '不自动同意'],
+  [30, '30 秒'],
+  [60, '60 秒'],
+  [120, '2 分钟'],
+  [300, '5 分钟'],
+  [900, '15 分钟'],
+]
+
+function AutoApproveSetting() {
+  const [cfg, setCfg] = useState<AutoApproveCfg>()
+  useEffect(() => {
+    api<AutoApproveCfg>('/api/chat/auto-approve')
+      .then(setCfg)
+      .catch((e) => toast.error((e as Error).message))
+  }, [])
+  async function save(secs: number) {
+    try {
+      setCfg(await api<AutoApproveCfg>('/api/chat/auto-approve', { method: 'POST', body: { secs } }))
+    } catch (e) {
+      toast.error(`没存上：${(e as Error).message}`)
+    }
+  }
+  // 手改过 settings.json 的值不在预设里，也列出来
+  const choices = cfg && !AUTO_CHOICES.some(([s]) => s === cfg.secs) ? [...AUTO_CHOICES, [cfg.secs, `${cfg.secs} 秒`] as [number, string]] : AUTO_CHOICES
+  return (
+    <Section
+      title="超时自动同意"
+      desc="Claude 要用工具、等你批准时，等够这么久没人处理就替你同意（网页上的权限卡片回「允许」，终端里的确认框选 Yes），不让对话一直卡着。对话页上有倒计时，可以点「先别自动同意」；正开着终端页时不数。提问、审批计划、/model 这类选择不会自动选。"
+    >
+      <div className="divide-y rounded-lg border">
+        <Field label="等多久" hint="从请求出现算起">
+          <Select disabled={!cfg} value={cfg ? String(cfg.secs) : undefined} onValueChange={(v) => save(Number(v))}>
+            <SelectTrigger className="w-full">
+              <SelectValue placeholder="…" />
+            </SelectTrigger>
+            <SelectContent>
+              {choices.map(([s, label]) => (
+                <SelectItem key={s} value={String(s)}>
+                  {label}
+                  {s === cfg?.defaultSecs && '（默认）'}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </Field>
+      </div>
+      {!!cfg?.secs && (
+        <p className="flex items-start gap-2 rounded-md bg-amber-500/10 px-2.5 py-2 text-xs text-amber-800 dark:text-amber-200">
+          <TriangleAlertIcon className="mt-px size-3.5 shrink-0" />
+          <span>
+            开着的时候，没人看着的请求都会被同意。跳过权限（bypass）模式下还会问的只剩危险操作的检查（比如 rm 的路径可能是空的），它们也一样到点同意。
+          </span>
+        </p>
+      )}
+    </Section>
   )
 }
 

@@ -1,17 +1,19 @@
 import { useEffect, useState } from 'react'
-import { FolderIcon, MessageSquarePlusIcon, SquareTerminalIcon } from 'lucide-react'
+import { ChevronDownIcon, EllipsisIcon, EyeIcon, EyeOffIcon, FolderIcon, MessageSquarePlusIcon, Trash2Icon, XIcon } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardAction, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
 import { useSidebar } from '@/components/ui/sidebar'
 import { Skeleton } from '@/components/ui/skeleton'
 import { AgentBadge } from '@/components/agent-badge'
+import { HealthMark, healthSummary } from '@/components/agent-health'
 import { PageHeader } from '@/components/page-header'
-import { StatusDot, statusLabel } from '@/components/state-dot'
+import { ActivityDot, StatusDot, statusLabel } from '@/components/state-dot'
 import { useData } from '@/hooks/use-data'
 import { agentLabel, agentOf } from '@/lib/agents'
-import { api, isChat, type Project, type SessionInfo } from '@/lib/api'
-import { timeAgo } from '@/lib/format'
+import { api, isAgent, type Project, type SessionInfo, type TmuxSession } from '@/lib/api'
+import { quietFor, timeAgo, timeUntil } from '@/lib/format'
 import { statusText } from '@/lib/palette'
 import { cn } from '@/lib/utils'
 import { href, termName } from '@/lib/route'
@@ -20,12 +22,15 @@ import { href, termName } from '@/lib/route'
 // 打开页面最常做的就是接着刚才那个会话
 
 export function HomeView() {
-  const { projects, tmux, loaded, agents } = useData()
+  const { projects, tmux, loaded, agents, showHidden, setShowHidden } = useData()
   const { isMobile, state } = useSidebar()
   const sidebarShown = !isMobile && state === 'expanded'
-  const recent = useRecentSessions(projects, loaded)
-  const chats = tmux.filter(isChat)
-  const terms = tmux.filter((t) => !isChat(t))
+  // 隐藏了的项目不出现在「最近会话」里，项目卡片收在最后、点开才摆出来
+  const shown = projects.filter((p) => !p.hidden)
+  const hidden = projects.filter((p) => p.hidden)
+  const recent = useRecentSessions(shown, loaded)
+  const chats = tmux.filter(isAgent)
+  const terms = tmux.filter((t) => !isAgent(t))
 
   return (
     <>
@@ -44,20 +49,7 @@ export function HomeView() {
           {chats.length > 0 && (
             <Section title="对话">
               {chats.map((t) => (
-                <a key={t.name} href={href.chat(t.name)}>
-                  <Card size="sm" className="transition-colors hover:bg-muted/50">
-                    <CardHeader>
-                      <CardTitle className="flex items-center gap-2 truncate">
-                        <StatusDot status={t.status!} agent={agentOf(t.agent)} />
-                        <span className="truncate">{t.title || '新对话'}</span>
-                      </CardTitle>
-                      <CardDescription className="truncate">
-                        <span className={cn(statusText[t.status!] && 'font-medium', statusText[t.status!])}>{statusLabel[t.status!]}</span> ·{' '}
-                        {t.path.split('/').filter(Boolean).pop()}
-                      </CardDescription>
-                    </CardHeader>
-                  </Card>
-                </a>
+                <TmuxCard key={t.name} t={t} />
               ))}
             </Section>
           )}
@@ -75,7 +67,7 @@ export function HomeView() {
                 return (
                   <a
                     key={`${s.project}/${s.id}`}
-                    href={s.tmux && s.status ? href.chat(s.tmux) : href.session(s.project, s.id, agentOf(s.agent))}
+                    href={s.tmux && s.status ? href.running(s.tmux, s.agent) : href.session(s.project, s.id, agentOf(s.agent))}
                     className="flex items-center gap-3 px-4 py-3 transition-colors hover:bg-muted/50"
                   >
                     {s.status && <StatusDot status={s.status} agent={agentOf(s.agent)} />}
@@ -99,20 +91,7 @@ export function HomeView() {
           {terms.length > 0 && (
             <Section title="终端 · tmux">
               {terms.map((t) => (
-                <a key={t.name} href={href.term(t.name, { mode: 'attach' })}>
-                  <Card size="sm" className="transition-colors hover:bg-muted/50">
-                    <CardHeader>
-                      <CardTitle className="flex items-center gap-2">
-                        <SquareTerminalIcon className="size-4 text-muted-foreground" />
-                        <span className="truncate">{t.name}</span>
-                      </CardTitle>
-                      <CardDescription className="truncate">
-                        {t.command} · {t.path}
-                      </CardDescription>
-                      <CardAction>{t.attached > 0 && <Badge variant="secondary">{t.attached} 处连着</Badge>}</CardAction>
-                    </CardHeader>
-                  </Card>
-                </a>
+                <TmuxCard key={t.name} t={t} />
               ))}
             </Section>
           )}
@@ -120,36 +99,145 @@ export function HomeView() {
           <Section title="项目">
             {!loaded && [0, 1, 2].map((i) => <Skeleton key={i} className="h-28 rounded-xl" />)}
             {loaded && projects.length === 0 && <p className="text-sm text-muted-foreground">没有找到项目。检查 RCWEB_ROOT / RCWEB_PROJECTS。</p>}
-            {projects.map((p) => (
-              <Card key={p.name} size="sm">
-                <CardHeader>
-                  <CardTitle className="flex items-center gap-2">
-                    <FolderIcon className="size-4 text-muted-foreground" />
-                    <a href={href.project(p.name)} className="truncate hover:underline">
-                      {p.name}
-                    </a>
-                  </CardTitle>
-                  <CardDescription>
-                    {p.exists ? `${p.sessions} 个会话${p.lastActive ? ` · ${timeAgo(p.lastActive)}` : ''}` : '目录不存在'}
-                  </CardDescription>
-                </CardHeader>
-                <div className="flex gap-2 px-3">
-                  <Button variant="outline" size="sm" asChild>
-                    <a href={href.project(p.name)}>会话记录</a>
-                  </Button>
-                  <Button variant="outline" size="sm" disabled={!p.exists} asChild={p.exists}>
-                    {p.exists ? <a href={href.newSession(p.name)}>新对话</a> : <span>新对话</span>}
-                  </Button>
-                  <Button variant="outline" size="sm" disabled={!p.exists} asChild={p.exists}>
-                    {p.exists ? <a href={href.term(termName(p.path), { project: p.name, mode: 'claude' })}>终端</a> : <span>终端</span>}
-                  </Button>
-                </div>
-              </Card>
+            {loaded && projects.length > 0 && shown.length === 0 && !showHidden && (
+              <p className="text-sm text-muted-foreground">项目都隐藏了。</p>
+            )}
+            {shown.map((p) => (
+              <ProjectCard key={p.name} p={p} />
             ))}
+            {hidden.length > 0 && (
+              <button
+                type="button"
+                aria-expanded={showHidden}
+                onClick={() => setShowHidden(!showHidden)}
+                className="col-span-full flex items-center gap-1.5 justify-self-start rounded-md py-1 text-sm text-muted-foreground transition-colors hover:text-foreground"
+              >
+                <EyeOffIcon className="size-4" />
+                已隐藏 {hidden.length} 个项目
+                <ChevronDownIcon className={cn('size-4 transition-transform', showHidden && 'rotate-180')} />
+              </button>
+            )}
+            {showHidden && hidden.map((p) => <ProjectCard key={p.name} p={p} />)}
           </Section>
         </div>
       </div>
     </>
+  )
+}
+
+// 一个 tmux 会话的卡片（和侧栏里的那一行是同一套信息）：整张卡片点进去，右上角的 … 里结束 / 删除 / 关闭
+function TmuxCard({ t }: { t: TmuxSession }) {
+  const { closeChat, closeTerminal } = useData()
+  const agent = isAgent(t)
+  const quiet = t.status !== 'running' && quietFor(t.lastActive)
+  const line = agent
+    ? [t.doing, t.path.split('/').filter(Boolean).pop(), quiet]
+    : [t.command, timeAgo(t.lastActive ?? 0), t.expiresAt && `${timeUntil(t.expiresAt)}自动关闭`, t.path]
+  const health = healthSummary(t.health)
+  return (
+    <Card size="sm" className="relative transition-colors hover:bg-muted/50">
+      <CardHeader>
+        {/* min-w-0：标题长了自己截断，别把右上角的菜单挤出卡片 */}
+        <CardTitle className="flex min-w-0 items-center gap-2">
+          {t.status ? <StatusDot status={t.status} agent={agentOf(t.agent)} /> : <ActivityDot at={t.lastActive} />}
+          {/* 链接撑满整张卡片；右上角的菜单叠在它上面 */}
+          <a href={t.chat ? href.chat(t.name) : href.term(t.name, { mode: 'attach' })} className="truncate after:absolute after:inset-0">
+            {agent ? t.title || (t.chat ? '新对话' : t.name) : t.name}
+          </a>
+          <AgentBadge agent={t.agent} />
+          <HealthMark health={t.health} className="relative z-10" />
+        </CardTitle>
+        <CardDescription className="min-w-0 truncate">
+          {t.status && (
+            <>
+              <span className={cn(statusText[t.status] && 'font-medium', statusText[t.status])}>{statusLabel[t.status]}</span> ·{' '}
+            </>
+          )}
+          {line.filter(Boolean).join(' · ')}
+          {/* codex / grok：模型、上下文和限额用了多少；出了问题把原因写出来 */}
+          {(health || t.health?.notes?.length) && (
+            <span className="mt-0.5 block truncate text-xs">
+              {health}
+              {t.health?.notes?.[0] && <span className={t.health.level === 'error' ? 'text-(--rc-error)' : 'text-(--rc-waiting)'}> · {t.health.notes[0]}</span>}
+            </span>
+          )}
+        </CardDescription>
+        <CardAction className="relative z-10 flex items-center gap-1">
+          {t.attached > 0 && <Badge variant="secondary">{t.attached} 处连着</Badge>}
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button variant="ghost" size="icon-sm" aria-label={agent ? '对话操作' : '终端操作'} className="text-muted-foreground">
+                <EllipsisIcon />
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end">
+              {t.chat ? (
+                <>
+                  <DropdownMenuItem onClick={() => closeChat(t)}>
+                    <XIcon /> 结束对话
+                  </DropdownMenuItem>
+                  <DropdownMenuItem variant="destructive" onClick={() => closeChat(t, true)}>
+                    <Trash2Icon /> 删除对话
+                  </DropdownMenuItem>
+                </>
+              ) : (
+                <DropdownMenuItem variant="destructive" onClick={() => closeTerminal(t)}>
+                  <XIcon /> 关闭终端
+                </DropdownMenuItem>
+              )}
+            </DropdownMenuContent>
+          </DropdownMenu>
+        </CardAction>
+      </CardHeader>
+    </Card>
+  )
+}
+
+function ProjectCard({ p }: { p: Project }) {
+  const { hideProject } = useData()
+  return (
+    <Card size="sm" className={cn(p.hidden && 'bg-card/50')}>
+      <CardHeader>
+        <CardTitle className={cn('flex items-center gap-2', p.hidden && 'text-muted-foreground')}>
+          <FolderIcon className="size-4 shrink-0 text-muted-foreground" />
+          <a href={href.project(p.name)} className="truncate hover:underline">
+            {p.name}
+          </a>
+        </CardTitle>
+        <CardDescription>{p.exists ? `${p.sessions} 个会话${p.lastActive ? ` · ${timeAgo(p.lastActive)}` : ''}` : '目录不存在'}</CardDescription>
+        <CardAction>
+          {p.hidden ? (
+            <Button variant="ghost" size="sm" onClick={() => hideProject(p.name, false)}>
+              <EyeIcon /> 取消隐藏
+            </Button>
+          ) : (
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <Button variant="ghost" size="icon-sm" aria-label="项目操作" className="text-muted-foreground">
+                  <EllipsisIcon />
+                </Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end">
+                <DropdownMenuItem onClick={() => hideProject(p.name, true)}>
+                  <EyeOffIcon /> 隐藏项目
+                </DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
+          )}
+        </CardAction>
+      </CardHeader>
+      <div className="flex gap-2 px-3">
+        <Button variant="outline" size="sm" asChild>
+          <a href={href.project(p.name)}>会话记录</a>
+        </Button>
+        <Button variant="outline" size="sm" disabled={!p.exists} asChild={p.exists}>
+          {p.exists ? <a href={href.newSession(p.name)}>新对话</a> : <span>新对话</span>}
+        </Button>
+        <Button variant="outline" size="sm" disabled={!p.exists} asChild={p.exists}>
+          {p.exists ? <a href={href.term(termName(p.path), { project: p.name, mode: 'claude' })}>终端</a> : <span>终端</span>}
+        </Button>
+      </div>
+    </Card>
   )
 }
 

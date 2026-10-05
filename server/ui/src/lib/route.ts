@@ -3,8 +3,8 @@ import { termPrefix, type Agent } from '@/lib/agents'
 
 // 用 hash 路由：刷新、前进后退、把链接发到手机上都能回到同一个页面，后端也不用管前端路由
 
-// 设置页的分页：外观只存在浏览器里，对话（新对话的默认模型这些）、通知、reclaude、Remote Control 是 VPS 上的设置
-export type SettingsTab = 'appearance' | 'chat' | 'notify' | 'reclaude' | 'rc'
+// 设置页的分页：外观只存在浏览器里，对话（新对话的默认模型这些）、终端、通知、reclaude、Remote Control 是 VPS 上的设置
+export type SettingsTab = 'appearance' | 'chat' | 'term' | 'notify' | 'reclaude' | 'rc'
 
 export type Route =
   | { name: 'home' }
@@ -41,7 +41,7 @@ export function parseHash(hash: string): Route {
     case 'demo':
       return { name: 'demo' }
     case 'settings':
-      return { name: 'settings', tab: (['chat', 'notify', 'reclaude', 'rc'] as const).find((t) => t === parts[1]) ?? 'appearance' }
+      return { name: 'settings', tab: (['chat', 'term', 'notify', 'reclaude', 'rc'] as const).find((t) => t === parts[1]) ?? 'appearance' }
   }
   return { name: 'home' }
 }
@@ -55,6 +55,8 @@ export const href = {
   session: (p: string, id: string, agent?: Agent) =>
     `#/s/${encodeURIComponent(p)}/${id}${agent && agent !== 'claude' ? `?agent=${agent}` : ''}`,
   chat: (id: string) => `#/c/${encodeURIComponent(id)}`,
+  // 正在某个 tmux 会话里跑的会话点进去是哪：claude 是网页对话，codex / grok 只有终端
+  running: (tmux: string, agent?: Agent): string => (!agent || agent === 'claude' ? href.chat(tmux) : href.term(tmux, { mode: 'attach' })),
   term: (session: string, opts: { project?: string; mode?: 'attach' | 'shell' | Agent; resume?: string; new?: string } = {}) => {
     const q = new URLSearchParams(Object.entries(opts).filter((kv): kv is [string, string] => !!kv[1]))
     return `#/t/${encodeURIComponent(session)}${q.size ? `?${q}` : ''}`

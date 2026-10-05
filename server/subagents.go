@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -25,9 +26,11 @@ import (
 
 // 后台命令（Bash 的 run_in_background）也记在这张表里（Kind = shell）：结果里带 backgroundTaskId，完了同样有
 // <task-notification>、也能被 TaskStop 停掉。它不写自己的会话文件、可以一跑一小时不出声，所以不按「一刻钟没动」判断，
-// 而是看 TUI 状态栏上那个「N shells」（见 chat.go lookAtPane、runningTasks）
+// 而是看 TUI 状态栏上那个「N shells」（见 chat.go lookAtPane、runningTasks）。
+// 监视（Monitor 工具：后台跑一条命令，有输出就叫 claude 一声）也是后台命令，Type = monitor；状态栏上写的是「N monitor」，
+// 结果里的 id 叫 taskId，中途每条 <task-notification> 只是报事件（没有 status），到点了报一句 [Monitor expired …]
 type Subagent struct {
-	Kind        string `json:"kind,omitempty"` // 空 = 子代理，shell = 后台命令
+	Kind        string `json:"kind,omitempty"` // 空 = 子代理，shell = 后台命令（Type = monitor 的是监视）
 	ToolUseID   string `json:"toolUseId"`
 	AgentID     string `json:"agentId,omitempty"`
 	Type        string `json:"type,omitempty"` // subagent_type：general-purpose、Explore …
@@ -110,6 +113,14 @@ func noteAgents(agents map[string]*Subagent, line []byte) {
 					agents[b.ID] = &Subagent{Kind: "shell", ToolUseID: b.ID, Description: in.Description, Step: oneLine(in.Command, 120),
 						Background: true, StartedAt: stampedAt("", r.Timestamp).t}
 				}
+			case "Monitor":
+				var in struct {
+					Command     string `json:"command"`
+					Description string `json:"description"`
+				}
+				_ = json.Unmarshal(b.Input, &in)
+				agents[b.ID] = &Subagent{Kind: "shell", Type: "monitor", ToolUseID: b.ID, Description: in.Description, Step: oneLine(in.Command, 120),
+					Background: true, StartedAt: stampedAt("", r.Timestamp).t}
 			case "Agent", "Task":
 				var in struct {
 					Description string `json:"description"`
@@ -144,6 +155,7 @@ func noteAgents(agents map[string]*Subagent, line []byte) {
 				AgentID string `json:"agentId"`
 				Resumed string `json:"resumedAgentId"`
 				TaskID  string `json:"backgroundTaskId"` // 后台命令
+				Monitor string `json:"taskId"`           // 监视
 			}
 			_ = json.Unmarshal(r.ToolUseResult, &res)
 			if res.Resumed != "" {
@@ -156,7 +168,7 @@ func noteAgents(agents map[string]*Subagent, line []byte) {
 			}
 			if a.Kind == "shell" {
 				// 真在后台跑起来了才有 task id；被拦下、出错的就没有
-				if a.AgentID = res.TaskID; res.TaskID == "" {
+				if a.AgentID = cmp.Or(res.TaskID, res.Monitor); a.AgentID == "" {
 					a.done = true
 				}
 				continue
@@ -179,9 +191,10 @@ func noteTaskDone(agents map[string]*Subagent, text string) {
 	if !strings.Contains(text, "<task-notification>") {
 		return
 	}
-	// 一条通知里可能报好几个（「6 background agents …」），状态是同一个
+	// 一条通知里可能报好几个（「6 background agents …」），状态是同一个。
+	// 监视中途报事件的通知没有 status，那不算完；到点了的那句 [Monitor expired …] 才算
 	st := notifStatusRe.FindStringSubmatch(text)
-	if st == nil || st[1] == "running" {
+	if (st == nil || st[1] == "running") && !strings.Contains(text, "<event>[Monitor expired") {
 		return
 	}
 	ids := map[string]bool{}
@@ -434,7 +447,7 @@ func (s *Server) writeAgent(w http.ResponseWriter, r *http.Request, sessionFile,
 
 // GET /api/chats/{id}/agent?tool=
 func (s *Server) handleChatAgent(w http.ResponseWriter, r *http.Request) {
-	a, ok := s.status.get(r.PathValue("id"))
+	a, ok := s.status.chat(r.PathValue("id"))
 	if !ok {
 		writeErr(w, http.StatusNotFound, "没有这个对话")
 		return

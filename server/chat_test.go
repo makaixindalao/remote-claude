@@ -459,6 +459,52 @@ func TestSubmitNotSent(t *testing.T) {
 	}
 }
 
+// 监视（Monitor 工具）算后台命令：中途报事件不算完，到点了 / 命令退出了 / 被停掉才算
+func TestNoteMonitor(t *testing.T) {
+	agents := map[string]*Subagent{}
+	feed := func(lines ...string) {
+		for _, l := range lines {
+			noteAgents(agents, []byte(l))
+		}
+	}
+	running := func() int {
+		n := 0
+		for _, a := range runningAgents("", agents) {
+			if a.Kind == "shell" && a.Type == "monitor" && a.Background {
+				n++
+			}
+		}
+		return n
+	}
+	start := func(tool, task string) {
+		feed(`{"type":"assistant","timestamp":"2026-10-05T03:11:29Z","message":{"content":[{"type":"tool_use","id":"`+tool+`","name":"Monitor","input":{"description":"第 29 轮审查结论","timeout_ms":1800000,"command":"while true; do sleep 5; done"}}]}}`,
+			`{"type":"user","toolUseResult":{"taskId":"`+task+`","timeoutMs":1800000,"persistent":false},"message":{"content":[{"type":"tool_result","tool_use_id":"`+tool+`","content":"Monitor started"}]}}`)
+	}
+	start("tu1", "m1")
+	if running() != 1 || agents["tu1"].AgentID != "m1" || agents["tu1"].Description != "第 29 轮审查结论" {
+		t.Fatalf("%+v", agents["tu1"])
+	}
+	// 报事件：还在跑
+	feed(`{"type":"user","message":{"content":"<task-notification>\n<task-id>m1</task-id>\n<summary>Monitor event: \"第 29 轮审查结论\"</summary>\n<event>codex r29: DONE</event>\n</task-notification>"}}`)
+	if running() != 1 {
+		t.Fatal("报事件不算完")
+	}
+	// 到点了
+	feed(`{"type":"user","message":{"content":"<task-notification>\n<task-id>m1</task-id>\n<summary>Monitor event</summary>\n<event>[Monitor expired after 30m with 1 event delivered. Re-arm it if you still need the watch.]</event>\n</task-notification>"}}`)
+	if running() != 0 {
+		t.Fatal("到点了要算完")
+	}
+	// 命令自己退出了
+	start("tu2", "m2")
+	feed(`{"type":"user","message":{"content":"<task-notification>\n<task-id>m2</task-id>\n<tool-use-id>tu2</tool-use-id>\n<status>completed</status>\n</task-notification>"}}`)
+	// 被 TaskStop 停掉
+	start("tu3", "m3")
+	feed(`{"type":"assistant","message":{"content":[{"type":"tool_use","id":"tu9","name":"TaskStop","input":{"task_id":"m3"}}]}}`)
+	if running() != 0 {
+		t.Fatalf("退出的、停掉的都要算完: %+v %+v", agents["tu2"], agents["tu3"])
+	}
+}
+
 func TestNoteAgents(t *testing.T) {
 	agents := map[string]*Subagent{}
 	for _, l := range []string{
@@ -595,6 +641,17 @@ func TestBackgroundWork(t *testing.T) {
 	withShells := strings.Replace(paneIdle, "⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents", "⏵⏵ auto mode on · 5 shells · ← for agents", 1) + "  ● main\n  ◯ general-purpose  Updating verification results\n"
 	if n, ok := paneShells(withShells); !ok || n != 5 {
 		t.Fatalf("5 shells: %d %v", n, ok)
+	}
+	// 监视（Monitor）在状态栏上是「1 monitor」，和 shells 一起算
+	for footer, want := range map[string]int{
+		"⏵⏵ bypass permissions on · 1 monitor · ← for agents":            1,
+		"⏵⏵ bypass permissions on · 2 shells · 1 monitor · ← for agents": 3,
+		"⏵⏵ auto mode on · 1 shell":                                      1,
+	} {
+		p := strings.Replace(paneIdle, "⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents", footer, 1)
+		if n, ok := paneShells(p); !ok || n != want {
+			t.Errorf("%s: %d %v", footer, n, ok)
+		}
 	}
 	if n, ok := paneShells(paneIdle); !ok || n != 0 {
 		t.Fatalf("没有这段就是 0: %d %v", n, ok)

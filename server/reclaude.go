@@ -35,6 +35,12 @@ type Settings struct {
 	RemoteControl *RemoteControl        `json:"remoteControl,omitempty"` // nil = 没设过，用 defaultRC（见 remote_control.go）
 	Chat          map[string]*ChatPrefs `json:"chat,omitempty"`          // 新对话的默认模型 / effort / 权限模式（见 prefs.go），键是 CLI，现在只有 claude
 	Notify        *NotifyConfig         `json:"notify,omitempty"`        // 通知发给谁、发哪些（见 notify.go）
+	// 隐藏了的项目名：页面上的列表不列它，别的都不变（见 projects.go 的 handleProjectHide）
+	HiddenProjects []string `json:"hiddenProjects,omitempty"`
+	// 闲置多少小时的终端自动关掉（见 tmux_reap.go）。nil = 没设过，用 defaultTermIdleHours；0 = 不自动关
+	TermIdleHours *int `json:"termIdleHours,omitempty"`
+	// 权限确认等多少秒没人处理就自动同意（见 tui_dialog.go）。nil = 没设过，用 defaultAutoApproveSecs；0 = 不自动
+	AutoApproveSecs *int `json:"autoApproveSecs,omitempty"`
 }
 
 type settingsStore struct {

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from 'react'
 import { ShieldQuestionIcon, TriangleAlertIcon } from 'lucide-react'
+import { AutoApprove } from '@/components/auto-approve'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from '@/components/ui/card'
@@ -14,15 +15,16 @@ import { cn } from '@/lib/utils'
 // grok 的 request_permission 都翻成同一种请求）。
 // 两个特例：AskUserQuestion 是向你提问（答案随 allow 一起回），ExitPlanMode 是批准计划。
 
-// autoFocus：同时有好几张卡时只让第一张抢焦点
-type Props = { req: PermissionReq; onAnswer: (a: PermissionAnswer) => boolean; agent?: Agent; autoFocus?: boolean }
+// autoFocus：同时有好几张卡时只让第一张抢焦点。
+// 超时自动同意（req.autoAt，见 ../../../tui_dialog.go）：卡片上倒计时，onHold = 先别自动同意；提问和计划不会自动
+type Props = { req: PermissionReq; onAnswer: (a: PermissionAnswer) => boolean; agent?: Agent; autoFocus?: boolean; skew?: number; onHold?: (id: string) => void }
 
-export function PermissionCard({ req, onAnswer, agent, autoFocus }: Props) {
+export function PermissionCard({ req, onAnswer, agent, autoFocus, skew, onHold }: Props) {
   if (req.tool === 'AskUserQuestion') return <QuestionCard req={req} onAnswer={onAnswer} agent={agent} />
-  return <ToolPermissionCard req={req} onAnswer={onAnswer} agent={agent} autoFocus={autoFocus} />
+  return <ToolPermissionCard req={req} onAnswer={onAnswer} agent={agent} autoFocus={autoFocus} skew={skew} onHold={onHold} />
 }
 
-function ToolPermissionCard({ req, onAnswer, agent = 'claude', autoFocus }: Props) {
+function ToolPermissionCard({ req, onAnswer, agent = 'claude', autoFocus, skew = 0, onHold }: Props) {
   const who = agentLabel[agent]
   const [busy, setBusy] = useState(false)
   const [feedback, setFeedback] = useState('')
@@ -108,6 +110,16 @@ function ToolPermissionCard({ req, onAnswer, agent = 'claude', autoFocus }: Prop
         )}
       </CardContent>
       <CardFooter className="flex-wrap items-center gap-2">
+        <AutoApprove
+          at={req.autoAt}
+          skew={skew}
+          what="允许"
+          className="basis-full"
+          onHold={() => {
+            onHold?.(req.id)
+            root.current?.focus({ preventScroll: true }) // 那个按钮点完就没了，焦点留在卡片上，接着能按数字选
+          }}
+        />
         {plan ? (
           <>
             <Button variant="outline" size="sm" className={cn('ml-auto', btn)} disabled={busy} onClick={keys[1][1]}>
@@ -137,7 +149,16 @@ function ToolPermissionCard({ req, onAnswer, agent = 'claude', autoFocus }: Prop
             )}
             <div className="ml-auto flex items-center gap-2">
               {agent === 'claude' && why === null && (
-                <Button variant="link" size="sm" className={cn('px-1 text-muted-foreground', btn)} disabled={busy} onClick={() => setWhy('')}>
+                <Button
+                  variant="link"
+                  size="sm"
+                  className={cn('px-1 text-muted-foreground', btn)}
+                  disabled={busy}
+                  onClick={() => {
+                    setWhy('')
+                    if (req.autoAt) onHold?.(req.id) // 正写着理由别到点自动允许了
+                  }}
+                >
                   说明理由
                 </Button>
               )}

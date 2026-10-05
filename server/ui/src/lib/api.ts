@@ -47,6 +47,7 @@ export type Project = {
   agents?: Partial<Record<Agent, number>> // 没归档的会话按 CLI 分
   lastActive: number
   discovered?: boolean
+  hidden?: boolean // 页面上隐藏了：列表里不列，按名字照样打得开（../../projects.go 的 handleProjectHide）
 }
 
 export type SessionInfo = {
@@ -67,10 +68,18 @@ export type TmuxSession = {
   attached: number
   windows: number
   created: number
-  activity: number
+  activity: number // 最后一次有人操作（按键、接进来）
+  output?: number // 最后一次有输出
+  lastActive?: number // 上面两个里新的那个：多久没动静了
+  idle?: boolean // 里面什么都没在跑（空 shell、程序已经退了的空壳），关掉不用确认
+  expiresAt?: number // 闲着的终端到这个时间自动关掉（../../tmux_reap.go）
+  chat?: boolean // 能当网页对话打开：claude，rcweb 知道它的会话
+  doing?: string // 在干什么，一句话：运行 sleep 8 / 思考中 / 正在回复（认出了会话的 CLI 才有）
+  health?: AgentHealth // codex / grok 的健康状况
   path: string
   command: string
-  // rcweb 起的 claude 用 hooks 报上来的（见 ../../agent_status.go），别的会话没有
+  // 状态：rcweb 起的 claude 用 hooks 报（../../agent_status.go），别处起的 claude 和 codex / grok 靠扫
+  // （../../tmux_scan.go、../../tmux_agents.go）；找不到会话记录的 codex / grok 只有按输出算的 running / idle；普通终端都没有
   status?: AgentStatus
   detail?: string // 在等什么 / 最后一句回复 / 出错原因
   agent?: Agent
@@ -79,14 +88,27 @@ export type TmuxSession = {
   since?: number
 }
 
+// codex / grok 健康不健康（../../tmux_agents.go）。level 不是 ok 时 notes 里一条一句写为什么
+export type AgentHealth = {
+  level: 'ok' | 'warn' | 'error'
+  notes?: string[]
+  model?: string // 模型，带 effort
+  context?: number // 上下文用了百分之几
+  limit?: number // 账号限额用了百分之几（codex）
+  resets?: number // 限额什么时候重置（毫秒）
+}
+
 // tmux 里 claude 的状态（hooks 报的）：运行中 / 等你回答（批准、提问、计划）/ 已完成（还没看）/ 空闲 / 出错。
 // background（这一轮完了、后台还有任务）现在报不上来，留着给演示页（views/demo.tsx）
 export type AgentStatus = 'running' | 'waiting' | 'background' | 'done' | 'idle' | 'error'
 
 export type ChatState = 'idle' | 'running'
 
-// rcweb 起的、挂着 hooks 的 claude（有状态）都能当网页对话打开，对话 ID 就是 tmux 会话名
-export const isChat = (t: Pick<TmuxSession, 'status' | 'agent'>) => !!t.status && (t.agent ?? 'claude') === 'claude'
+// tmux 里的 claude（rcweb 起的，或者扫出来的）都能当网页对话打开，对话 ID 就是 tmux 会话名
+export const isChat = (t: Pick<TmuxSession, 'chat'>) => !!t.chat
+
+// 列进「对话」的：网页对话，加上认出来在跑 codex / grok 的终端（点进去是终端）；其余的是普通终端
+export const isAgent = (t: Pick<TmuxSession, 'chat' | 'agent'>) => !!t.chat || !!t.agent
 
 // 网页对话（见 ../../chat.go）：tmux 里跑着的、挂着 hooks 的 claude，id 就是 tmux 会话名
 export type ChatInfo = {
@@ -106,7 +128,7 @@ export type ChatInfo = {
   actualModel?: string // 最近一条回复实际是哪个模型，和 resolvedModel 不一样就是被降级 / 换了
   effort: string // 没选时也是具体的一档（模型自己的那档）
   pending: number
-  dialog?: boolean // TUI 里弹着对话框（选择列表、终端里的权限确认），网页上答不了，得去终端
+  dialog?: boolean // TUI 里弹着对话框（没有输入框）。认得出来的显示成卡片（TuiDialog），认不出来的得去终端
 }
 
 // 还没进记录的消息（../../queue.go）：sending = rcweb 还在往终端里打字；queued = 终端收下了，排着等 Claude 做完手上这一步
@@ -114,7 +136,7 @@ export type QueuedMsg = { id: string; text: string; files?: number; state: 'send
 
 // 还在跑的子代理（../../subagents.go）：Agent / Task 工具派出去的，step 是它最近一次调用的工具或者最近说的话
 export type Subagent = {
-  kind?: 'shell' // 后台命令（Bash 的 run_in_background）；没有就是子代理
+  kind?: 'shell' // 后台命令（Bash 的 run_in_background；type 是 monitor 的是 Monitor 工具的监视）；没有就是子代理
   toolUseId: string
   agentId?: string
   type?: string
@@ -134,6 +156,20 @@ export type PermissionReq = {
   canAlways: boolean
   // 「总是允许」会写下的规则，比如 label 是 Bash(rcweb deploy:*)，where 是「项目的 .claude/settings.local.json」
   always?: { label: string; where?: string }
+  autoAt?: number // 到这个时刻（服务器的毫秒）没人处理就自动允许；没有 = 不会
+}
+
+// 终端里弹着的选择列表，从窗格里认出来的（../../tui_dialog.go）。字都是终端里的原话
+export type TuiDialog = {
+  id: string
+  title?: string
+  body?: string
+  question?: string
+  options: { n: number; label: string; desc?: string }[]
+  cursor: number // 终端里光标停在第几项（下标）
+  hint?: string
+  approve?: number // 是权限确认的话，「同意」是几号
+  autoAt?: number // 到这个时刻（服务器的毫秒）没人处理就自动同意；没有 = 不会
 }
 
 export type PermissionAnswer = {
