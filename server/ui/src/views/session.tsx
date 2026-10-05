@@ -108,9 +108,9 @@ export function SessionView({ project, id, agent: agentParam }: { project: strin
         }
       >
         {/* 会话还没拿到（或者不存在）时，页头不给任何针对它的操作。
-            正在 tmux 里跑、挂着 hooks（有状态）的是网页对话，打开它；没挂 hooks 的只能接回终端；
+            正在 tmux 里跑、rcweb 认得的 claude 是网页对话，打开它；认不出的、codex / grok 只能接回终端；
             没在跑的：claude 在底下的输入框里接着说（起一个网页对话），也能新开一个 tmux 续它 */}
-        {s?.tmux && s.status ? (
+        {s?.tmux && s.status && agent === 'claude' ? (
           <Button size="sm" asChild>
             <a href={href.chat(s.tmux)} aria-label="打开对话">
               <StatusDot status={s.status} plain />
@@ -142,7 +142,7 @@ export function SessionView({ project, id, agent: agentParam }: { project: strin
               </Button>
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end">
-              {s.tmux && s.status && (
+              {s.tmux && s.status && agent === 'claude' && (
                 <DropdownMenuItem asChild>
                   <a href={href.term(s.tmux, { mode: 'attach' })}>
                     <SquareTerminalIcon /> 接回终端

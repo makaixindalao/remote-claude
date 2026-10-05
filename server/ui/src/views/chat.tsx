@@ -1,6 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { ArrowDownIcon, EllipsisVerticalIcon, Loader2Icon, SquareIcon, SquareTerminalIcon, TriangleAlertIcon, XIcon } from 'lucide-react'
-import { toast } from 'sonner'
+import { ArrowDownIcon, EllipsisVerticalIcon, Loader2Icon, SquareIcon, SquareTerminalIcon, Trash2Icon, TriangleAlertIcon, XIcon } from 'lucide-react'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -10,6 +9,7 @@ import { LoadOlder } from '@/components/load-older'
 import { NotFound } from '@/components/not-found'
 import { PageHeader } from '@/components/page-header'
 import { PermissionCard } from '@/components/permission-card'
+import { TerminalDialogCard } from '@/components/terminal-dialog'
 import { QueuedMessages } from '@/components/queued'
 import { Spark } from '@/components/spark'
 import { StatusDot, statusLabel, useBeat } from '@/components/state-dot'
@@ -22,7 +22,7 @@ import { useLoadOlder } from '@/hooks/use-load-older'
 import { useData } from '@/hooks/use-data'
 import { useHistory } from '@/hooks/use-history'
 import { agentLabel, agentOf, defaultMode } from '@/lib/agents'
-import { api, type Entry } from '@/lib/api'
+import type { Entry } from '@/lib/api'
 import { modelName } from '@/lib/models'
 import { agentColor, statusText } from '@/lib/palette'
 import { SubagentSource } from '@/lib/subagent-source'
@@ -34,7 +34,7 @@ import { cn } from '@/lib/utils'
 // 网页对话：tmux 里的 claude（见 ../../chat.go）。id 就是 tmux 会话名，右上角「终端」切到同一个 TUI
 export function ChatView({ id }: { id: string }) {
   const chat = useChat(id)
-  const { refresh } = useData()
+  const { refresh, closeChat } = useData()
   const { info, entries, pending, live, conn, result } = chat
   const agent = agentOf(info?.agent)
   const who = agentLabel[agent]
@@ -98,19 +98,12 @@ export function ChatView({ id }: { id: string }) {
   const running = info?.state === 'running'
   // 等你回答，但网页上没有卡片：TUI 自己弹了框（终端页开着时来的请求、rcweb 重启前挂着的、/model 这类选择列表），得去终端里处理。
   // 网页上有卡片时 TUI 可能也同时弹着同一个框，在这里答了它那边也就关了，不用提
-  const inTerminal = pending.length === 0 && (info?.status === 'waiting' || !!info?.dialog)
+  // 终端里那个框认得出来（选择列表）的话直接显示成卡片，在这里就能选；认不出来的才提示去终端
+  const dialog = pending.length === 0 ? chat.dialog : undefined
+  const inTerminal = pending.length === 0 && !dialog && (info?.status === 'waiting' || !!info?.dialog)
 
-  async function close() {
-    if (!confirm(`结束这个对话？tmux 里的 ${who} 会被关掉，会话记录还在，之后可以从项目里接着说。`)) return false
-    try {
-      await api(`/api/chats/${encodeURIComponent(id)}`, { method: 'DELETE' })
-      refresh()
-      return true
-    } catch (e) {
-      toast.error((e as Error).message)
-      return false
-    }
-  }
+  // 结束：关掉 tmux 里的 claude，会话记录还在；remove 是删除：记录也挪进回收站
+  const close = (remove = false) => closeChat({ name: id, title: info?.title, agent }, remove)
 
   // 同一个 tmux 会话、同一个 TUI，直接切过去；那边能用所有交互命令
   const toTerminal = () => navigate(href.term(id, { mode: 'attach' }))
@@ -164,7 +157,7 @@ export function ChatView({ id }: { id: string }) {
       ? pending[0].tool === 'AskUserQuestion'
         ? `${who} 有问题想问你`
         : `${who} 等你批准：${pending[0].tool}`
-      : inTerminal
+      : inTerminal || dialog
         ? `${who} 在终端里等你处理`
         : conn === 'retrying'
         ? '连接断了，正在重连'
@@ -221,8 +214,11 @@ export function ChatView({ id }: { id: string }) {
             <DropdownMenuItem onClick={toTerminal}>
               <SquareTerminalIcon /> 切到终端
             </DropdownMenuItem>
-            <DropdownMenuItem variant="destructive" onClick={() => close().then((ok) => ok && navigate(href.home()))}>
+            <DropdownMenuItem onClick={() => close().then((ok) => ok && navigate(href.home()))}>
               <XIcon /> 结束对话
+            </DropdownMenuItem>
+            <DropdownMenuItem variant="destructive" onClick={() => close(true).then((ok) => ok && navigate(href.home()))}>
+              <Trash2Icon /> 删除对话
             </DropdownMenuItem>
           </DropdownMenuContent>
         </DropdownMenu>
@@ -261,7 +257,7 @@ export function ChatView({ id }: { id: string }) {
                     <span className="ml-0.5 inline-block h-4 w-1.5 animate-pulse rounded-[1px] bg-primary align-text-bottom" />
                   </div>
                 )}
-                {running && pending.length === 0 && !inTerminal && <Activity activity={activityOf(info?.activity, entries)} since={turnStart(entries)} color={agentColor[agent]} />}
+                {running && pending.length === 0 && !inTerminal && !dialog && <Activity activity={activityOf(info?.activity, entries)} since={turnStart(entries)} color={agentColor[agent]} />}
                 <QueuedMessages items={chat.queue} />
                 {result?.ok && !running && (
                   <p className="text-xs text-muted-foreground">
@@ -301,11 +297,19 @@ export function ChatView({ id }: { id: string }) {
             </div>
           )}
 
+          {dialog && (
+            <div className="max-h-[70dvh] shrink-0 overflow-y-auto border-t bg-muted/30 px-4 py-3">
+              <div className="mx-auto max-w-3xl">
+                <TerminalDialogCard key={dialog.id} dialog={dialog} skew={chat.skew} agent={agent} onChoose={chat.chooseDialog} onHold={chat.hold} onTerminal={toTerminal} />
+              </div>
+            </div>
+          )}
+
           {pending.length > 0 && (
             <div className="max-h-[60dvh] shrink-0 space-y-2 overflow-y-auto border-t bg-muted/30 px-4 py-3">
               <div className="mx-auto max-w-3xl space-y-2">
                 {pending.map((p, i) => (
-                  <PermissionCard key={p.id} req={p} onAnswer={chat.answer} agent={agent} autoFocus={i === 0} />
+                  <PermissionCard key={p.id} req={p} onAnswer={chat.answer} agent={agent} autoFocus={i === 0} skew={chat.skew} onHold={chat.hold} />
                 ))}
               </div>
             </div>
@@ -319,16 +323,9 @@ export function ChatView({ id }: { id: string }) {
             live={info && { resolved: info.resolvedModel, actual: info.actualModel }}
             webCommands={webCommands}
             // 有请求等你处理时先别让发消息：桌面上输入框有焦点，一按回车就误发了（TUI 里这时也打不了字）
-            disabled={conn !== 'open' || pending.length > 0 || inTerminal}
-            placeholder={
-              pending.length > 0
-                ? '先处理上面的请求'
-                : inTerminal
-                  ? '先到终端里处理掉那个对话框'
-                  : running
-                    ? `${who} 在忙：现在发的会先排队，它做完手上这一步就看到`
-                    : undefined
-            }
+            disabled={conn !== 'open' || pending.length > 0 || inTerminal || !!dialog}
+            // 运行中不另写提示：输入框照常能发（发的会先排队），占位字留给 Claude 的建议
+            placeholder={pending.length > 0 || dialog ? '先处理上面的请求' : inTerminal ? '先到终端里处理掉那个对话框' : undefined}
             running={running}
             onSend={chat.sendText}
             onInterrupt={chat.interrupt}

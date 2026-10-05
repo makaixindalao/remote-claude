@@ -29,10 +29,11 @@ import { cn } from '@/lib/utils'
 import { ChatSettings } from '@/views/settings-chat'
 import { NotifySettings } from '@/views/settings-notify'
 import { RemoteControlSettings } from '@/views/settings-rc'
+import { TermSettings } from '@/views/settings-term'
 import { ReclaudeSettings } from '@/views/settings-reclaude'
 
 // 设置页分几页：外观（主题、字体、字号，只存在这个浏览器里，改了当场生效），
-// 对话（新对话的默认模型 / effort / 权限）、通知、reclaude 和 Remote Control（VPS 上的，所有浏览器共用）
+// 对话（新对话的默认模型 / effort / 权限）、终端（闲置多久自动关）、通知、reclaude 和 Remote Control（VPS 上的，所有浏览器共用）
 
 const SAMPLE = `字号和字体改了马上生效，**整个页面**都跟着变。The quick brown fox jumps over the lazy dog.
 
@@ -44,6 +45,7 @@ const total = items.reduce((sum, x) => sum + x.price, 0)
 const TABS: [SettingsTab, string, string][] = [
   ['appearance', '外观', '只对这个浏览器生效'],
   ['chat', '对话', 'VPS 上的设置，所有浏览器共用'],
+  ['term', '终端', 'VPS 上的设置，所有浏览器共用'],
   ['notify', '通知', '推送到哪、通知哪些存在 VPS 上；这个浏览器收不收只管这个浏览器'],
   ['reclaude', 'reclaude', 'VPS 上的设置，所有浏览器共用'],
   ['rc', 'Remote Control', 'VPS 上的设置，所有浏览器共用'],
@@ -71,6 +73,8 @@ export function SettingsView({ tab }: { tab: SettingsTab }) {
           </nav>
           {tab === 'chat' ? (
             <ChatSettings />
+          ) : tab === 'term' ? (
+            <TermSettings />
           ) : tab === 'notify' ? (
             <NotifySettings />
           ) : tab === 'reclaude' ? (

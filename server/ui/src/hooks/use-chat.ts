@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useReducer, useRef } from 'react'
 import { toast } from 'sonner'
-import { api, wsURL, type Catalog, type ChatInfo, type Entry, type Page, type PermissionAnswer, type PermissionReq, type QueuedMsg, type Subagent } from '@/lib/api'
+import { api, wsURL, type Catalog, type ChatInfo, type Entry, type Page, type PermissionAnswer, type PermissionReq, type QueuedMsg, type Subagent, type TuiDialog } from '@/lib/api'
 import { readBig, writeBig } from '@/lib/cache'
 import { publishChat, type ContextUsage } from '@/lib/status'
 import { toolDetails } from '@/lib/tool-details'
@@ -23,6 +23,8 @@ type State = {
   start: number // entries[0] 在整个对话里的下标
   more: boolean // 前面还有更早的
   pending: PermissionReq[]
+  dialog?: TuiDialog // 终端里弹着的选择列表（网页上没有权限卡片时才有）
+  skew: number // 服务器的钟比这台设备快多少毫秒：自动同意的倒计时按它对表
   agents: Subagent[] // 还在跑的子代理
   queue: QueuedMsg[] // 发了还没进记录的：发送中、排队中
   stderr: string[]
@@ -44,6 +46,8 @@ type Msg =
       start?: number
       more?: boolean
       pending: PermissionReq[]
+      dialog?: TuiDialog | null
+      skew?: number
       agents?: Subagent[]
       queue?: QueuedMsg[]
       stderr: string[]
@@ -59,7 +63,8 @@ type Msg =
   | { type: 'entry'; entry: Entry }
   | { type: 'delta'; text: string }
   | { type: 'state'; chat: ChatInfo }
-  | { type: 'permission'; req: PermissionReq }
+  | { type: 'permission'; req: PermissionReq; skew?: number }
+  | { type: 'dialog'; dialog: TuiDialog | null; skew?: number }
   | { type: 'permission_done'; id: string }
   | ({ type: 'result' } & Result)
   | { type: 'stderr'; line: string }
@@ -84,7 +89,7 @@ function toCache(s: State): CachedChat {
   }
 }
 
-const initial: State = { entries: [], start: 0, more: false, pending: [], agents: [], queue: [], stderr: [], live: '', suggestion: '', baseline: 0, conn: 'connecting' }
+const initial: State = { entries: [], start: 0, more: false, pending: [], skew: 0, agents: [], queue: [], stderr: [], live: '', suggestion: '', baseline: 0, conn: 'connecting' }
 
 function reducer(s: State, m: Msg): State {
   switch (m.type) {
@@ -102,6 +107,8 @@ function reducer(s: State, m: Msg): State {
         start: m.start ?? 0,
         more: !!m.more,
         pending: m.pending ?? [],
+        dialog: m.dialog ?? undefined,
+        skew: m.skew ?? s.skew,
         agents: m.agents ?? [],
         queue: m.queue ?? [],
         stderr: m.stderr ?? [],
@@ -143,7 +150,10 @@ function reducer(s: State, m: Msg): State {
     case 'state':
       return { ...s, info: m.chat }
     case 'permission':
-      return s.pending.some((p) => p.id === m.req.id) ? s : { ...s, pending: [...s.pending, m.req] }
+      // 同一个请求再来一次是它变了（点了「先别自动同意」）
+      return { ...s, skew: m.skew ?? s.skew, pending: s.pending.some((p) => p.id === m.req.id) ? s.pending.map((p) => (p.id === m.req.id ? m.req : p)) : [...s.pending, m.req] }
+    case 'dialog':
+      return { ...s, skew: m.skew ?? s.skew, dialog: m.dialog ?? undefined }
     case 'permission_done':
       return { ...s, pending: s.pending.filter((p) => p.id !== m.id) }
     case 'result':
@@ -178,7 +188,10 @@ export function useChat(id: string) {
       }
       ws.onmessage = (e) => {
         const msg = JSON.parse(e.data)
+        // 带着服务器时刻的消息：换算成两边的钟差多少，倒计时用
+        if (typeof msg.now === 'number') msg.skew = msg.now - Date.now()
         if (msg.type === 'error') toast.error(msg.message)
+        else if (msg.type === 'notice') toast.info(msg.message, { duration: 10_000 })
         else if (msg.type === 'closed') {
           stopped = true
           dispatch({ type: 'conn', conn: 'gone' })
@@ -244,6 +257,9 @@ export function useChat(id: string) {
 
   const sendText = useCallback((text: string, attachments: string[] = []) => send({ type: 'send', text, attachments }), [send])
   const answer = useCallback((a: PermissionAnswer) => send({ type: 'permission', ...a }), [send])
+  // 终端里弹着的选择列表：选第几项；先别自动同意（权限卡片的也走这个）
+  const chooseDialog = useCallback((id: string, option: number) => send({ type: 'dialog', id, option }), [send])
+  const hold = useCallback((id: string) => void send({ type: 'hold', id }), [send])
   const interrupt = useCallback(() => send({ type: 'interrupt' }), [send])
   const setModel = useCallback((model: string) => send({ type: 'set_model', model }), [send])
   const setMode = useCallback((mode: string) => send({ type: 'set_mode', mode }), [send])
@@ -253,5 +269,5 @@ export function useChat(id: string) {
     if (wsRef.current?.readyState === WebSocket.OPEN) wsRef.current.send(JSON.stringify({ type: 'seen' }))
   }, [])
 
-  return { ...state, loadOlder, tools, sendText, answer, interrupt, setModel, setMode, setEffort, seen }
+  return { ...state, loadOlder, tools, sendText, answer, chooseDialog, hold, interrupt, setModel, setMode, setEffort, seen }
 }

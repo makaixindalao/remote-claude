@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState } from 'react'
 import { toast } from 'sonner'
-import { MessageSquareIcon, PaperclipIcon, RotateCcwIcon } from 'lucide-react'
+import { EllipsisVerticalIcon, MessageSquareIcon, PaperclipIcon, RotateCcwIcon, XIcon } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
+import { HealthChips, HealthMark } from '@/components/agent-health'
 import { DropOverlay, useFileDrop } from '@/components/attachments'
 import { PageHeader } from '@/components/page-header'
 import { StatusDot, statusLabel } from '@/components/state-dot'
@@ -12,7 +14,7 @@ import { isChat } from '@/lib/api'
 import { MAX_FILE, pastedName, uploadFile } from '@/lib/attachments'
 import { agentOf } from '@/lib/agents'
 import { statusText } from '@/lib/palette'
-import { href } from '@/lib/route'
+import { href, navigate } from '@/lib/route'
 import { cn } from '@/lib/utils'
 
 // 整页终端：tmux 会话里跑着 Claude TUI（或 codex / grok / shell），所有交互命令都能用。
@@ -25,8 +27,10 @@ export function TermView({ session, project, mode, resume, newId }: { session: s
   const [sig, setSig] = useState(0)
   const pane = useRef<TerminalHandle>(null)
   const pick = useRef<HTMLInputElement>(null)
-  const { tmux } = useData()
+  const { tmux, projects, closeChat, closeTerminal } = useData()
   const t = tmux.find((x) => x.name === session)
+  // 认出了会话的 codex / grok：能跳到它的会话记录（归哪个项目按目录算，嵌套的归里面那个）
+  const owner = t?.sessionId && !isChat(t) ? projects.filter((p) => t.path === p.path || t.path.startsWith(p.path + '/')).sort((a, b) => b.path.length - a.path.length)[0] : undefined
   const upload = useUploadToTerminal(pane)
   const dragging = useFileDrop(upload)
   usePastedFiles(upload)
@@ -34,10 +38,14 @@ export function TermView({ session, project, mode, resume, newId }: { session: s
   return (
     <>
       <PageHeader title={t?.title || session} subtitle={[t?.title && session, project].filter(Boolean).join(' · ')}>
+        {/* codex / grok：模型、上下文和限额用了多少，有毛病写原因（窄屏上只留一个小三角） */}
+        <HealthChips health={t?.health} className="hidden max-w-80 lg:flex" />
+        <HealthMark health={t?.health} className="lg:hidden" />
         {t?.status && (
-          <Badge variant="outline" className="gap-1.5" title={t.detail}>
+          <Badge variant="outline" className="max-w-56 gap-1.5" title={[t.doing, t.detail].filter(Boolean).join('\n')}>
             <StatusDot status={t.status} agent={agentOf(t.agent)} />
-            <span className={cn('hidden sm:inline', statusText[t.status])}>{statusLabel[t.status]}</span>
+            <span className={cn('hidden shrink-0 sm:inline', statusText[t.status])}>{statusLabel[t.status]}</span>
+            {t.doing && <span className="hidden truncate text-muted-foreground md:inline">{t.doing}</span>}
           </Badge>
         )}
         <Badge variant="outline" className="gap-1.5">
@@ -68,6 +76,26 @@ export function TermView({ session, project, mode, resume, newId }: { session: s
         <Button size="sm" variant="outline" onClick={() => setSig((n) => n + 1)} aria-label="重新连接">
           <RotateCcwIcon /> <span className="hidden sm:inline">重新连接</span>
         </Button>
+        {/* 关掉这个 tmux 会话（里面的程序一起结束）；是对话的话会话记录还在 */}
+        {t && (
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button variant="ghost" size="icon-sm" aria-label="终端操作">
+                <EllipsisVerticalIcon />
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end">
+              {owner && (
+                <DropdownMenuItem asChild>
+                  <a href={href.session(owner.name, t.sessionId!, agentOf(t.agent))}>查看会话记录</a>
+                </DropdownMenuItem>
+              )}
+              <DropdownMenuItem variant="destructive" onClick={() => (isChat(t) ? closeChat(t) : closeTerminal(t)).then((ok) => ok && navigate(href.home()))}>
+                <XIcon /> {isChat(t) ? '结束对话' : '关闭终端'}
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
+        )}
       </PageHeader>
       <TerminalPane ref={pane} session={session} project={project} mode={mode} resume={resume} newId={newId} follow="dark" reconnectSignal={sig} onStatus={setStatus} />
       {dragging && <DropOverlay title="松开，传到服务器" hint="传完把文件在服务器上的路径打进终端；图片 Claude 会直接看" />}

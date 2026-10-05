@@ -315,7 +315,7 @@ function ProjectSelect({ value, onChange }: { value: string; onChange: (project:
         <SelectItem value={ROOT}>项目根目录</SelectItem>
         {value && !known && <SelectItem value={value}>{value}</SelectItem>}
         {projects
-          .filter((p) => p.exists)
+          .filter((p) => p.exists && (!p.hidden || p.name === value))
           .map((p) => (
             <SelectItem key={p.name} value={p.name}>
               {p.name}

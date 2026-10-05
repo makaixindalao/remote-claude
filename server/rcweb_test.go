@@ -202,3 +202,57 @@ func TestEntryModel(t *testing.T) {
 		t.Fatalf("synthetic: %+v", e)
 	}
 }
+
+func TestHideProject(t *testing.T) {
+	t.Setenv("RCWEB_STATE_DIR", t.TempDir())
+	root := t.TempDir()
+	must(t, os.MkdirAll(filepath.Join(root, "app"), 0o755))
+	must(t, os.MkdirAll(filepath.Join(root, "tool"), 0o755))
+	cfg := &Config{Root: root, Projects: []string{"app", "tool"}, ClaudeDir: t.TempDir(), CodexDir: t.TempDir(), GrokDir: t.TempDir(), Password: "x"}
+	s := newServer(cfg)
+
+	hide := func(project string, hidden bool) int {
+		body, _ := json.Marshal(map[string]any{"project": project, "hidden": hidden})
+		w := httptest.NewRecorder()
+		s.handleProjectHide(w, httptest.NewRequest("POST", "/api/project/hide", strings.NewReader(string(body))))
+		return w.Code
+	}
+	hidden := func(s *Server) string {
+		var out []string
+		for _, p := range s.projects() {
+			if p.Hidden {
+				out = append(out, p.Name)
+			}
+		}
+		return strings.Join(out, ",")
+	}
+
+	if code := hide("nope", true); code != 404 {
+		t.Errorf("隐藏不存在的项目: %d", code)
+	}
+	if code := hide("app", true); code != 200 || hidden(s) != "app" {
+		t.Fatalf("隐藏: %d %q", code, hidden(s))
+	}
+	hide("app", true) // 再点一次不重复记
+	if got := s.settings.get().HiddenProjects; len(got) != 1 {
+		t.Errorf("重复记了: %v", got)
+	}
+	// 隐藏了照样按名字打得开
+	if _, ok := s.projectPath("app"); !ok {
+		t.Error("隐藏的项目打不开了")
+	}
+	// 存在 VPS 上：重启后还在
+	if got := hidden(newServer(cfg)); got != "app" {
+		t.Errorf("重启后: %q", got)
+	}
+	if code := hide("app", false); code != 200 || hidden(s) != "" {
+		t.Errorf("取消隐藏: %d %q", code, hidden(s))
+	}
+	// 项目没了也要能从名单里拿掉
+	hide("tool", true)
+	must(t, os.RemoveAll(filepath.Join(root, "tool")))
+	s.cfg.Projects = []string{"app"}
+	if code := hide("tool", false); code != 200 || len(s.settings.get().HiddenProjects) != 0 {
+		t.Errorf("项目没了以后取消隐藏: %d %v", code, s.settings.get().HiddenProjects)
+	}
+}

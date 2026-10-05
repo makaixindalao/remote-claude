@@ -32,17 +32,32 @@ type TmuxSession struct {
 	Attached int    `json:"attached"`
 	Windows  int    `json:"windows"`
 	Created  int64  `json:"created"`
-	Activity int64  `json:"activity"`
+	Activity int64  `json:"activity"` // 最后一次有人操作（按键、接进来）
 	Path     string `json:"path"`
-	Command  string `json:"command"` // 活动窗格里在跑的程序，界面据此标出哪些是 claude
+	Command  string `json:"command"` // 活动窗格里在跑的程序
 
-	// rcweb 起的 claude 用 hooks 报上来的状态（见 agent_status.go），别的会话没有
+	Output     int64 `json:"output"`              // 最后一次有输出
+	LastActive int64 `json:"lastActive"`          // 上面两个里新的那个：多久没动静了
+	Idle       bool  `json:"idle,omitempty"`      // 里面什么都没在跑：空 shell，或者程序已经退了的空壳（关掉不用确认）
+	ExpiresAt  int64 `json:"expiresAt,omitempty"` // 闲着的终端到这个时间自动关掉（见 tmux_reap.go）
+	Chat       bool  `json:"chat,omitempty"`      // 能当网页对话打开：claude，rcweb 知道它的会话（hooks 报的或扫出来的）
+
+	// 认出了会话的 CLI（三种都有）：现在在干什么，一句给人看的话；codex / grok 另有健康状况（见 tmux_agents.go）
+	Doing  string       `json:"doing,omitempty"`
+	Health *AgentHealth `json:"health,omitempty"`
+
+	// 状态：rcweb 起的 claude 用 hooks 报（见 agent_status.go），别处起的 claude 和 codex / grok 靠扫
+	// （见 tmux_scan.go、tmux_agents.go）；找不到会话记录的 codex / grok 只有按输出算的 running / idle
 	Status    string `json:"status,omitempty"`
 	Detail    string `json:"detail,omitempty"`
 	Agent     string `json:"agent,omitempty"`
 	SessionID string `json:"sessionId,omitempty"`
 	Title     string `json:"title,omitempty"`
 	Since     int64  `json:"since,omitempty"`
+
+	pid   int  // 活动窗格的进程
+	dead  bool // 窗格里的程序已经退了（remain-on-exit 留着的）
+	panes int  // 活动窗口里有几个窗格
 }
 
 // 新对话预先定好的会话 ID（claude / grok 的 --session-id），只收标准 UUID
@@ -81,7 +96,8 @@ func (s *Server) tmuxSessions() []TmuxSession {
 	// 制表符只在 UTF-8 环境下原样输出（termEnv 保证了 LANG）；路径里什么都可能有，放最后、只切前面几个
 	const sep = "\t"
 	format := strings.Join([]string{"#{session_name}", "#{session_attached}", "#{session_windows}",
-		"#{session_created}", "#{session_activity}", "#{pane_current_command}", "#{window_activity}", "#{session_path}"}, sep)
+		"#{session_created}", "#{session_activity}", "#{pane_current_command}", "#{window_activity}",
+		"#{pane_pid}", "#{pane_dead}", "#{window_panes}", "#{session_path}"}, sep)
 	out, err := s.tmux("list-sessions", "-F", format).Output()
 	if err != nil {
 		// 没有 tmux server 在跑 = 确实一个会话都没有；别的错（tmux 出毛病了）不能拿空列表去清状态
@@ -96,25 +112,44 @@ func (s *Server) tmuxSessions() []TmuxSession {
 	list := []TmuxSession{}
 	output := map[string]int64{} // 窗口最后一次有输出的时间：判断 running 是不是其实早停了
 	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
-		f := strings.SplitN(line, sep, 8)
-		if len(f) != 8 {
+		f := strings.SplitN(line, sep, 11)
+		if len(f) != 11 {
 			continue
 		}
 		atoi := func(s string) int64 { n, _ := strconv.ParseInt(s, 10, 64); return n }
-		list = append(list, TmuxSession{
+		t := TmuxSession{
 			Name: f[0], Attached: int(atoi(f[1])), Windows: int(atoi(f[2])),
-			Created: atoi(f[3]) * 1000, Activity: atoi(f[4]) * 1000, Command: f[5], Path: f[7],
-		})
-		output[f[0]] = atoi(f[6]) * 1000
+			Created: atoi(f[3]) * 1000, Activity: atoi(f[4]) * 1000, Command: f[5], Output: atoi(f[6]) * 1000,
+			pid: int(atoi(f[7])), dead: f[8] == "1", panes: int(atoi(f[9])), Path: f[10],
+		}
+		t.LastActive = max(t.Activity, t.Output, t.Created)
+		list = append(list, t)
+		output[t.Name] = t.Output
 	}
 	// 有输出却一行都没认出来：格式对不上（见上面分隔符的事），别当成会话全没了
 	if s.status != nil && (len(list) > 0 || strings.TrimSpace(string(out)) == "") {
+		s.scanAgents(list)
 		states := s.status.sync(list, output, s.backgroundOf(list))
 		for i := range list {
 			if a, ok := states[list[i].Name]; ok {
 				t := &list[i]
 				t.Status, t.Detail, t.Agent, t.SessionID, t.Title, t.Since = a.Status, a.Detail, a.Agent, a.SessionID, a.Title, a.Since
+				t.Chat = normAgent(a.Agent) == agentClaude
+				if t.Doing == "" {
+					t.Doing = doingOf(a)
+				}
 			}
+		}
+	}
+	idle := s.termIdle()
+	for i := range list {
+		t := &list[i]
+		if t.Agent != "" || t.Status != "" {
+			continue
+		}
+		t.Idle = t.dead || (t.pid > 0 && idleShell(t.pid))
+		if idle > 0 && reapable(*t) {
+			t.ExpiresAt = t.LastActive + idle.Milliseconds()
 		}
 	}
 	return list
@@ -127,7 +162,8 @@ func (s *Server) backgroundOf(list []TmuxSession) map[string]bool {
 	}
 	out := map[string]bool{}
 	for _, t := range list {
-		if a, ok := s.status.get(t.Name); ok && (a.Status == "done" || a.Status == "idle" || a.Status == "background") {
+		// 扫出来的不在这儿算：后台有没有活 claude 自己记着，scanned 直接按它定状态（tmux_scan.go）
+		if a, ok := s.status.get(t.Name); ok && !a.Scanned && (a.Status == "done" || a.Status == "idle" || a.Status == "background") {
 			out[t.Name] = s.chats.hasBackground(t.Name)
 		}
 	}

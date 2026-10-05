@@ -1,4 +1,15 @@
-import { ChevronRightIcon, EllipsisIcon, ListFilterIcon, LogOutIcon, MoonIcon, PlusIcon, SettingsIcon, SquareTerminalIcon, SunIcon } from 'lucide-react'
+import {
+  ChevronDownIcon,
+  ChevronRightIcon,
+  EllipsisIcon,
+  EyeOffIcon,
+  ListFilterIcon,
+  LogOutIcon,
+  MoonIcon,
+  PlusIcon,
+  SettingsIcon,
+  SunIcon,
+} from 'lucide-react'
 import { useTheme } from 'next-themes'
 import { Button } from '@/components/ui/button'
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible'
@@ -21,7 +32,6 @@ import {
   SidebarHeader,
   SidebarMenu,
   SidebarMenuAction,
-  SidebarMenuBadge,
   SidebarMenuButton,
   SidebarMenuItem,
   SidebarMenuSkeleton,
@@ -31,14 +41,15 @@ import {
   useSidebar,
 } from '@/components/ui/sidebar'
 import { AgentBadge } from '@/components/agent-badge'
+import { HealthMark, healthText } from '@/components/agent-health'
 import { Logo } from '@/components/logo'
-import { StatusDot, statusLabel } from '@/components/state-dot'
+import { ActivityDot, StatusDot, statusLabel } from '@/components/state-dot'
 import { useData, type SessionFilter } from '@/hooks/use-data'
 import { agentOf } from '@/lib/agents'
 import { statusText } from '@/lib/palette'
-import { isChat, type Project, type SessionInfo } from '@/lib/api'
-import { timeAgo } from '@/lib/format'
-import { href, useHash } from '@/lib/route'
+import { isAgent, type Project, type SessionInfo, type TmuxSession } from '@/lib/api'
+import { quietFor, timeAgo, timeUntil } from '@/lib/format'
+import { href, navigate, useHash } from '@/lib/route'
 import { cn } from '@/lib/utils'
 
 const filterLabel: Record<SessionFilter, string> = { active: '活跃', archived: '已归档', all: '全部' }
@@ -49,7 +60,7 @@ function sessionCount(p: Project, f: SessionFilter) {
 }
 
 export function AppSidebar({ onLogout }: { onLogout: () => void }) {
-  const { projects, tmux, sessions, expanded, sessionFilter, setSessionFilter, toggleProject } = useData()
+  const { projects, tmux, sessionFilter, setSessionFilter, showHidden, setShowHidden } = useData()
   const hash = useHash()
   const { setOpenMobile } = useSidebar()
   const { resolvedTheme, setTheme } = useTheme()
@@ -57,9 +68,10 @@ export function AppSidebar({ onLogout }: { onLogout: () => void }) {
   // 只比路径部分：终端链接带的 ?mode=attach 之类不影响高亮
   const path = (h: string) => decodeURIComponent(h.split('?')[0])
   const active = (h: string) => path(hash) === path(h)
-  // 对话 = tmux 里挂着 hooks 的 claude（点进去是对话页，那里能切到终端）；别的 tmux 会话（scc 接的、shell、codex / grok）在下面
-  const chats = tmux.filter(isChat)
-  const terms = tmux.filter((t) => !isChat(t))
+  // 对话 = tmux 里认出来的 claude / codex / grok（claude 点进去是对话页，那里能切到终端）；别的 tmux 会话（shell、跑着别的程序的）在下面
+  const chats = tmux.filter(isAgent)
+  const terms = tmux.filter((t) => !isAgent(t))
+  const hidden = projects.filter((p) => p.hidden)
 
   return (
     <Sidebar>
@@ -82,20 +94,7 @@ export function AppSidebar({ onLogout }: { onLogout: () => void }) {
             <SidebarMenu>
               {chats.length === 0 && <p className="px-2 py-1 text-xs text-muted-foreground">没有在跑的对话</p>}
               {chats.map((t) => (
-                <SidebarMenuItem key={t.name}>
-                  <SidebarMenuButton asChild isActive={active(href.chat(t.name)) || active(href.term(t.name))} className="h-auto py-1.5">
-                    <a href={href.chat(t.name)} onClick={close} title={[t.title, t.detail, `tmux ${t.name}`].filter(Boolean).join('\n')}>
-                      <StatusDot status={t.status!} agent={agentOf(t.agent)} />
-                      <div className="min-w-0">
-                        <div className={cn('truncate', t.status === 'done' && 'font-semibold')}>{t.title || '新对话'}</div>
-                        <div className="truncate text-xs text-muted-foreground">
-                          <span className={cn(statusText[t.status!] && 'font-medium', statusText[t.status!])}>{statusLabel[t.status!]}</span> ·{' '}
-                          {t.path.split('/').filter(Boolean).pop()}
-                        </div>
-                      </div>
-                    </a>
-                  </SidebarMenuButton>
-                </SidebarMenuItem>
+                <TmuxItem key={t.name} t={t} active={active} onNavigate={close} />
               ))}
             </SidebarMenu>
           </SidebarGroupContent>
@@ -121,50 +120,22 @@ export function AppSidebar({ onLogout }: { onLogout: () => void }) {
           </DropdownMenu>
           <SidebarGroupContent>
             <SidebarMenu>
-              {projects.map((p) => (
-                <Collapsible key={p.name} open={expanded.has(p.name)} onOpenChange={() => toggleProject(p.name)} className="group/collapsible" asChild>
-                  <SidebarMenuItem>
-                    <CollapsibleTrigger asChild>
-                      <SidebarMenuButton isActive={active(href.project(p.name))}>
-                        <ChevronRightIcon className="transition-transform group-data-[state=open]/collapsible:rotate-90" />
-                        <span className="truncate">{p.name}</span>
-                        <span className="ml-auto text-xs text-muted-foreground tabular-nums group-hover/menu-item:opacity-0">{sessionCount(p, sessionFilter)}</span>
-                      </SidebarMenuButton>
-                    </CollapsibleTrigger>
-                    {p.exists && (
-                      <SidebarMenuAction showOnHover asChild title="在这个项目里开新对话">
-                        <a href={href.newSession(p.name)} onClick={close}>
-                          <PlusIcon />
-                        </a>
-                      </SidebarMenuAction>
-                    )}
-                    <CollapsibleContent>
-                      <SidebarMenuSub className="mr-0 pr-0">
-                        {!sessions[p.name] && [0, 1].map((i) => <SidebarMenuSkeleton key={i} className="h-7" />)}
-                        {sessions[p.name]?.length === 0 && (
-                          <p className="px-2 py-1 text-xs text-muted-foreground">{sessionFilter === 'archived' ? '没有归档的会话' : '没有会话'}</p>
-                        )}
-                        {sessions[p.name]?.map((s) => (
-                          <SessionItem
-                            key={s.id}
-                            project={p.name}
-                            s={s}
-                            active={active(href.session(p.name, s.id, agentOf(s.agent))) || (!!s.tmux && active(href.chat(s.tmux)))}
-                            onNavigate={close}
-                          />
-                        ))}
-                        <SidebarMenuSubItem>
-                          <SidebarMenuSubButton asChild size="sm" className="text-muted-foreground">
-                            <a href={href.project(p.name)} onClick={close}>
-                              全部会话{sessionFilter === 'active' && p.archived > 0 && ` · ${p.archived} 个已归档`}
-                            </a>
-                          </SidebarMenuSubButton>
-                        </SidebarMenuSubItem>
-                      </SidebarMenuSub>
-                    </CollapsibleContent>
-                  </SidebarMenuItem>
-                </Collapsible>
-              ))}
+              {projects
+                .filter((p) => !p.hidden)
+                .map((p) => (
+                  <ProjectItem key={p.name} p={p} active={active} onNavigate={close} />
+                ))}
+              {/* 隐藏了的收在最后，点开才列出来（在各自的 … 里取消隐藏） */}
+              {hidden.length > 0 && (
+                <SidebarMenuItem>
+                  <SidebarMenuButton size="sm" aria-expanded={showHidden} onClick={() => setShowHidden(!showHidden)} className="text-muted-foreground">
+                    <EyeOffIcon />
+                    <span>已隐藏 {hidden.length} 个项目</span>
+                    <ChevronDownIcon className={cn('ml-auto transition-transform', showHidden && 'rotate-180')} />
+                  </SidebarMenuButton>
+                </SidebarMenuItem>
+              )}
+              {showHidden && hidden.map((p) => <ProjectItem key={p.name} p={p} active={active} onNavigate={close} />)}
             </SidebarMenu>
           </SidebarGroupContent>
         </SidebarGroup>
@@ -175,15 +146,7 @@ export function AppSidebar({ onLogout }: { onLogout: () => void }) {
             <SidebarMenu>
               {terms.length === 0 && <p className="px-2 py-1 text-xs text-muted-foreground">没有别的 tmux 会话</p>}
               {terms.map((t) => (
-                <SidebarMenuItem key={t.name}>
-                  <SidebarMenuButton asChild isActive={active(href.term(t.name))}>
-                    <a href={href.term(t.name, { mode: 'attach' })} onClick={close} title={t.name}>
-                      <SquareTerminalIcon />
-                      <span className="truncate">{t.name}</span>
-                    </a>
-                  </SidebarMenuButton>
-                  <SidebarMenuBadge className="font-mono text-3xs">{t.command}</SidebarMenuBadge>
-                </SidebarMenuItem>
+                <TmuxItem key={t.name} t={t} active={active} onNavigate={close} />
               ))}
             </SidebarMenu>
           </SidebarGroupContent>
@@ -219,6 +182,140 @@ export function AppSidebar({ onLogout }: { onLogout: () => void }) {
   )
 }
 
+// 侧栏里的一个 tmux 会话。对话（认出了 CLI 的）：状态 · 目录 · 多久没动静，claude 点进去是对话页，codex / grok 是终端；
+// 普通终端：活跃度的点 · 在跑什么 · 多久没动静，闲着的写上什么时候自动关。右边的 … 里结束 / 删除 / 关闭
+function TmuxItem({ t, active, onNavigate }: { t: TmuxSession; active: (h: string) => boolean; onNavigate: () => void }) {
+  const { closeChat, closeTerminal } = useData()
+  const agent = isAgent(t)
+  const here = active(href.chat(t.name)) || active(href.term(t.name))
+  // 关掉的正是开着的这一页：回首页
+  const leave = (ok: boolean) => ok && here && navigate(href.home())
+  const quiet = t.status !== 'running' && quietFor(t.lastActive)
+  const closing = t.expiresAt ? `${timeUntil(t.expiresAt)}自动关闭` : ''
+  // 在跑的先写它在干什么（运行 cargo test / 思考中），再是目录和多久没动静
+  const line = agent
+    ? [t.doing, t.path.split('/').filter(Boolean).pop(), quiet]
+    : [t.command, timeAgo(t.lastActive ?? 0), closing]
+  return (
+    <SidebarMenuItem>
+      <SidebarMenuButton asChild isActive={here} className="h-auto py-1.5">
+        <a
+          href={t.chat ? href.chat(t.name) : href.term(t.name, { mode: 'attach' })}
+          onClick={onNavigate}
+          title={[t.title, t.doing, t.detail, healthText(t.health), `tmux ${t.name}`, t.path, closing && `闲置的终端，${closing}`].filter(Boolean).join('\n')}
+        >
+          {t.status ? <StatusDot status={t.status} agent={agentOf(t.agent)} /> : <ActivityDot at={t.lastActive} />}
+          <div className="min-w-0">
+            <div className="flex items-center gap-1.5">
+              <span className={cn('truncate', t.status === 'done' && 'font-semibold')}>{agent ? t.title || (t.chat ? '新对话' : t.name) : t.name}</span>
+              <AgentBadge agent={t.agent} />
+              <HealthMark health={t.health} />
+            </div>
+            <div className="truncate text-xs text-muted-foreground">
+              {t.status && (
+                <>
+                  <span className={cn(statusText[t.status] && 'font-medium', statusText[t.status])}>{statusLabel[t.status]}</span> ·{' '}
+                </>
+              )}
+              {line.filter(Boolean).join(' · ')}
+            </div>
+          </div>
+        </a>
+      </SidebarMenuButton>
+      <DropdownMenu>
+        <DropdownMenuTrigger asChild>
+          <SidebarMenuAction showOnHover aria-label={agent ? '对话操作' : '终端操作'}>
+            <EllipsisIcon />
+          </SidebarMenuAction>
+        </DropdownMenuTrigger>
+        <DropdownMenuContent side="right" align="start">
+          {t.chat ? (
+            <>
+              <DropdownMenuItem onClick={() => closeChat(t).then(leave)}>结束对话</DropdownMenuItem>
+              <DropdownMenuItem variant="destructive" onClick={() => closeChat(t, true).then(leave)}>
+                删除对话
+              </DropdownMenuItem>
+            </>
+          ) : (
+            <DropdownMenuItem variant="destructive" onClick={() => closeTerminal(t).then(leave)}>
+              关闭终端
+            </DropdownMenuItem>
+          )}
+        </DropdownMenuContent>
+      </DropdownMenu>
+    </SidebarMenuItem>
+  )
+}
+
+// 侧栏里的一个项目：点开列出它的会话；右边悬停时出「+ 新对话」和「…」（隐藏 / 取消隐藏），平时那个位置是会话数
+function ProjectItem({ p, active, onNavigate }: { p: Project; active: (h: string) => boolean; onNavigate: () => void }) {
+  const { sessions, expanded, sessionFilter, toggleProject, hideProject } = useData()
+  return (
+    <Collapsible open={expanded.has(p.name)} onOpenChange={() => toggleProject(p.name)} className="group/collapsible" asChild>
+      <SidebarMenuItem>
+        <CollapsibleTrigger asChild>
+          <SidebarMenuButton
+            isActive={active(href.project(p.name))}
+            // 右边留两个按钮的位置；触屏上按钮一直在，隔开些免得点错
+            className={cn(
+              'group-has-data-[sidebar=menu-action]/menu-item:pr-16 md:group-has-data-[sidebar=menu-action]/menu-item:pr-14',
+              p.hidden && 'text-muted-foreground',
+            )}
+          >
+            <ChevronRightIcon className="transition-transform group-data-[state=open]/collapsible:rotate-90" />
+            <span className="truncate">{p.name}</span>
+            {/* 桌面上按钮悬停才出来，数字就摆在它们的位置上，按钮出来时（悬停、键盘聚焦、菜单开着）让开 */}
+            <span className="ml-auto text-xs text-muted-foreground tabular-nums group-hover/menu-item:opacity-0 md:-mr-12 md:group-focus-within/menu-item:opacity-0 md:group-has-[[data-sidebar=menu-action][data-state=open]]/menu-item:opacity-0">
+              {sessionCount(p, sessionFilter)}
+            </span>
+          </SidebarMenuButton>
+        </CollapsibleTrigger>
+        {p.exists && (
+          <SidebarMenuAction showOnHover asChild title="在这个项目里开新对话" className="right-9 md:right-7">
+            <a href={href.newSession(p.name)} onClick={onNavigate}>
+              <PlusIcon />
+            </a>
+          </SidebarMenuAction>
+        )}
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild>
+            <SidebarMenuAction showOnHover aria-label="项目操作">
+              <EllipsisIcon />
+            </SidebarMenuAction>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent side="right" align="start">
+            <DropdownMenuItem onClick={() => hideProject(p.name, !p.hidden)}>{p.hidden ? '取消隐藏' : '隐藏项目'}</DropdownMenuItem>
+          </DropdownMenuContent>
+        </DropdownMenu>
+        <CollapsibleContent>
+          <SidebarMenuSub className="mr-0 pr-0">
+            {!sessions[p.name] && [0, 1].map((i) => <SidebarMenuSkeleton key={i} className="h-7" />)}
+            {sessions[p.name]?.length === 0 && (
+              <p className="px-2 py-1 text-xs text-muted-foreground">{sessionFilter === 'archived' ? '没有归档的会话' : '没有会话'}</p>
+            )}
+            {sessions[p.name]?.map((s) => (
+              <SessionItem
+                key={s.id}
+                project={p.name}
+                s={s}
+                active={active(href.session(p.name, s.id, agentOf(s.agent))) || (!!s.tmux && (active(href.chat(s.tmux)) || active(href.term(s.tmux))))}
+                onNavigate={onNavigate}
+              />
+            ))}
+            <SidebarMenuSubItem>
+              <SidebarMenuSubButton asChild size="sm" className="text-muted-foreground">
+                <a href={href.project(p.name)} onClick={onNavigate}>
+                  全部会话{sessionFilter === 'active' && p.archived > 0 && ` · ${p.archived} 个已归档`}
+                </a>
+              </SidebarMenuSubButton>
+            </SidebarMenuSubItem>
+          </SidebarMenuSub>
+        </CollapsibleContent>
+      </SidebarMenuItem>
+    </Collapsible>
+  )
+}
+
 // 侧栏里的一条会话：点进去看记录；正在 tmux 里跑的（hooks 报了状态）前面标状态，点进去是对话
 function SessionItem({ project, s, active, onNavigate }: { project: string; s: SessionInfo; active: boolean; onNavigate: () => void }) {
   const { archiveSession, deleteSession } = useData()
@@ -226,7 +323,7 @@ function SessionItem({ project, s, active, onNavigate }: { project: string; s: S
     <SidebarMenuSubItem className="group/sub relative">
       <SidebarMenuSubButton asChild isActive={active} className="pr-7">
         <a
-          href={s.tmux && s.status ? href.chat(s.tmux) : href.session(project, s.id, agentOf(s.agent))}
+          href={s.tmux && s.status ? href.running(s.tmux, s.agent) : href.session(project, s.id, agentOf(s.agent))}
           onClick={onNavigate}
           title={`${s.title}\n${timeAgo(s.mtime)}`}
         >

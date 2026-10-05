@@ -56,7 +56,9 @@ func main() {
 	}
 
 	s := newServer(cfg)
-	go s.ensureRC() // Remote Control 开着就拉起来（VPS 重启后）
+	go s.ensureRC()           // Remote Control 开着就拉起来（VPS 重启后）
+	go s.watchTmux()          // 没开着页面也照样扫 tmux：认 CLI、发通知、关掉闲置的终端
+	go s.chats.watchDialogs() // 终端里等着的权限确认：到点自动同意
 	srv := &http.Server{
 		Addr:              cfg.Listen,
 		Handler:           s.routes(),

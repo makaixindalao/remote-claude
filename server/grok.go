@@ -30,6 +30,8 @@ type grokMeta struct {
 	cwd       string
 	subagent  bool
 	hasPrompt bool // 没发过消息的空会话（开了终端没说话就关了）不列出来
+	// 正在跑的会话才用得上（tmux_agents.go）：现在用的模型、effort，上一轮干了什么
+	model, effort, lastTurn string
 }
 
 type grokSession struct {
@@ -124,9 +126,13 @@ func (s *Server) grokMeta(dir string) grokMeta {
 		GeneratedTitle string `json:"generated_title"`
 		Summary        string `json:"session_summary"`
 		Kind           string `json:"session_kind"`
+		Model          string `json:"current_model_id"`
+		Effort         string `json:"reasoning_effort"`
+		LastTurn       string `json:"last_turn_summary"`
 	}
 	if b, err := os.ReadFile(path); err == nil && json.Unmarshal(b, &sum) == nil {
 		m.cwd, m.subagent = sum.Info.Cwd, sum.Kind == "subagent"
+		m.model, m.effort, m.lastTurn = sum.Model, sum.Effort, oneLine(sum.LastTurn, 180)
 		for _, t := range []string{sum.GeneratedTitle, sum.Summary} {
 			if strings.TrimSpace(t) != "" {
 				m.title = oneLine(t, 80)

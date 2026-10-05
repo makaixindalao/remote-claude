@@ -57,6 +57,27 @@ export const statusLabel: Record<AgentStatus, string> = {
   error: '出错',
 }
 
+// 终端的活跃度（最后一次有人操作 / 有输出是什么时候）：一分钟内是实心的亮点，一小时内淡一些，再久是空心圈
+export function ActivityDot({ at, className }: { at?: number; className?: string }) {
+  const age = at ? Date.now() - at : Infinity
+  const level = age < 60_000 ? 'active' : age < 3_600_000 ? 'recent' : 'idle'
+  return (
+    <span
+      className={cn('inline-flex w-3.5 shrink-0 items-center justify-center', className)}
+      title={level === 'active' ? '刚有动静' : level === 'recent' ? '一小时内有过动静' : '闲置'}
+    >
+      <span
+        className={cn(
+          'size-2 rounded-full',
+          level === 'active' && 'bg-(--rc-running)',
+          level === 'recent' && 'bg-muted-foreground/50',
+          level === 'idle' && 'border border-muted-foreground/50',
+        )}
+      />
+    </span>
+  )
+}
+
 // plain：不上色，跟着外面的字色走（放在实心按钮里时）
 export function StatusDot({ status, agent = 'claude', plain, className }: { status: AgentStatus; agent?: Agent; plain?: boolean; className?: string }) {
   // 运行中：小号的星（「思考」那套动作），颜色跟 agent；后台任务在跑：同一颗星，灰色、慢一半

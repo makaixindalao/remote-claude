@@ -17,7 +17,8 @@ import { cn } from '@/lib/utils'
 
 export function NewChatView({ project: initial }: { project?: string }) {
   const { projects, agents } = useData()
-  const usable = projects.filter((p) => p.exists)
+  // 隐藏了的项目不在下拉里，除非是点它的「新对话」进来的
+  const usable = projects.filter((p) => p.exists && (!p.hidden || p.name === initial))
   const [picked, setPicked] = useState(initial ?? '')
   const [agentPicked, setAgent] = useState<Agent>(loadAgent)
   // 没指定项目就用上次的，再不行用第一个

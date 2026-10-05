@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { ChevronRightIcon, Loader2Icon, TerminalIcon } from 'lucide-react'
+import { ChevronRightIcon, EyeIcon, Loader2Icon, TerminalIcon } from 'lucide-react'
 import { Spark } from '@/components/spark'
 import { Transcript } from '@/components/transcript'
 import { api, type Page, type Subagent } from '@/lib/api'
@@ -8,7 +8,7 @@ import { useSubagentSource } from '@/lib/subagent-source'
 import { toolDetails } from '@/lib/tool-details'
 import { cn } from '@/lib/utils'
 
-// 子代理（Agent / Task 工具派出去的）和后台命令（Bash 的 run_in_background）：
+// 子代理（Agent / Task 工具派出去的）和后台命令（Bash 的 run_in_background、Monitor 工具的监视）：
 //   - AgentsPanel：对话页里还在跑的，一行一个（描述、类型 / 命令、跑了多久、子代理最近在干嘛），和 TUI 底下那排一样；
 //     子代理点开就地看它的过程，开着时每几秒刷新。后台命令没有自己的记录，只显示命令
 //   - SubagentLog：它的过程本身（它自己的会话文件），工具卡片里点开 Agent 调用也用它
@@ -50,17 +50,20 @@ export function AgentsPanel({ agents, cwd }: { agents: Subagent[]; cwd?: string 
       <ul className="divide-y">
         {agents.map((a) => {
           const key = a.toolUseId || a.agentId || ''
-          if (a.kind === 'shell')
+          if (a.kind === 'shell') {
+            // 监视：后台盯着一条命令的输出，有动静了叫 Claude 一声
+            const Icon = a.type === 'monitor' ? EyeIcon : TerminalIcon
             return (
               <li key={key} className="flex min-w-0 items-start gap-2.5 px-3 py-2">
-                <TerminalIcon className="mt-0.5 size-3.5 shrink-0" style={{ color: shellTone }} />
+                <Icon className="mt-0.5 size-3.5 shrink-0" style={{ color: shellTone }} />
                 <span className="min-w-0 flex-1">
-                  <span className="block truncate font-medium">{a.description || '后台命令'}</span>
+                  <span className="block truncate font-medium">{a.description || (a.type === 'monitor' ? '监视' : '后台命令')}</span>
                   {a.step && <span className="mt-0.5 block truncate font-mono text-xs text-muted-foreground">{a.step}</span>}
                 </span>
                 <span className="shrink-0 pt-px text-xs text-muted-foreground tabular-nums">{elapsed(now - a.startedAt)}</span>
               </li>
             )
+          }
           const isOpen = open === key
           return (
             <li key={key}>

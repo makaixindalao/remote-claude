@@ -1,12 +1,13 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { toast } from 'sonner'
 import { AttentionSignals } from '@/components/attention'
-import { agentOf, type Agent } from '@/lib/agents'
+import { agentLabel, agentOf, type Agent } from '@/lib/agents'
 import { api, type Project, type SessionInfo, type TmuxSession } from '@/lib/api'
 import { readLocal, writeLocal } from '@/lib/cache'
 
 // 侧栏和首页共用的数据：项目、tmux 会话（带 claude 的状态），以及侧栏里展开了的项目各自的会话列表。
 // 页面可见时每 10 秒全刷一次；在后台时只拉 tmux 列表，好让标签页标题 / 通知知道有会话在等你。
+// projects 是全部项目，隐藏了的带 hidden：列表里要不要列由各页面自己筛（按名字找项目时得找得到它）。
 // 上次拿到的存在浏览器里（lib/cache.ts）：打开页面先摆出来，服务器的到了再换上
 
 export type SessionFilter = 'active' | 'archived' | 'all'
@@ -21,9 +22,15 @@ type Data = {
   loaded: boolean
   refresh: () => Promise<void>
   toggleProject: (name: string) => void
+  showHidden: boolean // 列表里把隐藏的项目也摆出来（好取消隐藏），只管这一次打开页面
+  setShowHidden: (show: boolean) => void
+  hideProject: (name: string, hidden: boolean) => Promise<void>
   agents: Agent[] // VPS 上装了的 CLI
   archiveSession: (project: string, s: Pick<SessionInfo, 'id' | 'agent'>, archived: boolean) => Promise<void>
   deleteSession: (project: string, s: Pick<SessionInfo, 'id' | 'title' | 'agent'>) => Promise<boolean>
+  // 结束对话 = 关掉它的 tmux 会话，会话记录还在；remove 再把会话记录挪进回收站
+  closeChat: (t: Pick<TmuxSession, 'name' | 'title' | 'agent'>, remove?: boolean) => Promise<boolean>
+  closeTerminal: (t: Pick<TmuxSession, 'name' | 'command' | 'agent' | 'idle'>) => Promise<boolean>
 }
 
 const DataContext = createContext<Data | null>(null)
@@ -34,6 +41,14 @@ function loadExpanded() {
     return new Set<string>(JSON.parse(localStorage.getItem(EXPANDED_KEY) ?? '[]'))
   } catch {
     return new Set<string>()
+  }
+}
+
+function saveExpanded(expanded: Set<string>) {
+  try {
+    localStorage.setItem(EXPANDED_KEY, JSON.stringify([...expanded]))
+  } catch {
+    /* 记不住展开状态而已 */
   }
 }
 
@@ -52,6 +67,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
   const loaded = fresh || !!cached
   const [agents, setAgents] = useState<Agent[]>(cached?.agents ?? ['claude'])
   const [sessionFilter, setFilter] = useState<SessionFilter>('active')
+  const [showHidden, setShowHidden] = useState(false)
   const expandedRef = useRef(expanded)
   expandedRef.current = expanded
   const filterRef = useRef(sessionFilter)
@@ -115,11 +131,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
           next.add(name)
           loadSessions([name])
         }
-        try {
-          localStorage.setItem(EXPANDED_KEY, JSON.stringify([...next]))
-        } catch {
-          /* 记不住展开状态而已 */
-        }
+        saveExpanded(next)
         return next
       })
     },
@@ -152,6 +164,39 @@ export function DataProvider({ children }: { children: ReactNode }) {
     [refresh],
   )
 
+  // 隐藏只是个标记，存在 VPS 上（手机和电脑是同一份）。先在页面上改掉，服务器答了再对一遍
+  const hideProject = useCallback(
+    async function hide(name: string, hidden: boolean) {
+      setProjects((old) => old.map((p) => (p.name === name ? { ...p, hidden } : p)))
+      if (hidden) {
+        // 顺手收起来：不在列表里了，别再每 10 秒拉它的会话
+        setExpanded((old) => {
+          if (!old.has(name)) return old
+          const next = new Set(old)
+          next.delete(name)
+          saveExpanded(next)
+          return next
+        })
+      }
+      try {
+        await api('/api/project/hide', { method: 'POST', body: { project: name, hidden } })
+        toast.success(hidden ? `已隐藏 ${name}` : `已取消隐藏 ${name}`, {
+          action: hidden ? { label: '撤销', onClick: () => void hide(name, false) } : undefined,
+        })
+      } catch (e) {
+        toast.error((e as Error).message)
+      }
+      refresh()
+    },
+    [refresh],
+  )
+
+  // 隐藏的都取消了，「显示隐藏的」也跟着关掉：不然下次再隐藏一个，它还摆在那儿
+  const anyHidden = projects.some((p) => p.hidden)
+  useEffect(() => {
+    if (!anyHidden) setShowHidden(false)
+  }, [anyHidden])
+
   const deleteSession = useCallback(
     async (project: string, s: Pick<SessionInfo, 'id' | 'title' | 'agent'>) => {
       const agent = agentOf(s.agent)
@@ -165,6 +210,47 @@ export function DataProvider({ children }: { children: ReactNode }) {
       } catch (e) {
         toast.error((e as Error).message)
         return false
+      }
+    },
+    [refresh],
+  )
+
+  const closeChat = useCallback(
+    async (t: Pick<TmuxSession, 'name' | 'title' | 'agent'>, remove = false) => {
+      const who = agentLabel[agentOf(t.agent)]
+      const what = t.title ? `「${t.title}」` : '这个对话'
+      const msg = remove
+        ? `删除对话${what}？\n\ntmux 里的 ${who} 会被关掉，会话记录挪到 ~/.claude/.rcweb-trash/，还能找回来；rcsync 会把删除同步到另一端。`
+        : `结束对话${what}？\n\ntmux 里的 ${who} 会被关掉，会话记录还在，之后可以从项目里接着说。`
+      if (!confirm(msg)) return false
+      try {
+        await api(`/api/chats/${encodeURIComponent(t.name)}${remove ? '?delete=1' : ''}`, { method: 'DELETE' })
+        toast.success(remove ? '对话已删除' : '对话已结束')
+        return true
+      } catch (e) {
+        toast.error((e as Error).message)
+        return false
+      } finally {
+        refresh()
+      }
+    },
+    [refresh],
+  )
+
+  const closeTerminal = useCallback(
+    async (t: Pick<TmuxSession, 'name' | 'command' | 'agent' | 'idle'>) => {
+      // 里面什么都没在跑的直接关；跑着东西的先问一句
+      const inside = t.agent ? agentLabel[agentOf(t.agent)] : t.command
+      if (!t.idle && !confirm(`关闭终端 ${t.name}？\n\n里面的 ${inside} 会被结束。`)) return false
+      try {
+        await api(`/api/tmux/${encodeURIComponent(t.name)}`, { method: 'DELETE' })
+        toast.success(`已关闭 ${t.name}`)
+        return true
+      } catch (e) {
+        toast.error((e as Error).message)
+        return false
+      } finally {
+        refresh()
       }
     },
     [refresh],
@@ -187,10 +273,32 @@ export function DataProvider({ children }: { children: ReactNode }) {
       agents,
       refresh,
       toggleProject,
+      showHidden,
+      setShowHidden,
+      hideProject,
       archiveSession,
       deleteSession,
+      closeChat,
+      closeTerminal,
     }),
-    [projects, tmux, sessions, expanded, sessionFilter, setSessionFilter, loaded, agents, refresh, toggleProject, archiveSession, deleteSession],
+    [
+      projects,
+      tmux,
+      sessions,
+      expanded,
+      sessionFilter,
+      setSessionFilter,
+      loaded,
+      agents,
+      refresh,
+      toggleProject,
+      showHidden,
+      hideProject,
+      archiveSession,
+      deleteSession,
+      closeChat,
+      closeTerminal,
+    ],
   )
   return (
     <DataContext.Provider value={value}>
