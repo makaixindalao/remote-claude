@@ -4,11 +4,16 @@
 // 读写失败（隐私模式、配额满了、被浏览器清掉）一律当作没有缓存，页面照常从服务器拿。
 // 退出登录时全部清掉（clearCache）：同一台电脑换人用，别留着别人的对话
 
+import { HOST } from '@/lib/host'
+
 const PREFIX = 'rcweb.cache.'
+// 每台机器各存各的（lib/host.ts）：两台机器上可以有同名的项目、同名的 tmux 会话。
+// 键要在调用的那一刻就定下来（下面 readBig / writeBig 等数据库之前）：等的时候可能换了机器
+const scoped = (key: string) => (HOST ? `@${HOST}/${key}` : key)
 
 export function readLocal<T>(key: string): T | undefined {
   try {
-    const raw = localStorage.getItem(PREFIX + key)
+    const raw = localStorage.getItem(PREFIX + scoped(key))
     return raw ? (JSON.parse(raw) as T) : undefined
   } catch {
     return undefined
@@ -17,7 +22,7 @@ export function readLocal<T>(key: string): T | undefined {
 
 export function writeLocal(key: string, value: unknown) {
   try {
-    localStorage.setItem(PREFIX + key, JSON.stringify(value))
+    localStorage.setItem(PREFIX + scoped(key), JSON.stringify(value))
   } catch {
     /* 配额满了、隐私模式：这次记不住而已 */
   }
@@ -55,10 +60,11 @@ const done = <T>(req: IDBRequest<T>) =>
   })
 
 export async function readBig<T>(key: string): Promise<T | undefined> {
+  const k = scoped(key)
   const d = await db()
   if (!d) return undefined
   try {
-    const row = (await done(d.transaction(STORE).objectStore(STORE).get(key))) as Row | undefined
+    const row = (await done(d.transaction(STORE).objectStore(STORE).get(k))) as Row | undefined
     return row?.value as T | undefined
   } catch {
     return undefined
@@ -68,11 +74,12 @@ export async function readBig<T>(key: string): Promise<T | undefined> {
 let writes = 0
 
 export async function writeBig(key: string, value: unknown) {
+  const k = scoped(key)
   const d = await db()
   if (!d) return
   try {
     const store = d.transaction(STORE, 'readwrite').objectStore(STORE)
-    await done(store.put({ key, value, at: Date.now() } satisfies Row))
+    await done(store.put({ key: k, value, at: Date.now() } satisfies Row))
     // 隔一阵清一次超出条数的：按最后写入时间，最旧的先走
     if (++writes % 10 === 1) await trim(d)
   } catch {

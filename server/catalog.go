@@ -17,7 +17,7 @@ import (
 // 每个模型另带 defaultEffort：不指定 effort 时实际用哪一档，页面上显示具体的一档而不是「默认」。
 //
 // 网页对话里的 claude 跑在 tmux 里（见 chat.go），问不了它，所以另起一个短命的 `claude --print` 去问，
-// 按项目目录缓存。命令表和项目里的 .claude/ 有关，所以按目录分开。只有 claude 有网页对话，codex / grok 不问
+// 按项目目录缓存。命令表和项目里的 .claude/ 有关，所以按目录分开。codex 的不用问：它把模型表缓存在本地（见 chat_codex.go）
 
 const catalogTTL = 10 * time.Minute
 
@@ -224,8 +224,15 @@ func trimCatalog(raw json.RawMessage) json.RawMessage {
 }
 
 func (s *Server) handleCatalog(w http.ResponseWriter, r *http.Request) {
-	if normAgent(r.URL.Query().Get("agent")) != agentClaude {
-		writeErr(w, http.StatusBadRequest, "只有 claude 有网页对话")
+	switch agent := normAgent(r.URL.Query().Get("agent")); agent {
+	case agentClaude:
+	case agentCodex: // 模型表是 codex 自己缓存在本地的，不用起进程问（见 chat_codex.go）
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		_, _ = w.Write(s.codexCatalog())
+		return
+	default:
+		writeErr(w, http.StatusBadRequest, agentName(agent)+" 没有网页对话")
 		return
 	}
 	cwd := s.cfg.Root

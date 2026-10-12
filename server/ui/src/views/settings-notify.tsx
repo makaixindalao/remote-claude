@@ -33,7 +33,7 @@ export function NotifySettings() {
   const [info, setInfo] = useState<NotifyInfo>()
   const [error, setError] = useState('')
   const load = () =>
-    api<NotifyInfo>('/api/notify')
+    api<NotifyInfo>('/api/notify', { hub: true })
       .then(setInfo)
       .catch((e) => setError(e.message))
   useEffect(() => {
@@ -42,7 +42,7 @@ export function NotifySettings() {
 
   async function save(next: NotifyConfig) {
     try {
-      const config = await api<NotifyConfig>('/api/notify', { method: 'POST', body: next })
+      const config = await api<NotifyConfig>('/api/notify', { method: 'POST', hub: true, body: next })
       setInfo((i) => i && { ...i, config })
       return true
     } catch (e) {
@@ -66,7 +66,7 @@ export function NotifySettings() {
       </Section>
 
       <Section title="通知哪些" desc="上面几条路都按这个来。只有「新对话」开的、终端里跑的 Claude 会报；有人正开着那个终端页（在前台）时不发">
-        <div className="divide-y rounded-lg border">
+        <div className="divide-y rounded-xl border">
           {KINDS.map(([k, label, hint]) => (
             <SwitchRow
               key={k}
@@ -155,7 +155,7 @@ function AppPush({ config, onSave }: { config: NotifyConfig; onSave: (c: NotifyC
   async function test(channel: 'ntfy' | 'bark') {
     setBusy(channel)
     try {
-      await api('/api/notify/test', { method: 'POST', body: { channel } })
+      await api('/api/notify/test', { method: 'POST', hub: true, body: { channel } })
       toast.success('发出去了，看看手机')
     } catch (e) {
       toast.error((e as Error).message)
@@ -173,7 +173,7 @@ function AppPush({ config, onSave }: { config: NotifyConfig; onSave: (c: NotifyC
 
   return (
     <div className="space-y-3">
-      <div className="divide-y rounded-lg border">
+      <div className="divide-y rounded-xl border">
         <Field label="ntfy" hint="安卓 / iPhone 装 ntfy App，订阅同一个主题">
           <div className="flex gap-2">
             <Input value={ntfy} placeholder="https://ntfy.sh/起一个别人猜不到的主题名" onChange={(e) => setNtfy(e.target.value)} />
@@ -202,12 +202,12 @@ function AppPush({ config, onSave }: { config: NotifyConfig; onSave: (c: NotifyC
 function SwitchRow({ label, hint, checked, onChange }: { label: string; hint: string; checked: boolean; onChange: (v: boolean) => void }) {
   const id = useId()
   return (
-    <div className="flex items-center gap-4 px-3 py-2.5">
+    <div className="flex items-center gap-4 px-4 py-3.5">
       <div className="min-w-0 flex-1">
         <label htmlFor={id} className="cursor-pointer text-sm">
           {label}
         </label>
-        <div className="text-xs text-muted-foreground">{hint}</div>
+        <div className="mt-0.5 text-xs text-muted-foreground">{hint}</div>
       </div>
       <Switch id={id} checked={checked} onCheckedChange={onChange} />
     </div>

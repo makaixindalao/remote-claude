@@ -27,7 +27,7 @@ export function DiffView({ hunks, path }: { hunks: Hunk[]; path: string }) {
   const [open, setOpen] = useState<Set<string>>(() => new Set())
   const html = useHighlight(lines, path)
 
-  if (lines.length === 0) return <p className="px-3 py-2 text-xs text-muted-foreground">没有可显示的改动</p>
+  if (lines.length === 0) return <p className="px-3.5 py-2.5 text-xs text-muted-foreground">没有可显示的改动</p>
   return (
     <div className="font-mono text-xs leading-5">
       {pieces.map((p, i) => {
@@ -38,7 +38,7 @@ export function DiffView({ hunks, path }: { hunks: Hunk[]; path: string }) {
           <button
             key={i}
             type="button"
-            className="flex w-full items-center gap-2 bg-muted/50 py-1 pl-3 text-left font-sans text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+            className="flex w-full items-center gap-2 bg-muted/50 py-1.5 pl-3.5 text-left font-sans text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
             onClick={() => setOpen((s) => new Set(s).add(p.id))}
           >
             <ChevronsUpDownIcon className="size-3.5" />

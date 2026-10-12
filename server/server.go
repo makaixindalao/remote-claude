@@ -5,6 +5,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"strings"
 	"sync"
 )
 
@@ -16,13 +17,18 @@ type Server struct {
 	titles     *titleStore // 手动改的对话名称（见 titles.go）
 	settings   *settingsStore
 	push       *pushStore
-	status     *statusStore // 终端里 claude 的状态，hooks 报上来的（见 agent_status.go）
-	chats      *chatHub     // 网页对话：tmux 里的 claude ↔ 页面（见 chat.go）
+	status     *statusStore      // 终端里各 CLI 的状态：claude 的 hooks 报上来的、扫出来的（见 agent_status.go）
+	limits     *statusLimitStore // 状态栏报上来的 5h / 7d 额度（见 usage.go）
+	chats      *chatHub          // 网页对话：tmux 里的 claude / codex ↔ 页面（见 chat.go）
 	catalogs   catalogCache
 	hookToken  string     // /api/hook 要带的 token（见 hooks.go）
+	previewKey []byte     // 预览地址里的令牌拿它签（见 preview.go）
 	reclaudeMu sync.Mutex // 见 runReclaude
 	codex      codexIndex
+	codexCat   codexCatalogCache // codex 的模型表（见 chat_codex.go）
 	grok       grokIndex
+	nodes      *nodeHub    // 这台是主机：连上来的节点（见 node.go）
+	uplink     *nodeUplink // 这台是节点：到主机的连接（见 node_link.go）
 
 	sessCache sessionCache
 }
@@ -37,9 +43,17 @@ func newServer(cfg *Config) *Server {
 		settings: newSettingsStore(stateDir()),
 		push:     newPushStore(stateDir()),
 		status:   newStatusStore(stateDir()),
+		limits:   newStatusLimitStore(stateDir()),
 		catalogs: catalogCache{items: map[string]catalogItem{}},
+
+		previewKey: newPreviewKey(),
 	}
 	s.chats = newChatHub(s)
+	if cfg.Hub != "" {
+		s.uplink = newNodeUplink(s)
+	} else {
+		s.nodes = newNodeHub(s)
+	}
 	s.status.onNotice = s.notify
 	s.status.onChange = s.chats.changed
 	s.status.onModel = s.rememberUsed
@@ -65,8 +79,14 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /api/login", a.handleLogin)
 	mux.HandleFunc("POST /api/logout", a.handleLogout)
 	mux.HandleFunc("GET /api/me", a.require(func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, map[string]any{"ok": true, "root": s.cfg.Root, "agents": s.availableAgents()})
+		writeJSON(w, map[string]any{"ok": true, "root": s.cfg.Root, "agents": s.availableAgents(), "name": s.cfg.Name})
 	}))
+	// 多台机器（见 node.go）：节点连上来的两个入口自己验 token；/n/<节点名>/… 是页面要节点的东西，登录过才转
+	mux.HandleFunc("GET /api/machines", a.require(s.handleMachines))
+	if s.nodes != nil {
+		mux.HandleFunc("GET /ws/node/link", s.nodes.handleLink)
+		mux.HandleFunc("GET /ws/node/conn", s.nodes.handleConn)
+	}
 	mux.HandleFunc("GET /api/projects", a.require(s.handleProjects))
 	mux.HandleFunc("POST /api/project/hide", a.require(s.handleProjectHide))
 	mux.HandleFunc("GET /api/sessions", a.require(s.handleSessions))
@@ -82,6 +102,8 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("GET /api/history", a.require(s.handleHistory))
 	mux.HandleFunc("GET /api/prefs", a.require(s.handlePrefs))
 	mux.HandleFunc("POST /api/prefs", a.require(s.handlePrefsSave))
+	mux.HandleFunc("GET /api/quick-commands", a.require(s.handleQuickCommands))
+	mux.HandleFunc("POST /api/quick-commands", a.require(s.handleQuickCommandsSave))
 	mux.HandleFunc("GET /api/chats", a.require(s.handleChats))
 	mux.HandleFunc("POST /api/chats", a.require(s.handleStartChat))
 	mux.HandleFunc("DELETE /api/chats/{id}", a.require(s.handleCloseChat))
@@ -91,6 +113,10 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("GET /api/session/agent", a.require(s.handleSessionAgent))
 	mux.HandleFunc("GET /ws/chats/{id}", a.require(s.handleChatWS))
 	mux.HandleFunc("GET /api/file", a.require(s.handleFile))
+	mux.HandleFunc("GET /api/raw", a.require(s.handleRaw))
+	mux.HandleFunc("GET /api/preview", a.require(s.handlePreview))
+	// 预览的页面在沙箱里，带不了 cookie：不走登录，认地址里的令牌（见 preview.go）
+	mux.HandleFunc("GET /api/preview/{tok}/{rest...}", s.handlePreviewFile)
 	mux.HandleFunc("GET /api/diff", a.require(s.handleDiff))
 	mux.HandleFunc("GET /api/diff/file", a.require(s.handleDiffFile))
 	mux.HandleFunc("GET /api/limits", a.require(s.handleLimits))
@@ -125,7 +151,29 @@ func (s *Server) routes() http.Handler {
 		mux.HandleFunc("GET "+p, handleIcon)
 	}
 	mux.Handle("GET /", newStatic())
-	return securityHeaders(gzipAPI(mux))
+	if s.nodes == nil {
+		return securityHeaders(gzipAPI(mux))
+	}
+	// /n/<节点名>/… 什么方法都有，和 mux 里按方法登记的 "GET /" 放不到一起，单独分出去
+	proxy := a.require(s.nodes.handleProxy)
+	return securityHeaders(gzipAPI(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/n/") {
+			// 和转发时用的是同一截（转义着的那份，见 nodeLink.setup）：拿解码后的来判断的话，
+			// 用 %2F 能拼出一个这里看着像预览、到节点却是别的接口的地址
+			rest := nodeRest(r.URL.EscapedPath())
+			if rawPath(rest) {
+				// 节点上的文件本身：CSP 用节点给的那份（沙箱），主机这份管页面的不能叠上去
+				w.Header().Del("Content-Security-Policy")
+			}
+			if (r.Method == http.MethodGet || r.Method == http.MethodHead) && previewFilePath(rest) {
+				s.nodes.handleProxy(w, r) // 沙箱里的页面带不了 cookie：不看登录，令牌由节点验
+				return
+			}
+			proxy(w, r)
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})))
 }
 
 func securityHeaders(next http.Handler) http.Handler {

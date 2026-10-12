@@ -107,7 +107,7 @@ export function RemoteControlSettings() {
       <EnableCard st={st} busy={busy} onToggle={(enabled) => save({ ...form, enabled }, 'toggle')} onRestart={restart} />
 
       <Section title="claude rc 的参数" desc={<code>claude remote-control [选项]</code>}>
-        <div className="divide-y rounded-lg border">
+        <div className="divide-y rounded-xl border">
           <Field label="目录" hint="在这里跑，开出来的会话也在这里">
             <ProjectSelect value={form.project} onChange={(project) => set({ project })} />
           </Field>
@@ -161,7 +161,7 @@ export function RemoteControlSettings() {
       </Section>
 
       <Section title="守护脚本" desc={<code className="break-all">{st.script}</code>}>
-        <div className="divide-y rounded-lg border">
+        <div className="divide-y rounded-xl border">
           <SwitchRow
             label="退出后自动重启"
             hint={form.autoRestart ? `claude rc 断线、出错退出后，隔 ${form.restartDelay} 秒再起` : '退出了就停着，下面留着它最后的输出'}
@@ -181,7 +181,7 @@ export function RemoteControlSettings() {
           )}
         </div>
         <p className="text-xs text-muted-foreground">
-          开着时 rcweb 启动会检查一遍，没在跑就拉起来（VPS 重启后也能自己回来）。起的程序：<code className="break-all">{st.bin}</code>
+          开着时 rcweb 启动会检查一遍，没在跑就拉起来（机器重启后也能自己回来）。起的程序：<code className="break-all">{st.bin}</code>
           （设置里打开 reclaude 后是 reclaude；换了要重启才生效）。
         </p>
       </Section>
@@ -217,7 +217,7 @@ export function RemoteControlSettings() {
 
 function Problem({ children }: { children: ReactNode }) {
   return (
-    <div className="flex items-start gap-2 rounded-lg border border-destructive/30 bg-destructive/5 px-3 py-2.5 text-xs text-destructive">
+    <div className="flex items-start gap-2 rounded-xl border border-destructive/30 bg-destructive/5 px-4 py-3.5 text-xs text-destructive">
       <TriangleAlertIcon className="mt-px size-3.5 shrink-0" />
       <div className="min-w-0 break-words whitespace-pre-wrap">{children}</div>
     </div>
@@ -229,7 +229,7 @@ function EnableCard({ st, busy, onToggle, onRestart }: { st: RCStatus; busy: str
   const dot =
     st.state === 'running' ? 'bg-emerald-500' : st.state === 'restarting' ? 'animate-pulse bg-amber-500' : st.state === 'exited' ? 'bg-destructive' : 'border border-muted-foreground/50'
   return (
-    <div className="space-y-3 rounded-lg border px-3 py-3">
+    <div className="space-y-3 rounded-xl border px-4 py-4">
       <div className="flex items-start gap-4">
         <div className="min-w-0 flex-1 space-y-1">
           <label htmlFor={id} className="cursor-pointer text-sm font-medium">
@@ -278,10 +278,10 @@ function EnableCard({ st, busy, onToggle, onRestart }: { st: RCStatus; busy: str
 
 export function Field({ label, hint, children }: { label: string; hint?: string; children: ReactNode }) {
   return (
-    <div className="flex flex-col gap-2 px-3 py-2.5 sm:flex-row sm:items-center sm:gap-4">
+    <div className="flex flex-col gap-2 px-4 py-3.5 sm:flex-row sm:items-center sm:gap-4">
       <div className="min-w-0 sm:w-40 sm:shrink-0">
         <div className="text-sm">{label}</div>
-        {hint && <div className="text-xs text-muted-foreground">{hint}</div>}
+        {hint && <div className="mt-0.5 text-xs text-muted-foreground">{hint}</div>}
       </div>
       <div className="min-w-0 flex-1">{children}</div>
     </div>
@@ -291,12 +291,12 @@ export function Field({ label, hint, children }: { label: string; hint?: string;
 function SwitchRow({ label, hint, checked, onChange }: { label: string; hint: string; checked: boolean; onChange: (v: boolean) => void }) {
   const id = useId()
   return (
-    <div className="flex items-center gap-4 px-3 py-2.5">
+    <div className="flex items-center gap-4 px-4 py-3.5">
       <div className="min-w-0 flex-1">
         <label htmlFor={id} className="cursor-pointer text-sm">
           {label}
         </label>
-        <div className="text-xs text-muted-foreground">{hint}</div>
+        <div className="mt-0.5 text-xs text-muted-foreground">{hint}</div>
       </div>
       <Switch id={id} checked={checked} onCheckedChange={onChange} />
     </div>
@@ -331,7 +331,7 @@ function Output({ text }: { text: string }) {
   if (!text.trim()) return <p className="text-xs text-muted-foreground">还没有输出。</p>
   const parts = text.split(/(https?:\/\/[^\s'"<>]+)/g)
   return (
-    <pre className="max-h-96 overflow-auto rounded-lg bg-[#1f1e1d] px-3 py-2 font-mono text-2xs leading-relaxed whitespace-pre-wrap text-[#ecebe6]">
+    <pre className="max-h-96 overflow-auto rounded-lg bg-[#1f1e1d] px-4 py-3 font-mono text-2xs leading-relaxed whitespace-pre-wrap text-[#ecebe6]">
       {parts.map((p, i) =>
         i % 2 ? (
           <a key={i} href={p} target="_blank" rel="noreferrer" className="text-[#d97757] underline underline-offset-2">

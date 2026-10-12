@@ -86,7 +86,7 @@ function fromB64(s: string) {
 async function subscribePush() {
   const r = await registration
   if (!r) throw new Error('service worker 没注册上，刷新页面再试')
-  const info = await api<NotifyInfo>('/api/notify')
+  const info = await api<NotifyInfo>('/api/notify', { hub: true })
   let sub = await r.pushManager.getSubscription()
   // 服务器换过密钥时旧订阅收不到，退掉重来
   if (sub && b64(sub.options.applicationServerKey) !== info.publicKey) {
@@ -94,7 +94,7 @@ async function subscribePush() {
     sub = null
   }
   sub ??= await r.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: fromB64(info.publicKey) })
-  await api('/api/push/subscribe', { method: 'POST', body: { ...sub.toJSON(), origin: location.origin } })
+  await api('/api/push/subscribe', { method: 'POST', hub: true, body: { ...sub.toJSON(), origin: location.origin } })
   return sub
 }
 
@@ -114,7 +114,7 @@ export async function disableNotify() {
   if (mode === 'push') {
     const sub = await (await registration)?.pushManager.getSubscription()
     if (sub) {
-      await api('/api/push/unsubscribe', { method: 'POST', body: { endpoint: sub.endpoint } }).catch(() => {})
+      await api('/api/push/unsubscribe', { method: 'POST', hub: true, body: { endpoint: sub.endpoint } }).catch(() => {})
       await sub.unsubscribe().catch(() => {})
     }
   }
@@ -125,7 +125,7 @@ export async function disableNotify() {
 export async function testNotify() {
   if (mode === 'push') {
     const sub = await subscribePush()
-    await api('/api/notify/test', { method: 'POST', body: { channel: sub.endpoint } })
+    await api('/api/notify/test', { method: 'POST', hub: true, body: { channel: sub.endpoint } })
   } else await showLocal({ title: 'rcweb 通知试一下', body: '终端里的 Claude 做完了、等你回答、出错时会这样提醒你', tag: 'rcweb-test', url: location.href })
 }
 

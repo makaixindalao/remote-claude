@@ -5,6 +5,7 @@ import { Select, SelectContent, SelectItem, SelectSeparator, SelectTrigger, Sele
 import { effectiveEffort, modeText, optionHint } from '@/components/composer'
 import { SettingsSection as Section } from '@/components/settings-section'
 import { useCatalog } from '@/hooks/use-catalog'
+import { useData } from '@/hooks/use-data'
 import { agentLabel, agentModes, dangerMode, modeHint, type Agent } from '@/lib/agents'
 import { api, type Catalog, type ChatChoice, type ChatPrefs } from '@/lib/api'
 import { modelName, optionName, sameModel } from '@/lib/models'
@@ -12,7 +13,7 @@ import { EFFORT_BY_MODEL, newChatSettings, saveDefaults, useChatPrefs, type Sett
 import { cn } from '@/lib/utils'
 import { Field } from '@/views/settings-rc'
 
-// 设置页的「对话」一页：新对话一开始用什么模型 / effort / 权限模式（只有 claude 有网页对话，codex / grok 只开终端）。
+// 设置页的「对话」一页：新对话一开始用什么模型 / effort / 权限模式，claude 和 codex 各一份（装了 codex 才有它那份；grok 只开终端）。
 // 每一项都可以选「和上次一致」—— 跟着上次在输入框里选的走。都存在 VPS 上（见 ../../prefs.go），手机和电脑共用。
 // 下面还有一项：权限确认等多久没人处理就自动同意（见 ../../tui_dialog.go）
 
@@ -21,12 +22,14 @@ const CLAUDE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max']
 
 export function ChatSettings() {
   const prefs = useChatPrefs()
+  const { agents } = useData()
   return (
     <>
       <p className="text-sm text-muted-foreground">
         新对话一开始用什么。每一项都可以选「和上次一致」：跟着上次在输入框里选的走。开始以后在输入框下面照样能换。
       </p>
       <AgentDefaults agent="claude" prefs={prefs?.claude} loaded={!!prefs} />
+      {agents.includes('codex') && <AgentDefaults agent="codex" prefs={prefs?.codex} loaded={!!prefs} />}
       <AutoApproveSetting />
     </>
   )
@@ -62,9 +65,9 @@ function AutoApproveSetting() {
   return (
     <Section
       title="超时自动同意"
-      desc="Claude 要用工具、等你批准时，等够这么久没人处理就替你同意（网页上的权限卡片回「允许」，终端里的确认框选 Yes），不让对话一直卡着。对话页上有倒计时，可以点「先别自动同意」；正开着终端页时不数。提问、审批计划、/model 这类选择不会自动选。"
+      desc="Claude / Codex 要用工具、等你批准时，等够这么久没人处理就替你同意（网页上的权限卡片回「允许」，终端里的确认框选 Yes），不让对话一直卡着。对话页上有倒计时，可以点「先别自动同意」；正开着终端页时不数。提问、审批计划、/model 这类选择不会自动选。"
     >
-      <div className="divide-y rounded-lg border">
+      <div className="divide-y rounded-xl border">
         <Field label="等多久" hint="从请求出现算起">
           <Select disabled={!cfg} value={cfg ? String(cfg.secs) : undefined} onValueChange={(v) => save(Number(v))}>
             <SelectTrigger className="w-full">
@@ -82,7 +85,7 @@ function AutoApproveSetting() {
         </Field>
       </div>
       {!!cfg?.secs && (
-        <p className="flex items-start gap-2 rounded-md bg-amber-500/10 px-2.5 py-2 text-xs text-amber-800 dark:text-amber-200">
+        <p className="flex items-start gap-2 rounded-md bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-800 dark:text-amber-200">
           <TriangleAlertIcon className="mt-px size-3.5 shrink-0" />
           <span>
             开着的时候，没人看着的请求都会被同意。跳过权限（bypass）模式下还会问的只剩危险操作的检查（比如 rm 的路径可能是空的），它们也一样到点同意。
@@ -120,7 +123,7 @@ function AgentDefaults({ agent, prefs, loaded }: { agent: Agent; prefs?: ChatPre
 
   return (
     <Section title={agentLabel[agent]} desc={<>新对话会用：{summary(agent, catalog, next)}</>}>
-      <div className="divide-y rounded-lg border">
+      <div className="divide-y rounded-xl border">
         <Field label="模型">
           <Select disabled={!loaded} value={d.model || LAST} onValueChange={(v) => save({ model: v === LAST ? '' : v })}>
             <SelectTrigger className="w-full">
@@ -132,7 +135,7 @@ function AgentDefaults({ agent, prefs, loaded }: { agent: Agent; prefs?: ChatPre
               {models.map((m) => (
                 <Option key={m.value} value={m.value} title={optionName(m)} hint={optionHint(agent, m)} />
               ))}
-              {!catalog && <div className="px-2 py-1.5 text-xs text-muted-foreground">正在问 {agentLabel[agent]} 有哪些模型…</div>}
+              {!catalog && <div className="px-2.5 py-2 text-xs text-muted-foreground">正在问 {agentLabel[agent]} 有哪些模型…</div>}
               {d.model && catalog && !models.some((m) => m.value === d.model) && <Option value={d.model} title={d.model} hint="这台机器上的 CLI 没报这个模型" />}
             </SelectContent>
           </Select>

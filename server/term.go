@@ -40,7 +40,7 @@ type TmuxSession struct {
 	LastActive int64 `json:"lastActive"`          // 上面两个里新的那个：多久没动静了
 	Idle       bool  `json:"idle,omitempty"`      // 里面什么都没在跑：空 shell，或者程序已经退了的空壳（关掉不用确认）
 	ExpiresAt  int64 `json:"expiresAt,omitempty"` // 闲着的终端到这个时间自动关掉（见 tmux_reap.go）
-	Chat       bool  `json:"chat,omitempty"`      // 能当网页对话打开：claude，rcweb 知道它的会话（hooks 报的或扫出来的）
+	Chat       bool  `json:"chat,omitempty"`      // 能当网页对话打开：claude / codex，rcweb 知道它的会话（hooks 报的或扫出来的）
 
 	// 认出了会话的 CLI（三种都有）：现在在干什么，一句给人看的话；codex / grok 另有健康状况（见 tmux_agents.go）
 	Doing  string       `json:"doing,omitempty"`
@@ -140,7 +140,7 @@ func (s *Server) tmuxSessions() []TmuxSession {
 			if a, ok := states[list[i].Name]; ok {
 				t := &list[i]
 				t.Status, t.Detail, t.Agent, t.SessionID, t.Title, t.Since = a.Status, a.Detail, a.Agent, a.SessionID, s.title(a), a.Since
-				t.Chat = normAgent(a.Agent) == agentClaude
+				t.Chat = chatAgent(a.Agent)
 				if t.Doing == "" {
 					t.Doing = doingOf(a)
 				}

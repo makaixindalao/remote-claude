@@ -7,7 +7,7 @@ import { agentColor } from '@/lib/palette'
 import { cn } from '@/lib/utils'
 
 // 状态标记。运行中：claude 是它的官方标志在呼吸，codex / grok 是自己画的逐帧星（components/spark.tsx），颜色跟着 agent 走；
-// 等你回答是琥珀色的呼吸点，已完成 ✓、出错 ✗，空闲是空心圈。
+// 等你回答是琥珀色的点，一圈波纹往外散，已完成 ✓、出错 ✗，空闲是空心圈。
 //
 // 下面的 ClaudeSpinner 是以前那颗会转的星，只剩演示页（views/demo.tsx）拿来做「现在」的对比。
 // 运行中的标志：Claude Code 终端里那颗 ✳。整颗慢慢转，光芒一起收回、再伸出 ——
@@ -98,8 +98,8 @@ export function StatusDot({ status, agent = 'claude', plain, className }: { stat
         <span
           className={cn(
             'size-2 rounded-full',
-            status === 'waiting' && 'animate-pulse ring-3 motion-reduce:animate-none',
-            status === 'waiting' && (plain ? 'bg-current ring-current/25' : 'bg-(--rc-waiting) ring-(--rc-waiting)/25'),
+            status === 'waiting' && 'rc-ping',
+            status === 'waiting' && (plain ? 'bg-current' : 'bg-(--rc-waiting)'),
             status === 'idle' && (plain ? 'border border-current opacity-60' : 'border border-muted-foreground/50'),
           )}
         />

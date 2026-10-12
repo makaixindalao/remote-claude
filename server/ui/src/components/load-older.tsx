@@ -18,7 +18,7 @@ export function LoadOlder({
         type="button"
         onClick={onLoad}
         disabled={loading}
-        className="flex items-center justify-center gap-1.5 py-1 text-xs text-muted-foreground hover:text-foreground"
+        className="flex items-center justify-center gap-1.5 py-2 text-xs text-muted-foreground hover:text-foreground"
       >
         {loading && <Loader2Icon className="size-3 animate-spin" />}
         {loading ? '加载更早的记录…' : '加载更早的记录'}

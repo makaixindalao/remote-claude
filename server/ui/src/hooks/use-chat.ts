@@ -34,7 +34,12 @@ type State = {
   baseline: number // 快照带来的到哪条为止（整个对话的下标）：之后新来的才做入场动画
   conn: Conn
   result?: Result
+  rewound?: Rewound // 回退了，那条消息交回给输入框
+  errors: number // 服务器报过几次错：等着结果的按钮（回退）据此放开
 }
+
+// 回退恢复了对话：那条消息从终端输入框里拿了出来，放进网页的输入框（seq 每次都不一样，同一条再来一次也算）
+export type Rewound = { index: number; text: string; seq: number }
 
 type Msg =
   | {
@@ -65,12 +70,14 @@ type Msg =
   | { type: 'state'; chat: ChatInfo }
   | { type: 'permission'; req: PermissionReq; skew?: number }
   | { type: 'dialog'; dialog: TuiDialog | null; skew?: number }
-  | { type: 'permission_done'; id: string }
+  | { type: 'permission_done'; id: string; chat?: ChatInfo }
   | ({ type: 'result' } & Result)
   | { type: 'stderr'; line: string }
   | { type: 'conn'; conn: Conn }
   | { type: 'reset' }
   | { type: 'cached'; snap: CachedChat }
+  | { type: 'rewound'; index: number; text: string }
+  | { type: 'failed' }
 
 // 存进浏览器的那份：待批准的请求不存（过时了点不得），条数封顶
 type CachedChat = Pick<State, 'info' | 'catalog' | 'entries' | 'start' | 'more' | 'agents' | 'context'>
@@ -89,7 +96,7 @@ function toCache(s: State): CachedChat {
   }
 }
 
-const initial: State = { entries: [], start: 0, more: false, pending: [], skew: 0, agents: [], queue: [], stderr: [], live: '', suggestion: '', baseline: 0, conn: 'connecting' }
+const initial: State = { entries: [], start: 0, more: false, pending: [], skew: 0, agents: [], queue: [], stderr: [], live: '', suggestion: '', baseline: 0, conn: 'connecting', errors: 0 }
 
 function reducer(s: State, m: Msg): State {
   switch (m.type) {
@@ -117,6 +124,8 @@ function reducer(s: State, m: Msg): State {
         context: m.context ?? s.context,
         baseline: (m.start ?? 0) + (m.entries ?? []).length,
         conn: 'open',
+        rewound: s.rewound,
+        errors: s.errors,
       }
     case 'older':
       // 取的时候又来了快照（重连、/clear）就作废
@@ -155,13 +164,18 @@ function reducer(s: State, m: Msg): State {
     case 'dialog':
       return { ...s, skew: m.skew ?? s.skew, dialog: m.dialog ?? undefined }
     case 'permission_done':
-      return { ...s, pending: s.pending.filter((p) => p.id !== m.id) }
+      // 答掉以后的状态跟着同一条消息来：卡片没了、状态还是「等你回答」的那一下，会被当成「去终端处理」
+      return { ...s, info: m.chat ?? s.info, pending: s.pending.filter((p) => p.id !== m.id) }
     case 'result':
       return { ...s, live: '', result: { ok: m.ok, subtype: m.subtype, cost: m.cost, durationMs: m.durationMs } }
     case 'stderr':
       return { ...s, stderr: [...s.stderr.slice(-99), m.line] }
     case 'conn':
       return { ...s, conn: m.conn }
+    case 'rewound':
+      return { ...s, rewound: { index: m.index, text: m.text, seq: (s.rewound?.seq ?? 0) + 1 } }
+    case 'failed':
+      return { ...s, errors: s.errors + 1 }
   }
   return s
 }
@@ -190,8 +204,10 @@ export function useChat(id: string) {
         const msg = JSON.parse(e.data)
         // 带着服务器时刻的消息：换算成两边的钟差多少，倒计时用
         if (typeof msg.now === 'number') msg.skew = msg.now - Date.now()
-        if (msg.type === 'error') toast.error(msg.message)
-        else if (msg.type === 'notice') toast.info(msg.message, { duration: 10_000 })
+        if (msg.type === 'error') {
+          toast.error(msg.message)
+          dispatch({ type: 'failed' })
+        } else if (msg.type === 'notice') toast.info(msg.message, { duration: 10_000 })
         else if (msg.type === 'closed') {
           stopped = true
           dispatch({ type: 'conn', conn: 'gone' })
@@ -261,13 +277,19 @@ export function useChat(id: string) {
   const chooseDialog = useCallback((id: string, option: number) => send({ type: 'dialog', id, option }), [send])
   const hold = useCallback((id: string) => void send({ type: 'hold', id }), [send])
   const interrupt = useCallback(() => send({ type: 'interrupt' }), [send])
+  // 连接断了、正等着自动重试（../../auto_retry.go）：不等了，现在就试 / 不用替我试了
+  const retryNow = useCallback(() => send({ type: 'retry_now' }), [send])
+  const retryCancel = useCallback(() => send({ type: 'retry_cancel' }), [send])
   const setModel = useCallback((model: string) => send({ type: 'set_model', model }), [send])
   const setMode = useCallback((mode: string) => send({ type: 'set_mode', mode }), [send])
   const setEffort = useCallback((effort: string) => send({ type: 'set_effort', effort }), [send])
+  // 回退到第 index 条消息之前（../../rewind.go）：终端里打开回退列表挪到那条，确认框会作为 dialog（kind=rewind）推过来
+  const rewind = useCallback((index: number) => send({ type: 'rewind', index }), [send])
+  const rewindCancel = useCallback(() => send({ type: 'rewind_cancel' }), [send])
   // 告诉服务端有人看过了：「已完成」转「空闲」。不走 send()，没连上就算了，不弹提示
   const seen = useCallback(() => {
     if (wsRef.current?.readyState === WebSocket.OPEN) wsRef.current.send(JSON.stringify({ type: 'seen' }))
   }, [])
 
-  return { ...state, loadOlder, tools, sendText, answer, chooseDialog, hold, interrupt, setModel, setMode, setEffort, seen }
+  return { ...state, loadOlder, tools, sendText, answer, chooseDialog, hold, interrupt, retryNow, retryCancel, setModel, setMode, setEffort, rewind, rewindCancel, seen }
 }

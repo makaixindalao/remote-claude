@@ -34,6 +34,8 @@ const editing = () =>
   document.activeElement instanceof HTMLInputElement || [...document.querySelectorAll('textarea')].some((t) => t.value.trim() !== '')
 
 let stale = false
+// 「该刷新了」那条提示的 id：换机器时别的提示都收掉（App.tsx），它得留着
+export const BUILD_TOAST = 'rcweb-build'
 
 export function checkBuild(server: string | null) {
   if (stale || !mine || !server || server === mine || tried(server)) return
@@ -50,5 +52,5 @@ export function checkBuild(server: string | null) {
   const unnoticed = () => (document.visibilityState === 'hidden' || Date.now() - shownAt < 3000) && !editing()
   if (unnoticed()) return reload()
   document.addEventListener('visibilitychange', () => unnoticed() && reload())
-  toast.info('rcweb 更新了，这个页面还是旧版', { duration: Infinity, action: { label: '刷新', onClick: reload } })
+  toast.info('rcweb 更新了，这个页面还是旧版', { id: BUILD_TOAST, duration: Infinity, action: { label: '刷新', onClick: reload } })
 }

@@ -25,6 +25,7 @@ import {
   type Uploaded,
 } from '@/lib/attachments'
 import { fileSize } from '@/lib/format'
+import { usePane } from '@/lib/panes'
 import { cn } from '@/lib/utils'
 
 // 输入框的附件：选中就开始传（上传进度在这里），发消息前等它们传完。终端页也用这里的拖放（useFileDrop、DropOverlay）。
@@ -186,19 +187,19 @@ function Ring({ value }: { value: number }) {
 }
 
 const removeBtn =
-  'absolute top-1 right-1 grid size-5 place-items-center rounded-full border bg-background/90 text-muted-foreground shadow-xs transition-opacity hover:text-foreground focus-visible:opacity-100 sm:opacity-0 sm:group-hover:opacity-100 [@media(pointer:coarse)]:opacity-100'
+  'absolute top-1 right-1 grid size-6 place-items-center rounded-full border bg-background/90 text-muted-foreground shadow-xs transition-opacity hover:text-foreground focus-visible:opacity-100 sm:opacity-0 sm:group-hover:opacity-100 [@media(pointer:coarse)]:opacity-100'
 
 // 输入框里的附件一排
 export function AttachmentTray({ att }: { att: Attachments }) {
   if (!att.items.length) return null
   return (
-    <div className="flex flex-wrap gap-2 px-2.5 pt-2.5">
+    <div className="flex flex-wrap gap-2 px-3 pt-3">
       {att.items.map((a) => {
         const pct = Math.round(a.progress * 100)
         const state = a.status === 'uploading' ? `上传中 ${pct}%` : a.status === 'error' ? `上传失败：${a.error}` : fileSize(a.file.size)
         const remove = (
           <button type="button" onClick={() => att.remove(a.key)} className={removeBtn} aria-label={`去掉 ${a.file.name}`}>
-            <XIcon className="size-3" />
+            <XIcon className="size-3.5" />
           </button>
         )
         const retry = a.status === 'error' && (
@@ -236,7 +237,7 @@ export function AttachmentTray({ att }: { att: Attachments }) {
             key={a.key}
             title={`${a.file.name} · ${state}`}
             className={cn(
-              'group relative flex h-16 w-56 max-w-full shrink-0 items-center gap-2.5 overflow-hidden rounded-lg border bg-muted/40 pr-7 pl-2.5 animate-in fade-in-0 zoom-in-95',
+              'group relative flex h-16 w-56 max-w-full shrink-0 items-center gap-3 overflow-hidden rounded-lg border bg-muted/40 pr-8 pl-3 animate-in fade-in-0 zoom-in-95',
               a.status === 'error' && 'border-destructive/60',
             )}
           >
@@ -268,11 +269,13 @@ export function AttachmentTray({ att }: { att: Attachments }) {
   )
 }
 
-// 拖文件进窗口时盖一层，松手就加到输入框里。整个窗口都能放
+// 拖文件进窗口时盖一层，松手就加到输入框里。整个窗口都能放；
+// 分着栏（lib/panes.ts）时归鼠标底下那一栏：只有它盖那一层、只有它收文件
 export function useFileDrop(onFiles: (files: File[]) => void) {
   const [dragging, setDragging] = useState(false)
   const cb = useRef(onFiles)
   cb.current = onFiles
+  const { owns } = usePane()
   useEffect(() => {
     let depth = 0
     const hasFiles = (e: DragEvent) => !!e.dataTransfer?.types.includes('Files')
@@ -280,12 +283,13 @@ export function useFileDrop(onFiles: (files: File[]) => void) {
       if (!hasFiles(e)) return
       e.preventDefault()
       depth++
-      setDragging(true)
+      setDragging(owns(e.clientX, e.clientY))
     }
     const over = (e: DragEvent) => {
       if (!hasFiles(e)) return
       e.preventDefault() // 不拦的话浏览器会直接打开这个文件，页面就没了
       e.dataTransfer!.dropEffect = 'copy'
+      setDragging(owns(e.clientX, e.clientY))
     }
     const leave = (e: DragEvent) => {
       if (!hasFiles(e)) return
@@ -297,6 +301,7 @@ export function useFileDrop(onFiles: (files: File[]) => void) {
       e.preventDefault()
       depth = 0
       setDragging(false)
+      if (!owns(e.clientX, e.clientY)) return
       const dt = e.dataTransfer!
       // 文件夹也会出现在 files 里（大小 0、读不出来），挑出来提示
       const dirs = new Set<number>()
@@ -378,7 +383,7 @@ function FileChip({ f }: { f: AttachmentRef }) {
       <span className="truncate">{f.name}</span>
     </>
   )
-  const cls = 'flex max-w-64 items-center gap-2 rounded-lg border bg-card px-2.5 py-1.5 text-xs'
+  const cls = 'flex max-w-64 items-center gap-2 rounded-lg border bg-card px-3 py-2 text-xs'
   // 还在上传目录里的能取回原文件（图片、纯文本在新标签页里看，别的下载）；清掉了就只显示名字
   return f.id ? (
     <a href={uploadURL(f.id)} target="_blank" rel="noopener" title={f.path} className={cn(cls, 'hover:bg-muted')}>

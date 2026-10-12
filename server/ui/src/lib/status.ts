@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from 'react'
+import { onHostChange } from '@/lib/host'
 
 // 对话页把「上下文用量 / 当前在干嘛」发到这里，页面底部常驻的状态栏按当前路由取来显示
 
@@ -15,6 +16,7 @@ export type ChatLive = { context?: ContextUsage; activity?: string }
 
 const byChat = new Map<string, ChatLive>()
 const subs = new Set<() => void>()
+onHostChange(() => byChat.clear()) // 两台机器上的对话可以同名
 
 export function publishChat(id: string, v: ChatLive) {
   const old = byChat.get(id)

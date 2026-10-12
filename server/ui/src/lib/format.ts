@@ -35,3 +35,6 @@ export function shortPath(p: string | undefined, cwd?: string) {
 }
 
 export const isTouch = () => window.matchMedia('(pointer: coarse)').matches
+
+// 和 xterm 判断 Mac 的办法一样（它据此决定哪个修饰键强制选字），iPad 外接键盘也算
+export const isMac = () => /^Mac/.test(navigator.platform)

@@ -1,5 +1,5 @@
-// 三种 CLI 在页面上的差异：名字、权限模式、终端会话名前缀。协议上的差异都在后端（../../chat_*.go），
-// 到了页面上会话、对话、Entry 都是同一个形状，只剩这几项要按 agent 区分
+// 三种 CLI 在页面上的差异：名字、有没有网页对话、权限模式、终端会话名前缀。协议上的差异都在后端
+// （../../chat.go、../../chat_codex.go），到了页面上会话、对话、Entry 都是同一个形状，只剩这几项要按 agent 区分
 
 export type Agent = 'claude' | 'codex' | 'grok'
 
@@ -10,11 +10,15 @@ export const agentLabel: Record<Agent, string> = { claude: 'Claude', codex: 'Cod
 // 接口里没写 agent 的一律是 claude（老数据、老链接）
 export const agentOf = (a?: string | null): Agent => (a === 'codex' || a === 'grok' ? a : 'claude')
 
-// 权限模式用各自 CLI 的名字，不翻译。codex 没有权限模式，是审批 × 沙箱的三档预设（和它 TUI 的 /approvals 一样）；
+// 有网页对话的：claude 和 codex（新对话里选，默认 claude）。grok 没有能跟着读的会话记录，只在终端里用
+export const hasChat = (a?: Agent | string | null) => agentOf(a) !== 'grok'
+
+// 权限模式用各自 CLI 的名字，不翻译。codex 没有权限模式，是审批 × 沙箱的四档预设，就是它 TUI 里 /permissions 列的那四项
+// （Ask for approval / Approve for me / Full Access / Read Only，见 ../../chat_codex.go 的 codexModes）；
 // grok 开会话时能选 ask / auto / always-approve，之后只能开关 always-approve
 export const agentModes: Record<Agent, readonly string[]> = {
   claude: ['default', 'acceptEdits', 'plan', 'auto', 'bypassPermissions'],
-  codex: ['read-only', 'auto', 'full-access'],
+  codex: ['ask-for-approval', 'approve-for-me', 'read-only', 'full-access'],
   grok: ['default', 'auto', 'bypassPermissions'],
 }
 
@@ -27,11 +31,16 @@ export const modeHint: Record<Agent, Record<string, string>> = {
     auto: '安全的自动放行，其余才问',
     bypassPermissions: '全都不问',
   },
-  codex: { 'read-only': '只读，改动要问', auto: '项目目录里自动，出去才问', 'full-access': '全都不问' },
+  codex: {
+    'ask-for-approval': '项目里随便读写，联网、出项目要问',
+    'approve-for-me': '看着危险的才问，其余它自己审',
+    'read-only': '只读，改动和联网要问',
+    'full-access': '全都不问',
+  },
   grok: { default: '每次都问', bypassPermissions: '全都不问' },
 }
 
-export const defaultMode: Record<Agent, string> = { claude: 'default', codex: 'auto', grok: 'default' }
+export const defaultMode: Record<Agent, string> = { claude: 'default', codex: 'ask-for-approval', grok: 'default' }
 
 // 不再逐个确认的那一档，界面上标红
 export const dangerMode: Record<Agent, string> = { claude: 'bypassPermissions', codex: 'full-access', grok: 'bypassPermissions' }

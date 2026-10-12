@@ -1,44 +1,46 @@
-import { useState } from 'react'
-import { FolderIcon, PlayIcon } from 'lucide-react'
+import { useId, useState } from 'react'
+import { SquareTerminalIcon } from 'lucide-react'
+import { AgentSwitch } from '@/components/agent-switch'
 import { Button } from '@/components/ui/button'
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
+import { Skeleton } from '@/components/ui/skeleton'
 import { PageHeader } from '@/components/page-header'
+import { liveByProject, ProjectPicker, ProjectStats, useRecencyOrder } from '@/components/project-picker'
 import { StartComposer } from '@/components/start-composer'
 import { useData } from '@/hooks/use-data'
-import { agentLabel, type Agent } from '@/lib/agents'
-import { loadAgent, loadProject, saveAgent, saveProject } from '@/lib/prefs'
-import { href, navigate, randHex, termName, uuid4 } from '@/lib/route'
-import { cn } from '@/lib/utils'
+import { agentLabel, hasChat, type Agent } from '@/lib/agents'
+import { usePaneProject } from '@/lib/panes'
+import { loadProject, saveProject } from '@/lib/prefs'
+import { href, navigate, termName, uuid4 } from '@/lib/route'
 
-// 新对话：选项目。claude 是网页对话 —— 发出第一条消息就在 VPS 上新开一个 tmux 会话跑它（../../chat.go），
-// 界面是对话，随时能切到同一个 TUI 的终端。codex / grok 没有网页对话，点「开始」直接进终端：
-// grok 预先定好会话 ID（--session-id），tmux 名和「终端里继续」拼的一样（gk-<目录名>-<ID 前 8 位>）；
-// codex 没有这个参数，名字后面接一段随机的
+// 新对话：选项目、选用哪个 CLI（默认 claude，每次进来都从它开始）。项目直接铺开，最近有动静的排前面，
+// 顶上一行统计（components/project-picker.tsx）。claude 和 codex 是网页对话 ——
+// 发出第一条消息就在 VPS 上新开一个 tmux 会话跑它（../../chat.go、../../chat_codex.go），界面是对话，
+// 随时能切到同一个 TUI 的终端。grok 没有网页对话，点「进终端」直接开：预先定好会话 ID（--session-id），
+// tmux 名和「终端里继续」拼的一样（gk-<目录名>-<ID 前 8 位>）
 
 export function NewChatView({ project: initial }: { project?: string }) {
-  const { projects, agents } = useData()
-  // 隐藏了的项目不在下拉里，除非是点它的「新对话」进来的
-  const usable = projects.filter((p) => p.exists && (!p.hidden || p.name === initial))
+  const { projects, tmux, agents, name, loaded, fresh } = useData()
+  const where = name || 'VPS' // 在哪台机器上开（lib/host.ts）
+  // 隐藏了的项目不列，除非是点它的「新对话」进来的
+  const usable = useRecencyOrder(
+    projects.filter((p) => p.exists && (!p.hidden || p.name === initial)),
+    fresh,
+  )
+  const hidden = projects.filter((p) => p.exists && p.hidden && p.name !== initial).length
   const [picked, setPicked] = useState(initial ?? '')
-  const [agentPicked, setAgent] = useState<Agent>(loadAgent)
-  // 没指定项目就用上次的，再不行用第一个
+  const [agentPicked, setAgent] = useState<Agent>('claude')
+  // 没指定项目就用上次的，再不行用最近有动静的那个
   const project = picked || [loadProject(), usable[0]?.name].find((p) => p && usable.some((u) => u.name === p)) || ''
   const path = usable.find((p) => p.name === project)?.path
-  // 记住的 CLI 可能在这台 VPS 上没装
+  usePaneProject(project || undefined) // 往旁边拆新的一栏（lib/panes.ts）时沿用这里选着的项目
+  // 换了机器，选着的那个 CLI 那台上可能没装
   const agent = agents.includes(agentPicked) ? agentPicked : 'claude'
-
-  function pickAgent(a: Agent) {
-    setAgent(a)
-    saveAgent(a)
-  }
+  const who = agentLabel[agent]
+  const heading = useId()
 
   function startTerminal() {
     if (!project || !path) return
     saveProject(project)
-    if (agent === 'codex') {
-      navigate(href.term(`${termName(path, undefined, agent)}-${randHex(8)}`, { project, mode: agent }))
-      return
-    }
     const id = uuid4()
     navigate(href.term(termName(path, id, agent), { project, mode: agent, new: id }))
   }
@@ -46,53 +48,64 @@ export function NewChatView({ project: initial }: { project?: string }) {
   return (
     <>
       <PageHeader title="新对话" subtitle={path} />
-      <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-4 overflow-y-auto p-6 text-center">
-        <p className="text-lg font-medium">在哪个项目里干活？</p>
-        <Select value={project} onValueChange={setPicked}>
-          <SelectTrigger className="w-72 max-w-full">
-            <FolderIcon className="size-4 text-muted-foreground" />
-            <SelectValue placeholder="选择项目" />
-          </SelectTrigger>
-          <SelectContent position="popper">
-            {usable.map((p) => (
-              <SelectItem key={p.name} value={p.name}>
-                {p.name}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-        {agents.length > 1 && (
-          <div className="inline-flex gap-0.5 rounded-lg border bg-card p-0.5" role="radiogroup" aria-label="用哪个 CLI">
-            {agents.map((a) => (
-              <button
-                key={a}
-                type="button"
-                role="radio"
-                aria-checked={agent === a}
-                onClick={() => pickAgent(a)}
-                className={cn('rounded-md px-3 py-1 text-sm text-muted-foreground', agent === a && 'bg-muted font-medium text-foreground')}
-              >
-                {agentLabel[a]}
-              </button>
-            ))}
-          </div>
-        )}
-        {agent === 'claude' ? (
-          <p className="max-w-sm text-sm text-balance text-muted-foreground">
-            发出第一条消息就在 VPS 上新开一个 tmux 会话跑 Claude。页面关了、rcweb 重启了它都照跑，右上角随时能切到同一个 TUI 的终端。
-          </p>
-        ) : (
-          <>
-            <Button disabled={!path} onClick={startTerminal}>
-              <PlayIcon /> 开始
-            </Button>
-            <p className="max-w-sm text-sm text-balance text-muted-foreground">
-              {agentLabel[agent]} 没有网页对话，在 VPS 上新开一个 tmux 会话、直接进终端。会话暂时没有状态和通知。
+      <div className="min-h-0 flex-1 overflow-y-auto">
+        <div className="@container mx-auto max-w-5xl space-y-8 p-4 md:p-8">
+          {!loaded && (
+            <>
+              <Skeleton className="h-27 rounded-xl" />
+              <div className="grid gap-3 @xl:grid-cols-2 @4xl:grid-cols-3">
+                {[0, 1, 2].map((i) => (
+                  <Skeleton key={i} className="h-19 rounded-xl" />
+                ))}
+              </div>
+            </>
+          )}
+          {loaded && usable.length === 0 && (
+            <p className="text-sm text-muted-foreground">
+              {hidden > 0 ? '项目都隐藏了，到首页最下面把要用的取消隐藏。' : '没有找到项目。检查 RCWEB_ROOT / RCWEB_PROJECTS。'}
             </p>
-          </>
-        )}
+          )}
+          {loaded && usable.length > 0 && (
+            <>
+              <ProjectStats projects={usable} tmux={tmux} hidden={hidden} where={where} />
+
+              <section className="space-y-3.5">
+                <div className="flex items-baseline justify-between gap-3">
+                  <h2 id={heading} className="text-base font-medium">
+                    在哪个项目里干活？
+                  </h2>
+                  <span className="shrink-0 text-xs text-muted-foreground">最近有动静的在前</span>
+                </div>
+                <ProjectPicker projects={usable} value={project} onChange={setPicked} live={liveByProject(projects, tmux)} labelledBy={heading} />
+              </section>
+
+              <section className="space-y-3.5">
+                {agents.length > 1 && <h2 className="text-base font-medium">用哪个 CLI？</h2>}
+                <div className="flex flex-col gap-3.5 @2xl:flex-row @2xl:items-center @2xl:gap-6">
+                  {agents.length > 1 && <AgentSwitch agents={agents} value={agent} onChange={setAgent} className="w-full shrink-0 @2xl:w-80" />}
+                  {hasChat(agent) ? (
+                    <p className="max-w-[34rem] text-sm text-pretty text-muted-foreground">
+                      发出第一条消息就在 {where} 上新开一个 tmux 会话跑 {who}。页面关了、rcweb 重启了它都照跑，右上角随时能切到同一个 TUI 的终端。
+                      {agent === 'codex' && '它要你批准的命令会变成卡片，在这里点就行。'}
+                    </p>
+                  ) : (
+                    <div className="flex flex-wrap items-center gap-x-4 gap-y-3">
+                      <p className="max-w-[26rem] text-sm text-pretty text-muted-foreground">
+                        {who} 没有网页对话。在 {where} 上新开一个 tmux 会话跑它，直接进终端用。
+                      </p>
+                      <Button disabled={!path} onClick={startTerminal}>
+                        <SquareTerminalIcon /> 进终端跑 {who}
+                      </Button>
+                    </div>
+                  )}
+                </div>
+              </section>
+            </>
+          )}
+        </div>
       </div>
-      {agent === 'claude' && <StartComposer key={project} project={project || undefined} />}
+      {/* 换 CLI 不重建输入框：打了一半的字、加好的附件都留着 */}
+      {hasChat(agent) && <StartComposer key={project} project={project || undefined} agent={agent} />}
     </>
   )
 }

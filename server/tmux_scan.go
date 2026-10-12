@@ -15,67 +15,13 @@ import (
 //
 //	claude  它自己在 <ClaudeDir>/sessions/<pid>.json 里记着会话 ID、目录和状态（busy / idle / waiting / shell），
 //	        照着记进 statusStore（Scanned），之后和 rcweb 起的一样当网页对话用：看记录、往 TUI 里打字、切模型。
-//	        只是没有 hooks：要批准的工具在 TUI 里问（页面上提示去终端），状态最多晚一个扫描周期
-//	codex / grok（以及没有那个文件的老 claude）  只标出是哪个 CLI，活跃不活跃看终端最近有没有输出，点进去是终端
+//	        只是没有 hooks：要批准的工具在 TUI 里问（对话页把那个选择列表显示成卡片），状态最多晚一个扫描周期
+//	codex   读它的会话记录（tmux_agents.go），也记进 statusStore，一样当网页对话用（chat_codex.go）；rcweb 起的 codex 走的也是这条路
+//	grok    读它的会话记录，只有状态，点进去是终端。认不出会话的 grok、没有那个文件的老 claude 只标出是哪个 CLI，
+//	        活跃不活跃看终端最近有没有输出
 
 // 终端这么久以内有过输出就算在干活（TUI 干活时转圈那一行每秒都在刷新）
 const outputActive = 10 * time.Second
-
-func procArgs(pid int) []string {
-	data, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/cmdline")
-	if err != nil || len(data) == 0 {
-		return nil
-	}
-	return strings.Split(strings.TrimRight(string(data), "\x00"), "\x00")
-}
-
-func procComm(pid int) string {
-	data, _ := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/comm")
-	return strings.TrimSpace(string(data))
-}
-
-// procStart：进程的启动时间（/proc/<pid>/stat 第 22 项）。comm 里可能有空格和括号，从最后一个 ) 后面数
-func procStart(pid int) string {
-	data, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
-	if err != nil {
-		return ""
-	}
-	i := strings.LastIndexByte(string(data), ')')
-	if i < 0 {
-		return ""
-	}
-	f := strings.Fields(string(data[i+1:]))
-	if len(f) < 20 {
-		return ""
-	}
-	return f[19]
-}
-
-func procAlive(pid int) bool {
-	_, err := os.Stat("/proc/" + strconv.Itoa(pid))
-	return err == nil
-}
-
-// procChildren：直接子进程。子进程挂在 fork 它的那个线程名下，所以每个线程都看。
-// 读不了（内核没开 CONFIG_PROC_CHILDREN、不是 Linux）返回 ok=false：不知道有没有，别当成没有
-func procChildren(pid int) (kids []int, ok bool) {
-	tasks, err := os.ReadDir("/proc/" + strconv.Itoa(pid) + "/task")
-	if err != nil {
-		return nil, false
-	}
-	for _, t := range tasks {
-		data, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/task/" + t.Name() + "/children")
-		if err != nil {
-			return nil, false
-		}
-		for _, f := range strings.Fields(string(data)) {
-			if n, err := strconv.Atoi(f); err == nil {
-				kids = append(kids, n)
-			}
-		}
-	}
-	return kids, true
-}
 
 // procAgent：这个进程是不是某个 CLI。cli=true 但 agent 为空 = 是 CLI 但不算对话
 // （claude rc / remote-control、--print），它底下的进程也不用再看
@@ -196,12 +142,18 @@ type scanInfo struct {
 	Status    string // busy / waiting / shell（这一轮完了，后台还有活）/ idle / error
 	Activity  string // busy：thinking / text / tool:<名字>
 	Detail    string // waiting：在等什么；error：出错原因；idle：最后一句回复
-	Model     string // claude：命令行上的 --model
+	Model     string // claude：命令行上的 --model；codex：会话记录里现在用的
+
+	// codex：会话文件在哪、会话记录里现在的 effort 和权限预设，以及这几项是哪一刻的（毫秒）
+	Transcript string
+	Effort     string
+	Mode       string
+	SettingsAt int64
 }
 
 // scanAgents：给没挂 hooks 的 tmux 会话认 CLI，认出了会话的记进 statusStore（之后 sync 会把状态填回列表）。
-// 认出是哪个 CLI、但找不到它的会话的（没有 sessions 文件的老 claude、还没说过话的 codex），只在这份列表上
-// 标 Agent，codex / grok 按终端输出算个 running / idle
+// codex 一律记：还没说过话、没有会话文件的也是个能发消息的网页对话。认出是哪个 CLI、但找不到它的会话的
+// （没有 sessions 文件的老 claude、active_sessions.json 里没有的 grok），只在这份列表上标 Agent，grok 按终端输出算个 running / idle
 func (s *Server) scanAgents(list []TmuxSession) {
 	now := time.Now().UnixMilli()
 	claimed := map[string]bool{} // 这一遍里已经对上某个窗格的 codex 会话文件
@@ -224,15 +176,14 @@ func (s *Server) scanAgents(list []TmuxSession) {
 			if known && a.Pid == pid && normAgent(a.Agent) == agentClaude {
 				continue // 还是那个 claude，只是这一下没读成它的文件（正在改写）：下一轮再看
 			}
-		case agentCodex, agentGrok:
-			var p agentProbe
-			var ok bool
-			if agent == agentCodex {
-				p, ok = s.probeCodex(pid, t, claimed)
-			} else {
-				p, ok = s.probeGrok(pid, t)
-			}
-			if ok {
+		case agentCodex:
+			// 还没说过话的 codex 没有会话文件，也照样记下来：它是个能发消息的网页对话
+			p := s.probeCodex(pid, t, a, claimed)
+			s.status.scanned(t.Name, p.scanInfo, p.Title)
+			t.Doing, t.Health = p.Doing, p.Health
+			continue
+		case agentGrok:
+			if p, ok := s.probeGrok(pid, t); ok {
 				s.status.scanned(t.Name, p.scanInfo, p.Title)
 				t.Doing, t.Health = p.Doing, p.Health
 				continue
@@ -292,15 +243,30 @@ func waitingText(what string) string {
 	return cmp.Or(waitingFor[what], oneLine(what, 80))
 }
 
-// rescanClaude：对话页开着时扫勤一点（chat.go 的 follow），只重读那个文件，不用再问 tmux
-func (s *Server) rescanClaude(name string) {
+// rescan：对话页开着时扫勤一点（chat.go 的 follow），只重看这一个，不用再把 tmux 会话列一遍
+func (s *Server) rescan(name string) {
 	a, ok := s.status.chat(name)
 	if !ok || !a.Scanned || a.Pid <= 0 {
+		return
+	}
+	if normAgent(a.Agent) == agentCodex {
+		s.rescanCodex(name, a)
 		return
 	}
 	if c, ok := s.claudeProc(a.Pid); ok {
 		s.adoptClaude(name, a, true, c)
 	}
+}
+
+// rescanCodex：已经认了会话文件的只重读它的最后一截；还没认到的（刚起、还没说话）再认一次
+func (s *Server) rescanCodex(name string, a agentState) {
+	if agent, _ := procAgent(a.Pid); agent != agentCodex {
+		return // 进程换了：等下一遍完整的扫描
+	}
+	title, _ := s.paneTitle(name)
+	t := &TmuxSession{Name: name, paneTitle: title}
+	p := s.probeCodex(a.Pid, t, a, map[string]bool{})
+	s.status.scanned(name, p.scanInfo, p.Title)
 }
 
 // scanned：没挂 hooks 的 CLI 按扫到的记一笔；状态变了该发的通知照发（刚认出来时已经是这样的不算）。
@@ -321,11 +287,17 @@ func (st *statusStore) scanned(name string, c scanInfo, title string) {
 	if a.SessionID != c.SessionID { // 窗格里换了会话（/clear、/resume、退出后又开了一个）
 		a.Title, a.Name, a.Detail, a.Transcript = "", "", "", ""
 	}
-	if a.Pid != c.Pid {
+	if c.Agent == agentCodex {
+		// 模型、effort、权限以会话记录里最新的为准；网页上刚选的（起的时候、刚切的）比它新就先留着
+		if c.SettingsAt > 0 && c.SettingsAt >= a.ModelAt {
+			a.Model, a.Effort, a.Mode = c.Model, c.Effort, cmp.Or(c.Mode, a.Mode)
+		}
+		a.Transcript = c.Transcript
+	} else if a.Pid != c.Pid {
 		// 起的时候选的模型；之后在会话里 /model 切的看会话文件里的回显（比这个新，见 chat.go 的 newer）
 		a.Model, a.ModelAt = c.Model, 0
 	}
-	a.Pid, a.SessionID, a.Cwd = c.Pid, c.SessionID, c.Cwd
+	a.Pid, a.SessionID, a.Cwd = c.Pid, c.SessionID, cmp.Or(c.Cwd, a.Cwd)
 	if title != "" && (a.Title == "" || c.Agent != agentClaude) { // codex / grok 的标题是它们自己起的，会变
 		a.Title = title
 	}

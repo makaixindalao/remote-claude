@@ -1,3 +1,5 @@
+import { hostPath } from '@/lib/host'
+
 // 附件（见 ../../uploads.go）：对话输入框里粘贴、拖进来、点回形针选的文件和图片，选中就开始传，发消息时只带 id。
 // 服务端把路径列在正文末尾的 <attachments> 里打进 TUI，claude 自己去读（图片用 Read 看）；
 // 页面上（对话、会话记录）按同一段文字把附件显示回来（下半截）。终端页传完是直接把路径打进终端（views/terminal.tsx）
@@ -14,7 +16,7 @@ export function uploadFile(file: File, onProgress: (f: number) => void, signal?:
     const form = new FormData()
     form.append('file', file, file.name)
     const xhr = new XMLHttpRequest()
-    xhr.open('POST', '/api/uploads')
+    xhr.open('POST', hostPath('/api/uploads')) // 传到现在看的那台机器上：读它的是那台上的 claude
     xhr.upload.onprogress = (e) => e.lengthComputable && onProgress(e.loaded / e.total)
     xhr.onload = () => {
       let data: { error?: string } & Partial<Uploaded> = {}
@@ -37,7 +39,7 @@ export function uploadFile(file: File, onProgress: (f: number) => void, signal?:
 }
 
 // 去掉没发出去的附件：服务器上的也删掉
-export const deleteUpload = (id: string) => fetch(`/api/uploads/${id}`, { method: 'DELETE' }).catch(() => {})
+export const deleteUpload = (id: string) => fetch(hostPath(`/api/uploads/${id}`), { method: 'DELETE' }).catch(() => {})
 
 // 粘贴的截图浏览器一律叫 image.png，几张放在一起分不清；按时间起个名
 export function pastedName(file: File) {
@@ -70,5 +72,5 @@ export function splitAttachments(text: string): { text: string; files: Attachmen
   return { text: rest, files }
 }
 
-export const uploadURL = (id: string) => `/api/uploads/${id}`
-export const previewURL = (id: string) => `/api/uploads/${id}/preview`
+export const uploadURL = (id: string) => hostPath(`/api/uploads/${id}`)
+export const previewURL = (id: string) => hostPath(`/api/uploads/${id}/preview`)

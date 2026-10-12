@@ -26,6 +26,12 @@ func normAgent(a string) string {
 	return a
 }
 
+// chatAgent：有网页对话的 CLI（见 chat.go）。grok 没有能跟着读的会话记录，只在终端里用
+func chatAgent(a string) bool {
+	a = normAgent(a)
+	return a == agentClaude || a == agentCodex
+}
+
 func (s *Server) agentBin(a string) string {
 	switch a {
 	case agentCodex:

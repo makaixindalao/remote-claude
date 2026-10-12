@@ -148,6 +148,10 @@ func (a *Auth) handleLogout(w http.ResponseWriter, r *http.Request) {
 // 防止别的网页借浏览器里的 cookie 发请求（跨站 WebSocket 劫持 / CSRF）。
 func (a *Auth) require(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if linked(r) { // 主机转过来的（这台是节点，见 node_link.go）：登录和来源主机那边已经验过了
+			next(w, r)
+			return
+		}
 		if !a.authed(r) {
 			writeErr(w, http.StatusUnauthorized, "未登录")
 			return

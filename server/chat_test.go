@@ -365,7 +365,7 @@ func TestSubmitRealTmux(t *testing.T) {
 	if _, err := exec.LookPath("tmux"); err != nil {
 		t.Skip("没有 tmux")
 	}
-	t.Setenv("TMUX_TMPDIR", t.TempDir())
+	tmuxTmp(t)
 	s := &Server{cfg: &Config{TmuxBin: "tmux"}}
 	s.chats = newChatHub(s)
 	out := filepath.Join(t.TempDir(), "got")
@@ -399,7 +399,7 @@ func TestSubmitInCopyMode(t *testing.T) {
 	if _, err := exec.LookPath("tmux"); err != nil {
 		t.Skip("没有 tmux")
 	}
-	t.Setenv("TMUX_TMPDIR", t.TempDir())
+	tmuxTmp(t)
 	s := &Server{cfg: &Config{TmuxBin: "tmux"}}
 	s.chats = newChatHub(s)
 	out := filepath.Join(t.TempDir(), "got")
@@ -442,7 +442,7 @@ func TestSubmitNotSent(t *testing.T) {
 	if _, err := exec.LookPath("tmux"); err != nil {
 		t.Skip("没有 tmux")
 	}
-	t.Setenv("TMUX_TMPDIR", t.TempDir())
+	tmuxTmp(t)
 	s := &Server{cfg: &Config{TmuxBin: "tmux"}}
 	s.chats = newChatHub(s)
 	// 假 TUI：光标停在 ❯ 后面，打进去的字回显在那儿，回车只是换行，输入框那行不会清
@@ -456,6 +456,338 @@ func TestSubmitNotSent(t *testing.T) {
 	}
 	if err := s.chats.submit("rc-stuck", "发不出去的"); err != errNotSent {
 		t.Fatalf("got %v", err)
+	}
+}
+
+// 测试二进制在 tmux 里当假 TUI 用（见 fakeTUI）
+func TestMain(m *testing.M) {
+	if out := os.Getenv("RC_FAKE_TUI"); out != "" {
+		fakeTUI(out)
+		return
+	}
+	os.Exit(m.Run())
+}
+
+// fakeTUI：照 claude 的样子画输入框，按 claude 的规矩处理按键（真 TUI 上量过的）——
+// 括号粘贴进输入框；回车把输入框里的字记一行到 out、开始「回复」；回复中按 Esc 打断，还没回复的那条退回输入框；
+// 一秒内连按两下 Esc：输入框有字就清空，空着就打开回退列表（没有输入框了）。终端得是 raw 模式（stty raw -echo）
+func fakeTUI(out string) {
+	input, last, rewind, running := "", "", false, false
+	// RC_FAKE_REWIND：照真 TUI 的样子演回退列表和确认框（见 fakeRewind），发出去的消息马上算回完了
+	full := os.Getenv("RC_FAKE_REWIND") != ""
+	rw := &fakeRewind{out: out}
+	var lastEsc time.Time
+	esc := func() {
+		// 真 TUI 的连按不到一秒（见 escPair）；正好一秒的话和服务端隔开的那一秒压线比，测试时好时坏
+		pair := time.Since(lastEsc) < escPair-200*time.Millisecond
+		lastEsc = time.Now()
+		switch {
+		case rw.mode != "":
+			rw.esc()
+			lastEsc = time.Time{}
+		case rewind:
+			rewind = false
+		case running:
+			running, input, lastEsc = false, last+input, time.Time{}
+		case pair && input != "":
+			input, lastEsc = "", time.Time{}
+		case pair && full:
+			rw.open()
+			lastEsc = time.Time{}
+		case pair:
+			rewind, lastEsc = true, time.Time{}
+		}
+	}
+	draw := func() {
+		if rw.mode != "" {
+			fmt.Print("\x1b[H\x1b[2J" + strings.ReplaceAll(rw.draw(), "\n", "\r\n"))
+			return
+		}
+		if rewind {
+			fmt.Print("\x1b[H\x1b[2J Rewind\r\n Esc to cancel\r\n")
+			return
+		}
+		fmt.Printf("\x1b[H\x1b[2J────────────────────\r\n❯ %s\r\n────────────────────\r\n", strings.ReplaceAll(input, "\n", "\r\n  "))
+	}
+	fmt.Print("\x1b[?2004h") // 要括号粘贴（真 TUI 也要）：不然 tmux 把粘贴里的换行当回车
+	draw()
+	buf, pending := make([]byte, 4096), ""
+	for {
+		n, err := os.Stdin.Read(buf)
+		if err != nil {
+			return
+		}
+		pending += string(buf[:n])
+	parse:
+		for pending != "" {
+			switch {
+			case strings.HasPrefix(pending, "\x1b[200~"):
+				end := strings.Index(pending, "\x1b[201~")
+				if end < 0 {
+					break parse // 粘贴还没收全
+				}
+				input += strings.ReplaceAll(pending[6:end], "\r", "\n") // tmux 粘贴时把换行换成了回车
+				pending = pending[end+6:]
+			case rw.mode != "" && (strings.HasPrefix(pending, "\x1b[A") || strings.HasPrefix(pending, "\x1bOA")):
+				pending = pending[3:]
+				rw.move(-1)
+			case rw.mode != "" && (strings.HasPrefix(pending, "\x1b[B") || strings.HasPrefix(pending, "\x1bOB")):
+				pending = pending[3:]
+				rw.move(1)
+			case strings.HasPrefix(pending, "\x1b["):
+				if len(pending) < 6 {
+					break parse
+				}
+				pending = pending[2:] // 别的转义序列：不认，扔掉
+			case pending[0] == 0x1b:
+				pending = pending[1:]
+				esc()
+			case rw.mode != "":
+				c := pending[0]
+				pending = pending[1:]
+				if restored, ok := rw.key(c, draw); ok {
+					input = restored
+				}
+			case pending[0] == '\r':
+				pending = pending[1:]
+				if input != "" && !rewind {
+					f, _ := os.OpenFile(out, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+					fmt.Fprintln(f, input)
+					f.Close()
+					if full {
+						rw.msgs = append(rw.msgs, input)
+						input = ""
+					} else {
+						last, input, running = input, "", true
+					}
+				}
+			default:
+				input += pending[:1]
+				pending = pending[1:]
+			}
+		}
+		draw()
+	}
+}
+
+// fakeRewind：假 TUI 里的回退，样子照 claude 2.1.296 抓下来的写（见 rewind.go 开头）。以 edit 开头的消息算改过代码
+type fakeRewind struct {
+	out         string
+	msgs        []string
+	mode        string // "" | list | confirm | busy
+	cur, top    int    // 列表：光标在第几条（len(msgs) 是 (current)），一屏从第几条开始
+	sel, optTop int    // 确认框：光标在第几个选项，一屏从第几个开始
+}
+
+func (r *fakeRewind) open() { r.mode, r.cur, r.top = "list", len(r.msgs), max(0, len(r.msgs)-2) }
+
+func (r *fakeRewind) esc() {
+	switch r.mode {
+	case "confirm":
+		r.mode = "list"
+	case "list":
+		r.mode = ""
+	}
+}
+
+func (r *fakeRewind) options() []string {
+	if strings.HasPrefix(r.msgs[r.cur], "edit") {
+		return []string{"Restore code and conversation", "Restore conversation", "Restore code", "Summarize from here", "Summarize up to here", "Never mind"}
+	}
+	return []string{"Restore conversation", "Summarize from here", "Summarize up to here", "Never mind"}
+}
+
+func (r *fakeRewind) move(d int) {
+	switch r.mode {
+	case "list":
+		r.cur = min(max(r.cur+d, 0), len(r.msgs))
+		r.top = min(r.top, r.cur)
+		r.top = max(r.top, r.cur-2)
+	case "confirm":
+		r.sel = min(max(r.sel+d, 0), len(r.options())-1)
+		r.optTop = min(r.optTop, r.sel)
+		r.optTop = max(r.optTop, r.sel-4)
+	}
+}
+
+// key：列表、确认框里按了一个键（回车、数字）。恢复了对话的话返回退回输入框的字
+func (r *fakeRewind) key(c byte, draw func()) (string, bool) {
+	switch {
+	case r.mode == "list" && c == '\r':
+		if r.cur < len(r.msgs) {
+			r.mode, r.sel, r.optTop = "confirm", 0, 0
+		}
+	case r.mode == "confirm" && c == '\r':
+		return r.choose(r.sel, draw)
+	case r.mode == "confirm" && c >= '1' && c <= '9' && int(c-'1') < len(r.options()):
+		return r.choose(int(c-'1'), draw)
+	}
+	return "", false
+}
+
+func (r *fakeRewind) choose(i int, draw func()) (string, bool) {
+	opt := r.options()[i]
+	kind := rewindKind(opt)
+	if kind == "cancel" {
+		r.mode = ""
+		return "", false
+	}
+	f, _ := os.OpenFile(r.out, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	fmt.Fprintf(f, "rewind %s %d\n", kind, r.cur)
+	f.Close()
+	if strings.HasPrefix(kind, "summarize") {
+		r.mode = "busy"
+		draw()
+		time.Sleep(600 * time.Millisecond)
+	}
+	r.mode = ""
+	if !restoresConversation(kind) {
+		return "", false
+	}
+	text := r.msgs[r.cur]
+	r.msgs = r.msgs[:r.cur]
+	return text, true
+}
+
+func (r *fakeRewind) shown(m string) string {
+	first, _, multi := strings.Cut(m, "\n")
+	if len([]rune(first)) > 50 {
+		return string([]rune(first)[:50]) + "…"
+	}
+	if multi {
+		return first + "…"
+	}
+	return first
+}
+
+func (r *fakeRewind) draw() string {
+	var b strings.Builder
+	b.WriteString("▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔\n   Rewind\n")
+	if r.mode == "list" {
+		b.WriteString("   Restore the code and/or conversation to the point before…\n")
+		if r.top > 0 {
+			fmt.Fprintf(&b, "     ↑ %d more\n", r.top)
+		}
+		end := min(r.top+3, len(r.msgs)+1)
+		for i := r.top; i < end; i++ {
+			mark := "  "
+			if i == r.cur {
+				mark = "❯ "
+			}
+			if i == len(r.msgs) {
+				fmt.Fprintf(&b, "   %s(current)\n", mark)
+				continue
+			}
+			changes := "No code changes"
+			if strings.HasPrefix(r.msgs[i], "edit") {
+				changes = "a.txt +1 -1"
+			}
+			fmt.Fprintf(&b, "   %s%s\n     %s\n", mark, r.shown(r.msgs[i]), changes)
+		}
+		if end <= len(r.msgs) {
+			fmt.Fprintf(&b, "     ↓ %d more\n", len(r.msgs)+1-end)
+		}
+		b.WriteString("   Enter to continue · Esc to cancel\n")
+		return b.String()
+	}
+	fmt.Fprintf(&b, "   Confirm you want to restore to the point before you sent this message:\n   │ %s\n   │ (5s ago)\n", r.shown(r.msgs[r.cur]))
+	if r.mode == "busy" {
+		b.WriteString("   ✳  Summarizing…\n")
+		return b.String()
+	}
+	opts := r.options()
+	switch rewindKind(opts[r.sel]) {
+	case "both", "code":
+		b.WriteString("   The conversation will be forked.\n   The code will be restored +1 -1 in a.txt.\n")
+	default:
+		b.WriteString("   The conversation will be forked.\n   The code will be unchanged.\n")
+	}
+	end := min(r.optTop+5, len(opts))
+	for i := r.optTop; i < end; i++ {
+		mark := "  "
+		switch {
+		case i == r.sel:
+			mark = "❯ "
+		case i == r.optTop && i > 0:
+			mark = "↑ "
+		case i == end-1 && end < len(opts):
+			mark = "↓ "
+		}
+		label := opts[i]
+		if i == r.sel && strings.HasPrefix(label, "Summarize") {
+			label += ": add context (optional)"
+		}
+		fmt.Fprintf(&b, "   %s%d. %s\n", mark, i+1, label)
+	}
+	b.WriteString("   ⚠ Rewinding does not affect files edited manually or via bash.\n")
+	return b.String()
+}
+
+func startFakeTUI(t *testing.T, name string) (*Server, string) {
+	t.Helper()
+	return startFakeTUIEnv(t, name, "")
+}
+
+// startFakeTUIEnv：env 是给假 TUI 的额外环境变量（K=V，空格隔开）
+func startFakeTUIEnv(t *testing.T, name, env string) (*Server, string) {
+	t.Helper()
+	if _, err := exec.LookPath("tmux"); err != nil {
+		t.Skip("没有 tmux")
+	}
+	tmuxTmp(t)
+	s := &Server{cfg: &Config{TmuxBin: "tmux"}, status: newStatusStore(t.TempDir())}
+	s.chats = newChatHub(s)
+	out := filepath.Join(t.TempDir(), "got")
+	exe, err := os.Executable()
+	must(t, err)
+	script := "stty raw -echo; " + env + " RC_FAKE_TUI=" + shq(out) + " exec " + shq(exe)
+	if b, err := s.tmux("new-session", "-d", "-s", name, "-x", "80", "-y", "20", "sh -c "+shq(script)).CombinedOutput(); err != nil {
+		t.Fatalf("%v %s", err, b)
+	}
+	t.Cleanup(func() { s.tmux("kill-server").Run() })
+	must(t, s.waitReady(name, 5*time.Second))
+	return s, out
+}
+
+// 刚发出去就点中断：TUI 把那条退回了输入框。不清掉的话下一条（/clear）粘贴进去接在它后面，
+// 一回车发出去的是「上一条消息/clear」
+func TestInterruptClearsRestored(t *testing.T) {
+	s, out := startFakeTUI(t, "rc-int")
+	must(t, s.chats.submit("rc-int", "上一条消息"))
+	must(t, s.chats.interrupt("rc-int"))
+	must(t, s.chats.submit("rc-int", "/clear"))
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		b, _ := os.ReadFile(out)
+		if string(b) == "上一条消息\n/clear\n" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("TUI 收到的: %q", b)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	// 紧接着又点了一次中断（这时输入框空着）：不能弄出回退列表（没了输入框，下一条就发不进去）
+	must(t, s.chats.interrupt("rc-int"))
+	time.Sleep(300 * time.Millisecond)
+	if pane, _ := s.capturePane("rc-int"); !inputReady(pane) {
+		t.Fatalf("连着中断两次以后没有输入框了:\n%s", pane)
+	}
+}
+
+// 中断之前输入框里就有字（有人在终端里打了一半）：不是退回来的，不动它。
+// 连着点两次中断也不能动：两下 Esc 挨着按，TUI 当成连按，把字清了
+func TestInterruptKeepsTyped(t *testing.T) {
+	s, _ := startFakeTUI(t, "rc-typed")
+	must(t, s.paste("rc-typed", "终端里打了一半"))
+	time.Sleep(200 * time.Millisecond)
+	must(t, s.chats.interrupt("rc-typed"))
+	must(t, s.chats.interrupt("rc-typed"))
+	time.Sleep(300 * time.Millisecond)
+	styled, _, err := s.captureStyled("rc-typed")
+	must(t, err)
+	if got := promptText(styled); got != "终端里打了一半" {
+		t.Fatalf("输入框里: %q", got)
 	}
 }
 
@@ -711,5 +1043,70 @@ func TestBackgroundWork(t *testing.T) {
 	st.sync([]TmuxSession{{Name: "cc-b"}}, nil, map[string]bool{"cc-b": true})
 	if st.m["cc-b"].Status != "background" {
 		t.Fatalf("停着的又发现后台有活: %+v", st.m["cc-b"])
+	}
+}
+
+// 归档对话：关掉 tmux 会话，会话记录标成已归档（项目的「已归档」里能找到、能取消），回给页面撤销用的项目和会话
+func TestArchiveChat(t *testing.T) {
+	if _, err := exec.LookPath("tmux"); err != nil {
+		t.Skip("没有 tmux")
+	}
+	tmuxTmp(t) // 自己的 tmux server，不碰机器上在跑的
+	t.Setenv("RCWEB_STATE_DIR", t.TempDir())
+	root := t.TempDir()
+	proj := filepath.Join(root, "app")
+	must(t, os.MkdirAll(proj, 0o755))
+	s := newServer(&Config{Root: root, Projects: []string{"app"}, ClaudeDir: t.TempDir(), TmuxBin: "tmux", Password: "x"})
+	defer s.tmux("kill-server").Run()
+	const sid = "11111111-2222-4333-8444-666666666666"
+	start := func(name, session string) {
+		t.Helper()
+		if out, err := s.tmux("new-session", "-d", "-s", name, "-c", proj, "sleep 300").CombinedOutput(); err != nil {
+			t.Fatalf("%v %s", err, out)
+		}
+		s.status.update(name, true, func(a *agentState) { a.Agent, a.SessionID, a.Cwd = agentClaude, session, proj })
+	}
+	archive := func(name string) (int, map[string]string) {
+		r := httptest.NewRequest("DELETE", "/api/chats/"+name+"?archive=1", nil)
+		r.SetPathValue("id", name)
+		w := httptest.NewRecorder()
+		s.handleCloseChat(w, r)
+		var resp struct{ Archived map[string]string }
+		json.Unmarshal(w.Body.Bytes(), &resp)
+		return w.Code, resp.Archived
+	}
+
+	start("cc-a", sid)
+	code, got := archive("cc-a")
+	if code != 200 || s.tmuxHas("cc-a") {
+		t.Fatalf("归档对话: %d，tmux 还在=%v", code, s.tmuxHas("cc-a"))
+	}
+	if !s.archive.has(sid) {
+		t.Error("会话记录没标成已归档")
+	}
+	if got["project"] != "app" || got["agent"] != agentClaude || got["id"] != sid {
+		t.Errorf("撤销用的信息: %v", got)
+	}
+	if code, _ := archive("cc-a"); code != 404 {
+		t.Errorf("已经没了的对话: %d", code)
+	}
+
+	// 还没说过话（没有会话 ID）：结束就行，不记归档
+	start("cc-b", "")
+	if code, got := archive("cc-b"); code != 200 || got != nil || s.tmuxHas("cc-b") {
+		t.Errorf("没说过话的: %d %v", code, got)
+	}
+}
+
+// 从来没有过会话的项目：回 []，不回 null（页面拿它 .slice）
+func TestSessionsEmptyProject(t *testing.T) {
+	t.Setenv("RCWEB_STATE_DIR", t.TempDir())
+	root := t.TempDir()
+	must(t, os.MkdirAll(filepath.Join(root, "app"), 0o755))
+	s := newServer(&Config{Root: root, Projects: []string{"app"}, ClaudeDir: t.TempDir(), CodexDir: t.TempDir(), GrokDir: t.TempDir(), Password: "x"})
+	w := httptest.NewRecorder()
+	s.handleSessions(w, httptest.NewRequest("GET", "/api/sessions?project=app", nil))
+	if w.Code != 200 || strings.TrimSpace(w.Body.String()) != "[]" {
+		t.Fatalf("%d %s", w.Code, w.Body)
 	}
 }

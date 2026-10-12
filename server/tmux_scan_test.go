@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -86,7 +87,7 @@ func TestScanAndReapRealTmux(t *testing.T) {
 	if _, ok := procChildren(os.Getpid()); !ok {
 		t.Skip("这台机器看不了 /proc/<pid>/task/*/children")
 	}
-	t.Setenv("TMUX_TMPDIR", t.TempDir()) // 自己的 tmux server，不碰机器上在跑的
+	tmuxTmp(t) // 自己的 tmux server，不碰机器上在跑的
 	t.Setenv("RCWEB_STATE_DIR", t.TempDir())
 	t.Setenv("SHELL", "/bin/sh")
 	root := t.TempDir()
@@ -103,6 +104,10 @@ func TestScanAndReapRealTmux(t *testing.T) {
 	sleep, err := exec.LookPath("sleep")
 	must(t, err)
 	for _, name := range []string{"claude", "codex"} {
+		if runtime.GOOS == "darwin" { // 系统自带的程序拷出来签名就对不上了，一起来就被杀；软链过去，命令行上照样是这个名字
+			must(t, os.Symlink(sleep, filepath.Join(bin, name)))
+			continue
+		}
 		data, err := os.ReadFile(sleep)
 		must(t, err)
 		must(t, os.WriteFile(filepath.Join(bin, name), data, 0o755))
@@ -209,8 +214,9 @@ func TestScanAndReapRealTmux(t *testing.T) {
 	if a, _ := s.status.get("cc-app"); !a.Scanned || a.Pid != pid || s.transcriptPath(a) != transcript {
 		t.Fatalf("状态: %+v", a)
 	}
-	if len(s.chatList()) != 1 || len(notices) != 0 {
-		t.Fatalf("对话列表 %+v 通知 %+v", s.chatList(), notices)
+	// 对话列表：扫出来的 claude 和 codex（codex 还没说过话，也能当网页对话）
+	if l := s.chatList(); len(l) != 2 || l[0].ID != "cc-app" || l[1].ID != "cx-app" || l[1].Agent != agentCodex || len(notices) != 0 {
+		t.Fatalf("对话列表 %+v 通知 %+v", l, notices)
 	}
 	// 做完了 → 已完成 + 通知；等你 → 通知
 	writeProc("idle", "")
@@ -280,9 +286,12 @@ func TestScanAndReapRealTmux(t *testing.T) {
 		t.Fatalf("新的一条回复推了 %d 次", pushed)
 	}
 
-	// codex：只标出来，活跃不活跃看输出
-	if x := find("cx-app"); x.Agent != agentCodex || x.Chat || (x.Status != "running" && x.Status != "idle") {
+	// codex：还没说过话（没有会话文件）也记下来，是个能发消息的网页对话，闲着
+	if x := find("cx-app"); x.Agent != agentCodex || !x.Chat || x.Status != "idle" || x.SessionID != "" {
 		t.Fatalf("codex: %+v", x)
+	}
+	if a, ok := s.status.chat("cx-app"); !ok || !a.Scanned || a.Pid == 0 || a.Cwd == "" {
+		t.Fatalf("codex 的状态: %+v %v", a, ok)
 	}
 	// 普通终端：只有空 shell 算闲着，会被自动关
 	if x := find("idle"); x.Agent != "" || x.ExpiresAt != x.LastActive+(defaultTermIdleHours*time.Hour).Milliseconds() {

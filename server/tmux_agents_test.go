@@ -41,7 +41,7 @@ func TestParseCodexLive(t *testing.T) {
 	}
 	// 命令发出去了还没回来
 	l = parseCodexLive(jsonLines(head+call), false)
-	if act, doing := l.doing(); !l.open || act != "tool:exec" || doing != "运行 sleep 12 echo \"hi\"" {
+	if act, doing := l.doing(); !l.open || act != "tool:sleep 12 echo \"hi\"" || doing != "运行 sleep 12 echo \"hi\"" {
 		t.Fatalf("%q %q %+v", act, doing, l)
 	}
 	// 没跑完，接着等它：还是说在跑那条命令；限额报用得多的那档
@@ -178,7 +178,7 @@ func TestGrokToolTitle(t *testing.T) {
 	}
 }
 
-// codex / grok 扫出来的也记状态、发通知，但不是网页对话
+// codex / grok 扫出来的也记状态、发通知；codex 能当网页对话用，grok 不能
 func TestScannedOtherAgents(t *testing.T) {
 	st := newStatusStore(t.TempDir())
 	var notices []Notice
@@ -189,8 +189,8 @@ func TestScannedOtherAgents(t *testing.T) {
 	if a.Agent != agentCodex || a.Status != "running" || a.Activity != "tool:exec" || a.Title != "修登录" {
 		t.Fatalf("%+v", a)
 	}
-	if _, ok := st.chat("cx-app"); ok {
-		t.Error("codex 不该算网页对话")
+	if _, ok := st.chat("cx-app"); !ok {
+		t.Error("codex 是网页对话")
 	}
 	if run := st.bySession()["s1"]; run.Tmux != "cx-app" {
 		t.Errorf("会话列表里要能标出正在跑的: %+v", run)
@@ -211,6 +211,9 @@ func TestScannedOtherAgents(t *testing.T) {
 	st.scanned("cx-app", c, "")
 	if a, _ := st.get("cx-app"); a.Agent != agentGrok || a.Status != "waiting" || len(notices) != 2 {
 		t.Fatalf("%+v %+v", a, notices)
+	}
+	if _, ok := st.chat("cx-app"); ok {
+		t.Error("grok 不该算网页对话")
 	}
 }
 
@@ -267,20 +270,93 @@ func TestCodexFileOf(t *testing.T) {
 	}
 	pid := start("-c", "sleep 30")
 	claimed := map[string]bool{}
-	if f, ok := s.codexFileOf(pid, claimed); !ok || f.path != want || f.id != tui {
+	if f, ok := s.codexFileOf(codexPane{pid: pid}, claimed); !ok || f.path != want || f.id != tui {
 		t.Fatalf("%+v %v", f, ok)
 	}
-	// 被别的窗格占了：不重复对上
+	// 被别的窗格占了（这一遍里先认走的、别的窗格一直认着的）：不重复对上
 	claimed[want] = true
-	if f, ok := s.codexFileOf(pid, claimed); ok {
+	if f, ok := s.codexFileOf(codexPane{pid: pid}, claimed); ok {
 		t.Fatalf("不该再对上: %+v", f)
+	}
+	if f, ok := s.codexFileOf(codexPane{pid: pid, held: map[string]bool{tui: true}}, map[string]bool{}); ok {
+		t.Fatalf("别的窗格认着的不该抢: %+v", f)
 	}
 	// 命令行上有 resume <ID>：直接按它（哪怕文件很久没动过）
 	pid = start("-c", "sleep 30; true", "codex", "resume", old) // 后面跟个 true，sh 才不会直接 exec 成 sleep
 	for i := 0; i < 50 && len(procArgs(pid)) < 6; i++ {
 		time.Sleep(10 * time.Millisecond)
 	}
-	if f, ok := s.codexFileOf(pid, map[string]bool{}); !ok || f.id != old {
+	if f, ok := s.codexFileOf(codexPane{pid: pid}, map[string]bool{}); !ok || f.id != old {
 		t.Fatalf("%+v %v", f, ok)
+	}
+}
+
+// 同一个目录里开着几个 codex：靠终端标题上的线程名、上一遍认的、线程是谁起来以后建的，各认各的；
+// 在 TUI 里 /new 了跟得过去，标题短一下不会把认好的丢了
+func TestCodexFileOfSeveral(t *testing.T) {
+	if procStartMs(os.Getpid()) == 0 {
+		t.Skip("读不了 /proc")
+	}
+	codexDir, cwd := t.TempDir(), t.TempDir()
+	day := filepath.Join(codexDir, "sessions", "2026", "10", "10")
+	must(t, os.MkdirAll(day, 0o755))
+	s := &Server{cfg: &Config{CodexDir: codexDir}}
+	cmd := exec.Command("sh", "-c", "sleep 30")
+	cmd.Dir = cwd
+	must(t, cmd.Start())
+	t.Cleanup(func() { cmd.Process.Kill(); cmd.Wait() })
+	pid := cmd.Process.Pid
+	now := time.Now()
+	rollout := func(id string, created time.Time, name string) {
+		meta := `{"type":"session_meta","payload":{"id":"` + id + `","cwd":"` + cwd + `","originator":"codex-tui","timestamp":"` + created.UTC().Format(time.RFC3339Nano) + `"}}`
+		must(t, os.WriteFile(filepath.Join(day, "rollout-2026-10-10T20-09-55-"+id+".jsonl"), []byte(meta+"\n"), 0o600))
+		if name != "" {
+			f, err := os.OpenFile(filepath.Join(codexDir, "session_index.jsonl"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+			must(t, err)
+			f.WriteString(`{"id":"` + id + `","thread_name":"` + name + `"}` + "\n")
+			f.Close()
+		}
+		s.codex.at = time.Time{} // 索引两秒才重扫一次，测试里等不起
+	}
+	const idA, idB, idC, idOld = "01a128f0-3e12-7e91-a4e9-00000000000a", "01a128f0-3e12-7e91-a4e9-00000000000b", "01a128f0-3e12-7e91-a4e9-00000000000c", "01a128f0-3e12-7e91-a4e9-00000000000d"
+	rollout(idOld, now.Add(-time.Hour), "修登录") // 以前的会话，碰巧同名（这个进程起来之前建的）
+	rollout(idA, now.Add(time.Second), "修登录")  // 这个窗格的线程，起了名
+	rollout(idB, now.Add(3*time.Second), "")   // 另一个窗格刚开的，还没起名
+	dir := filepath.Base(cwd)
+	got := func(c codexPane) string {
+		t.Helper()
+		c.pid = pid
+		f, _ := s.codexFileOf(c, map[string]bool{})
+		return f.id
+	}
+	// 标题上的名字对得上两份：上一遍认的那份优先；没有上一遍就要最近动过的
+	if id := got(codexPane{title: "⠙ 修登录 | " + dir, prev: idA}); id != idA {
+		t.Errorf("按标题上的名字 + 上一遍认的: %s", id)
+	}
+	must(t, os.Chtimes(filepath.Join(day, "rollout-2026-10-10T20-09-55-"+idOld+".jsonl"), now.Add(-time.Hour), now.Add(-time.Hour)))
+	s.codex.at = time.Time{}
+	if id := got(codexPane{title: "[ ! ] Action Required | 修登录 | " + dir}); id != idA {
+		t.Errorf("同名的要最近动过的: %s", id)
+	}
+	// 标题只剩目录名（新线程还没起名）、没有上一遍：认没起名的；它被别的窗格认着就没得认
+	if id := got(codexPane{title: dir}); id != idB {
+		t.Errorf("没起名的新线程: %s", id)
+	}
+	held := map[string]bool{idB: true}
+	if id := got(codexPane{title: dir, held: held}); id != "" {
+		t.Errorf("别的窗格认着的不抢: %s", id)
+	}
+	// 上一遍认的是 A，标题短了一下（只剩目录名），没有新线程的文件：不丢
+	if id := got(codexPane{title: dir, prev: idA, held: held}); id != idA {
+		t.Errorf("标题短一下不该丢: %s", id)
+	}
+	// 在 TUI 里 /new 了：新线程（没起名）的文件有了，跟过去
+	rollout(idC, now.Add(5*time.Second), "")
+	if id := got(codexPane{title: dir, prev: idA, held: held}); id != idC {
+		t.Errorf("/new 以后: %s", id)
+	}
+	// 标题被 /title 改成了别的样子：照上一遍的
+	if id := got(codexPane{title: "my title", prev: idA, held: held}); id != idA {
+		t.Errorf("标题认不出来: %s", id)
 	}
 }

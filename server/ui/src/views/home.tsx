@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { ChevronDownIcon, EllipsisIcon, EyeIcon, EyeOffIcon, FolderIcon, MessageSquarePlusIcon, Trash2Icon, XIcon } from 'lucide-react'
+import { ArchiveIcon, ChevronDownIcon, EllipsisIcon, EyeIcon, EyeOffIcon, FolderIcon, PlusIcon, Trash2Icon, XIcon } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardAction, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
@@ -8,56 +8,61 @@ import { useSidebar } from '@/components/ui/sidebar'
 import { Skeleton } from '@/components/ui/skeleton'
 import { AgentBadge } from '@/components/agent-badge'
 import { HealthMark, healthSummary } from '@/components/agent-health'
+import { useOtherChats } from '@/components/machines'
 import { PageHeader } from '@/components/page-header'
 import { ActivityDot, StatusDot, statusLabel } from '@/components/state-dot'
 import { useData } from '@/hooks/use-data'
+import { useReorderSlide } from '@/hooks/use-reorder-slide'
 import { agentLabel, agentOf } from '@/lib/agents'
 import { api, isAgent, type Project, type SessionInfo, type TmuxSession } from '@/lib/api'
+import { readLocal, writeLocal } from '@/lib/cache'
+import { useChatOrder, useHoldOrder } from '@/lib/chat-order'
 import { quietFor, timeAgo, timeUntil } from '@/lib/format'
 import { statusText } from '@/lib/palette'
 import { cn } from '@/lib/utils'
-import { href, termName } from '@/lib/route'
+import { href, hrefOn, termName } from '@/lib/route'
 
 // 首页：手机上侧栏收着，所以把侧栏里的列表在这里再摆一遍；另外把各项目最近的会话合成一张表放前面，
 // 打开页面最常做的就是接着刚才那个会话
 
 export function HomeView() {
-  const { projects, tmux, loaded, agents, showHidden, setShowHidden } = useData()
+  const { projects, tmux, loaded, agents, name, showHidden, setShowHidden } = useData()
+  const elsewhere = useOtherChats()
   const { isMobile, state } = useSidebar()
   const sidebarShown = !isMobile && state === 'expanded'
   // 隐藏了的项目不出现在「最近会话」里，项目卡片收在最后、点开才摆出来
   const shown = projects.filter((p) => !p.hidden)
   const hidden = projects.filter((p) => p.hidden)
   const recent = useRecentSessions(shown, loaded)
-  const chats = tmux.filter(isAgent)
+  // 和侧栏一个顺序：等你处理的、在跑的、做完的、空闲的（lib/chat-order.ts）
+  const chats = useChatOrder(tmux.filter(isAgent))
   const terms = tmux.filter((t) => !isAgent(t))
 
   return (
     <>
-      <PageHeader title="remote-claude" subtitle={`VPS 上的 ${agents.map((a) => (a === 'claude' ? 'Claude Code' : agentLabel[a])).join(' / ')}`}>
+      <PageHeader title="remote-claude" subtitle={`${name || 'VPS'} 上的 ${agents.map((a) => (a === 'claude' ? 'Claude Code' : agentLabel[a])).join(' / ')}`}>
         {/* 侧栏开着时顶上已经有「新对话」了，这里只在侧栏收起（手机、桌面折叠）时补一个 */}
         {!sidebarShown && (
-          <Button size="sm" asChild>
+          <Button variant="cta" size="sm" asChild>
             <a href={href.newSession()}>
-              <MessageSquarePlusIcon /> 新对话
+              <PlusIcon /> 新对话
             </a>
           </Button>
         )}
       </PageHeader>
       <div className="min-h-0 flex-1 overflow-y-auto">
-        <div className="mx-auto max-w-5xl space-y-8 p-4 md:p-6">
-          {chats.length > 0 && (
-            <Section title="对话">
-              {chats.map((t) => (
-                <TmuxCard key={t.name} t={t} />
-              ))}
-            </Section>
-          )}
+        <div className="mx-auto max-w-5xl space-y-10 p-4 md:p-8">
+          {chats.length > 0 && <ChatSection title="对话" chats={chats} />}
+
+          {/* 别的机器上在跑的对话（见 components/machines.tsx）：点了换到那台机器上去 */}
+          {elsewhere.map(({ machine, chats }) => (
+            <ChatSection key={machine.host} title={`对话 · ${machine.name}`} chats={chats} host={machine.host} />
+          ))}
 
           {recent === undefined && (
             <Section title="最近会话" list>
               {[0, 1, 2].map((i) => (
-                <Skeleton key={i} className="h-15 rounded-none" />
+                <Skeleton key={i} className="h-17 rounded-none" />
               ))}
             </Section>
           )}
@@ -68,7 +73,7 @@ export function HomeView() {
                   <a
                     key={`${s.project}/${s.id}`}
                     href={s.tmux && s.status ? href.running(s.tmux, s.agent) : href.session(s.project, s.id, agentOf(s.agent))}
-                    className="flex items-center gap-3 px-4 py-3 transition-colors hover:bg-muted/50"
+                    className="flex items-center gap-3 px-4 py-3.5 transition-colors duration-200 hover:bg-muted/50 hover:duration-75 md:px-5"
                   >
                     {s.status && <StatusDot status={s.status} agent={agentOf(s.agent)} />}
                     <div className="min-w-0 flex-1">
@@ -76,7 +81,7 @@ export function HomeView() {
                         <AgentBadge agent={s.agent} />
                         <span className="truncate">{s.title || <span className="text-muted-foreground">（无标题）</span>}</span>
                       </div>
-                      <div className="mt-0.5 flex items-center gap-2 text-xs text-muted-foreground">
+                      <div className="mt-1 flex items-center gap-2 text-xs text-muted-foreground">
                         <span className="truncate">{s.project}</span>
                         <span className="shrink-0">{timeAgo(s.mtime)}</span>
                         {s.status && <span className={cn('shrink-0 font-medium text-foreground', statusText[s.status])}>{statusLabel[s.status]}</span>}
@@ -110,7 +115,7 @@ export function HomeView() {
                 type="button"
                 aria-expanded={showHidden}
                 onClick={() => setShowHidden(!showHidden)}
-                className="col-span-full flex items-center gap-1.5 justify-self-start rounded-md py-1 text-sm text-muted-foreground transition-colors hover:text-foreground"
+                className="col-span-full -ml-2 flex items-center gap-2 justify-self-start rounded-md px-2 py-1.5 text-sm text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
               >
                 <EyeOffIcon className="size-4" />
                 已隐藏 {hidden.length} 个项目
@@ -125,23 +130,40 @@ export function HomeView() {
   )
 }
 
-// 一个 tmux 会话的卡片（和侧栏里的那一行是同一套信息）：整张卡片点进去，右上角的 … 里结束 / 删除 / 关闭
-function TmuxCard({ t }: { t: TmuxSession }) {
+// 一组对话的卡片，交进来时已经按状态排好了；顺序变了，挪了位置的那几张滑过去（hooks/use-reorder-slide.ts）
+function ChatSection({ title, chats, host }: { title: string; chats: TmuxSession[]; host?: string }) {
+  const ref = useReorderSlide<HTMLDivElement>(chats.map((t) => t.name).join('\n'))
+  return (
+    <Section title={title} ref={ref}>
+      {chats.map((t) => (
+        <TmuxCard key={t.name} t={t} host={host} />
+      ))}
+    </Section>
+  )
+}
+
+// 一个 tmux 会话的卡片（和侧栏里的那一行是同一套信息）：整张卡片点进去，右上角的 … 里结束 / 删除 / 关闭。
+// host：别的机器上的，只是个过去的入口，没有那个菜单
+function TmuxCard({ t, host }: { t: TmuxSession; host?: string }) {
   const { closeChat, closeTerminal } = useData()
   const agent = isAgent(t)
+  // 开着 … 菜单：对话先别自己换顺序，关了再排
+  const [menu, setMenu] = useState(false)
+  useHoldOrder(agent && menu)
+  const to = host === undefined ? href : hrefOn(host)
   const quiet = t.status !== 'running' && quietFor(t.lastActive)
   const line = agent
     ? [t.doing, t.path.split('/').filter(Boolean).pop(), quiet]
     : [t.command, timeAgo(t.lastActive ?? 0), t.expiresAt && `${timeUntil(t.expiresAt)}自动关闭`, t.path]
   const health = healthSummary(t.health)
   return (
-    <Card size="sm" className="relative transition-colors hover:bg-muted/50">
+    <Card size="sm" className="relative transition-colors duration-200 hover:bg-muted/50 hover:duration-75">
       <CardHeader>
         {/* min-w-0：标题长了自己截断，别把右上角的菜单挤出卡片 */}
         <CardTitle className="flex min-w-0 items-center gap-2">
           {t.status ? <StatusDot status={t.status} agent={agentOf(t.agent)} /> : <ActivityDot at={t.lastActive} />}
           {/* 链接撑满整张卡片；右上角的菜单叠在它上面 */}
-          <a href={t.chat ? href.chat(t.name) : href.term(t.name, { mode: 'attach' })} className="truncate after:absolute after:inset-0">
+          <a href={t.chat ? to.chat(t.name) : to.term(t.name, { mode: 'attach' })} className="truncate after:absolute after:inset-0">
             {agent ? t.title || (t.chat ? '新对话' : t.name) : t.name}
           </a>
           <AgentBadge agent={t.agent} />
@@ -162,11 +184,16 @@ function TmuxCard({ t }: { t: TmuxSession }) {
             </span>
           )}
         </CardDescription>
-        <CardAction className="relative z-10 flex items-center gap-1">
+        <CardAction className="relative z-10 -mt-1 -mr-1.5 flex items-center gap-1">
           {t.attached > 0 && <Badge variant="secondary">{t.attached} 处连着</Badge>}
-          <DropdownMenu>
+          <DropdownMenu onOpenChange={setMenu}>
             <DropdownMenuTrigger asChild>
-              <Button variant="ghost" size="icon-sm" aria-label={agent ? '对话操作' : '终端操作'} className="text-muted-foreground">
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                aria-label={agent ? '对话操作' : '终端操作'}
+                className={cn('text-muted-foreground', host !== undefined && 'hidden')}
+              >
                 <EllipsisIcon />
               </Button>
             </DropdownMenuTrigger>
@@ -176,7 +203,12 @@ function TmuxCard({ t }: { t: TmuxSession }) {
                   <DropdownMenuItem onClick={() => closeChat(t)}>
                     <XIcon /> 结束对话
                   </DropdownMenuItem>
-                  <DropdownMenuItem variant="destructive" onClick={() => closeChat(t, true)}>
+                  {t.sessionId && (
+                    <DropdownMenuItem onClick={() => closeChat(t, 'archive')}>
+                      <ArchiveIcon /> 归档对话
+                    </DropdownMenuItem>
+                  )}
+                  <DropdownMenuItem variant="destructive" onClick={() => closeChat(t, 'delete')}>
                     <Trash2Icon /> 删除对话
                   </DropdownMenuItem>
                 </>
@@ -205,7 +237,7 @@ function ProjectCard({ p }: { p: Project }) {
           </a>
         </CardTitle>
         <CardDescription>{p.exists ? `${p.sessions} 个会话${p.lastActive ? ` · ${timeAgo(p.lastActive)}` : ''}` : '目录不存在'}</CardDescription>
-        <CardAction>
+        <CardAction className="-mt-1 -mr-1.5">
           {p.hidden ? (
             <Button variant="ghost" size="sm" onClick={() => hideProject(p.name, false)}>
               <EyeIcon /> 取消隐藏
@@ -226,7 +258,7 @@ function ProjectCard({ p }: { p: Project }) {
           )}
         </CardAction>
       </CardHeader>
-      <div className="flex gap-2 px-3">
+      <div className="flex flex-wrap gap-2 px-4">
         <Button variant="outline" size="sm" asChild>
           <a href={href.project(p.name)}>会话记录</a>
         </Button>
@@ -241,11 +273,13 @@ function ProjectCard({ p }: { p: Project }) {
   )
 }
 
-function Section({ title, list, children }: { title: string; list?: boolean; children: React.ReactNode }) {
+function Section({ title, list, ref, children }: { title: string; list?: boolean; ref?: React.Ref<HTMLDivElement>; children: React.ReactNode }) {
   return (
-    <section className="space-y-3">
+    <section className="space-y-3.5">
       <h2 className="text-sm font-medium text-muted-foreground">{title}</h2>
-      <div className={list ? 'divide-y overflow-hidden rounded-xl border bg-card' : 'grid gap-3 sm:grid-cols-2 lg:grid-cols-3'}>{children}</div>
+      <div ref={ref} className={list ? 'divide-y overflow-hidden rounded-xl border bg-card' : 'grid gap-4 sm:grid-cols-2 lg:grid-cols-3'}>
+        {children}
+      </div>
     </section>
   )
 }
@@ -253,8 +287,9 @@ function Section({ title, list, children }: { title: string; list?: boolean; chi
 const RECENT = 8
 
 // 每个项目各取最近 8 个再合起来排。只在某个项目的 lastActive 变了时重拉，不跟着每 10 秒的刷新一起打一遍
+// 上次拿到的先摆着（lib/cache.ts，每台机器各一份）：打开首页、换机器时不用先看一遍骨架
 function useRecentSessions(projects: Project[], loaded: boolean) {
-  const [recent, setRecent] = useState<(SessionInfo & { project: string })[]>()
+  const [recent, setRecent] = useState(() => readLocal<(SessionInfo & { project: string })[]>('recent'))
   const key = projects
     .filter((p) => p.exists && p.sessions > 0)
     .map((p) => `${p.name}\n${p.lastActive}`)
@@ -271,7 +306,10 @@ function useRecentSessions(projects: Project[], loaded: boolean) {
     ).then((got) => {
       if (stale) return
       const all = got.flatMap((r) => (r.status === 'fulfilled' ? r.value : []))
-      setRecent(all.sort((a, b) => b.mtime - a.mtime).slice(0, RECENT))
+      const next = all.sort((a, b) => b.mtime - a.mtime).slice(0, RECENT)
+      setRecent(next)
+      // 一个都没问到（服务器连不上）不算数，别把缓存的冲成空的
+      if (got.some((r) => r.status === 'fulfilled') || !names.length) writeLocal('recent', next)
     })
     return () => {
       stale = true

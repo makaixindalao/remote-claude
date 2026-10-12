@@ -5,6 +5,7 @@ import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group'
+import { Glide } from '@/components/glide'
 import { Markdown } from '@/components/markdown'
 import { PageHeader } from '@/components/page-header'
 import { SettingsSection as Section } from '@/components/settings-section'
@@ -23,17 +24,22 @@ import {
   useAppearance,
   type FontKind,
 } from '@/lib/appearance'
+import { useData } from '@/hooks/use-data'
 import { isTouch } from '@/lib/format'
+import { HOST } from '@/lib/host'
 import { href, type SettingsTab } from '@/lib/route'
+import { swapTheme } from '@/lib/theme-transition'
 import { cn } from '@/lib/utils'
 import { ChatSettings } from '@/views/settings-chat'
 import { NotifySettings } from '@/views/settings-notify'
+import { QuickCommandSettings } from '@/views/settings-quick'
 import { RemoteControlSettings } from '@/views/settings-rc'
 import { TermSettings } from '@/views/settings-term'
 import { ReclaudeSettings } from '@/views/settings-reclaude'
 
 // 设置页分几页：外观（主题、字体、字号，只存在这个浏览器里，改了当场生效），
-// 对话（新对话的默认模型 / effort / 权限）、终端（闲置多久自动关）、通知、reclaude 和 Remote Control（VPS 上的，所有浏览器共用）
+// 对话（新对话的默认模型 / effort / 权限）、快捷命令（输入框上方那一排）、终端（闲置多久自动关）、通知、reclaude 和 Remote Control（存在机器上，所有浏览器共用）。
+// 存在机器上的那几页是现在看的那台机器的（lib/host.ts）；通知例外，哪台机器上的会话都由主机发，设置也只有主机那一份
 
 const SAMPLE = `字号和字体改了马上生效，**整个页面**都跟着变。The quick brown fox jumps over the lazy dog.
 
@@ -42,22 +48,35 @@ const SAMPLE = `字号和字体改了马上生效，**整个页面**都跟着变
 const total = items.reduce((sum, x) => sum + x.price, 0)
 \`\`\``
 
-const TABS: [SettingsTab, string, string][] = [
-  ['appearance', '外观', '只对这个浏览器生效'],
-  ['chat', '对话', 'VPS 上的设置，所有浏览器共用'],
-  ['term', '终端', 'VPS 上的设置，所有浏览器共用'],
-  ['notify', '通知', '推送到哪、通知哪些存在 VPS 上；这个浏览器收不收只管这个浏览器'],
-  ['reclaude', 'reclaude', 'VPS 上的设置，所有浏览器共用'],
-  ['rc', 'Remote Control', 'VPS 上的设置，所有浏览器共用'],
+// 第三项：这一页的设置存在哪。here = 现在看的这台机器上
+const TABS: [SettingsTab, string, 'browser' | 'here' | 'hub'][] = [
+  ['appearance', '外观', 'browser'],
+  ['chat', '对话', 'here'],
+  ['quick', '快捷命令', 'here'],
+  ['term', '终端', 'here'],
+  ['notify', '通知', 'hub'],
+  ['reclaude', 'reclaude', 'here'],
+  ['rc', 'Remote Control', 'here'],
 ]
 
 export function SettingsView({ tab }: { tab: SettingsTab }) {
+  const { name, machines } = useData()
+  const here = name || HOST || 'VPS'
+  const hub = machines.find((m) => m.host === '')?.name || 'VPS'
+  const where = {
+    browser: '只对这个浏览器生效',
+    here: `${here} 上的设置，所有浏览器共用`,
+    // 看着节点时说明白：通知不分机器，都是主机发的
+    hub: `推送到哪、通知哪些存在 ${hub} 上${HOST ? `（${here} 上的会话也由它发）` : ''}；这个浏览器收不收只管这个浏览器`,
+  }[TABS.find(([t]) => t === tab)?.[2] ?? 'browser']
   return (
     <>
-      <PageHeader title="设置" subtitle={TABS.find(([t]) => t === tab)?.[2]} />
+      <PageHeader title="设置" subtitle={where} />
       <div className="min-h-0 flex-1 overflow-y-auto">
-        <div className="mx-auto max-w-3xl space-y-8 p-4 md:p-6">
-          <nav className="inline-flex rounded-lg border p-0.5">
+        <div className="mx-auto max-w-3xl space-y-10 p-4 md:p-8">
+          <nav className="relative isolate flex max-w-full gap-0.5 overflow-x-auto rounded-xl border p-1 [scrollbar-width:none] sm:inline-flex">
+            {/* 选中的那一页底下垫的底，换页时滑过去 */}
+            <Glide selector='[aria-current="page"]' className="bg-muted" />
             {TABS.map(([t, label]) => (
               <Button
                 key={t}
@@ -65,7 +84,7 @@ export function SettingsView({ tab }: { tab: SettingsTab }) {
                 size="sm"
                 variant="ghost"
                 aria-current={tab === t ? 'page' : undefined}
-                className={cn('aria-[current=page]:bg-muted aria-[current=page]:text-foreground', tab !== t && 'text-muted-foreground')}
+                className={cn('px-3.5 aria-[current=page]:bg-muted aria-[current=page]:text-foreground', tab !== t && 'text-muted-foreground')}
               >
                 <a href={href.settings(t)}>{label}</a>
               </Button>
@@ -73,6 +92,8 @@ export function SettingsView({ tab }: { tab: SettingsTab }) {
           </nav>
           {tab === 'chat' ? (
             <ChatSettings />
+          ) : tab === 'quick' ? (
+            <QuickCommandSettings />
           ) : tab === 'term' ? (
             <TermSettings />
           ) : tab === 'notify' ? (
@@ -128,15 +149,16 @@ function ThemePicker() {
     ['dark', '深色', MoonIcon],
   ] as const
   return (
-    <div className="inline-flex rounded-lg border p-0.5">
+    <div className="relative isolate inline-flex gap-0.5 rounded-xl border p-1">
+      <Glide selector='[aria-pressed="true"]' className="bg-muted" />
       {options.map(([value, label, Icon]) => (
         <Button
           key={value}
           size="sm"
           variant="ghost"
           aria-pressed={theme === value}
-          className={cn('aria-pressed:bg-muted aria-pressed:text-foreground', theme !== value && 'text-muted-foreground')}
-          onClick={() => setTheme(value)}
+          className={cn('px-3.5 aria-pressed:bg-muted aria-pressed:text-foreground', theme !== value && 'text-muted-foreground')}
+          onClick={() => swapTheme(() => setTheme(value))}
         >
           <Icon /> {label}
         </Button>
@@ -148,13 +170,13 @@ function ThemePicker() {
 // 一块能点的选项：单选圈 + 名字 + 说明
 function Choice({ value, title, hint, style }: { value: string; title: ReactNode; hint: string; style?: CSSProperties }) {
   return (
-    <label className="flex cursor-pointer items-center gap-3 rounded-lg border px-3 py-2.5 transition-colors hover:bg-muted/50 has-data-[state=checked]:border-primary has-data-[state=checked]:bg-primary/5">
+    <label className="flex cursor-pointer items-center gap-3.5 rounded-xl border px-4 py-3 transition-colors hover:bg-muted/50 has-data-[state=checked]:border-primary has-data-[state=checked]:bg-primary/5">
       <RadioGroupItem value={value} />
       <div className="min-w-0">
         <div className="truncate text-sm" style={style}>
           {title}
         </div>
-        <div className="truncate text-xs text-muted-foreground">{hint}</div>
+        <div className="mt-0.5 truncate text-xs text-muted-foreground">{hint}</div>
       </div>
     </label>
   )
@@ -193,7 +215,7 @@ function CustomFont({ kind }: { kind: FontKind }) {
   }
 
   return (
-    <div className="space-y-2 rounded-lg border bg-muted/30 p-3">
+    <div className="space-y-2.5 rounded-xl border bg-muted/30 p-4">
       <div className="flex gap-2">
         <Input
           value={value}
@@ -227,7 +249,7 @@ function SizeSettings() {
   const touch = isTouch()
   const termSize = termFontSize(look, touch)
   return (
-    <div className="divide-y rounded-lg border">
+    <div className="divide-y rounded-xl border">
       <SizeRow
         label="正文字号"
         hint="界面上其余的字按同样比例放大缩小"
@@ -264,12 +286,12 @@ function SizeRow(props: {
 }) {
   const { label, hint, value, min, max, isDefault, onChange, onReset } = props
   return (
-    <div className="flex flex-wrap items-center gap-x-4 gap-y-2 px-3 py-2.5">
+    <div className="flex flex-wrap items-center gap-x-4 gap-y-2 px-4 py-3.5">
       <div className="min-w-0 flex-1">
         <div className="text-sm">{label}</div>
-        <div className="text-xs text-muted-foreground">{hint}</div>
+        <div className="mt-0.5 text-xs text-muted-foreground">{hint}</div>
       </div>
-      <div className="flex items-center gap-1">
+      <div className="flex items-center gap-1.5">
         {!isDefault && (
           <Button size="sm" variant="ghost" className="text-muted-foreground" onClick={onReset}>
             默认
@@ -291,13 +313,13 @@ function SizeRow(props: {
 function Preview() {
   const look = useAppearance()
   return (
-    <div className="space-y-3 rounded-xl border bg-background p-4">
+    <div className="space-y-3 rounded-xl border bg-background p-5">
       <div className="flex justify-end">
-        <div className="max-w-[85%] rounded-2xl rounded-br-md bg-muted px-3.5 py-2 text-sm">帮我把字体换成 JetBrains Mono，字号调大一点</div>
+        <div className="max-w-[85%] rounded-2xl rounded-br-md bg-muted px-4 py-2.5 text-sm">帮我把字体换成 JetBrains Mono，字号调大一点</div>
       </div>
       <Markdown text={SAMPLE} className="text-sm leading-relaxed" />
       <pre
-        className="overflow-x-auto rounded-lg bg-[#1f1e1d] px-3 py-2 text-[#ecebe6]"
+        className="overflow-x-auto rounded-lg bg-[#1f1e1d] px-4 py-3 text-[#ecebe6]"
         style={{ fontFamily: fontStack('mono', look), fontSize: termFontSize(look, isTouch()) }}
       >
         <span className="text-[#7ecf8a]">~/remote-claude</span> $ claude{'\n'}

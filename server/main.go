@@ -39,6 +39,13 @@ type Config struct {
 	TmuxBin     string
 	// 网页终端新建 tmux 会话时，是否像 scc 一样补 --dangerously-skip-permissions
 	TermSkipPermissions bool
+
+	// 多台机器（见 node.go）。Hub 空着 = 这台是主机，别的机器可以连上来；设了 = 这台是节点，连到那台上去
+	Name         string // 这台机器在页面上叫什么
+	NodeToken    string // 主机认节点的 token：主机上不设就自己生成一个存着，节点上不设就顺着 SSH 去主机上读
+	Hub          string // 主机的地址（经 SSH 时写的是从主机上看到的地址）
+	HubSSH       string // 经这台 SSH 主机连过去
+	HubTokenFile string // 主机上存 token 的文件（相对那边的家目录）
 }
 
 func main() {
@@ -56,9 +63,15 @@ func main() {
 	}
 
 	s := newServer(cfg)
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	if s.uplink != nil {
+		go s.uplink.run(ctx) // 这台是节点：连到主机上挂着
+	}
 	go s.ensureRC()           // Remote Control 开着就拉起来（VPS 重启后）
 	go s.watchTmux()          // 没开着页面也照样扫 tmux：认 CLI、发通知、关掉闲置的终端
 	go s.chats.watchDialogs() // 终端里等着的权限确认：到点自动同意
+	go s.chats.retryCatchUp() // 重启前后连接断了停下的对话：补上自动重试
 	srv := &http.Server{
 		Addr:              cfg.Listen,
 		Handler:           s.routes(),
@@ -67,8 +80,6 @@ func main() {
 	// 挂着等网页批准的 PermissionRequest hook 先回空，claude 在 TUI 里接着问，不然 Shutdown 要等它们
 	srv.RegisterOnShutdown(s.chats.releaseAll)
 
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
 	go func() {
 		<-ctx.Done()
 		log.Printf("收到退出信号")
@@ -77,7 +88,7 @@ func main() {
 		_ = srv.Shutdown(shutdownCtx)
 	}()
 
-	log.Printf("rcweb 监听 %s  root=%s  projects=%v", cfg.Listen, cfg.Root, cfg.Projects)
+	log.Printf("rcweb 监听 %s  root=%s  projects=%v  这台叫 %s", cfg.Listen, cfg.Root, cfg.Projects, cfg.Name)
 	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatal(err)
 	}
@@ -99,6 +110,15 @@ func loadConfig() (*Config, error) {
 		GrokBin:             env("RCWEB_GROK_BIN", "grok"),
 		TmuxBin:             env("RCWEB_TMUX_BIN", "tmux"),
 		TermSkipPermissions: env("RCWEB_TERM_SKIP_PERMISSIONS", "1") == "1",
+		Name:                machineName(os.Getenv("RCWEB_NAME")),
+		NodeToken:           os.Getenv("RCWEB_NODE_TOKEN"),
+		Hub:                 strings.TrimRight(os.Getenv("RCWEB_HUB"), "/"),
+		HubSSH:              os.Getenv("RCWEB_HUB_SSH"),
+		HubTokenFile:        env("RCWEB_HUB_TOKEN_FILE", ".local/state/rcweb/"+nodeTokenFile),
+	}
+	if cfg.Password == "" && cfg.Hub != "" {
+		// 节点可以不设密码：页面开的是主机，本机这个端口只留给 hooks 回调，谁也登录不了
+		cfg.Password = randHex(24)
 	}
 	if cfg.Password == "" {
 		return nil, errors.New("没有设置 RCWEB_PASSWORD（写在 .env 里，参考 .env.example）")

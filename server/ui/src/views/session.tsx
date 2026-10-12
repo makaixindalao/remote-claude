@@ -6,6 +6,7 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { LoadOlder } from '@/components/load-older'
 import { NotFound } from '@/components/not-found'
 import { PageHeader } from '@/components/page-header'
+import { PinContext, usePins } from '@/components/pin'
 import { useRenaming } from '@/components/title-input'
 import { SidePanel, useSidePanelOpen } from '@/components/side-panel'
 import { StartComposer } from '@/components/start-composer'
@@ -13,13 +14,14 @@ import { SubagentSource } from '@/lib/subagent-source'
 import { readBig, writeBig } from '@/lib/cache'
 import { StatusDot, statusLabel } from '@/components/state-dot'
 import { Transcript } from '@/components/transcript'
-import { ViewToggles } from '@/components/view-toggles'
+import { ViewMenuItems, ViewToggles } from '@/components/view-toggles'
 import { useData } from '@/hooks/use-data'
 import { useLoadOlder } from '@/hooks/use-load-older'
-import { agentLabel, agentOf } from '@/lib/agents'
+import { agentLabel, agentOf, hasChat } from '@/lib/agents'
 import { api, type Page, type SessionInfo } from '@/lib/api'
 import { timeAgo } from '@/lib/format'
-import { href, navigate, termName } from '@/lib/route'
+import { usePane } from '@/lib/panes'
+import { href, termName } from '@/lib/route'
 import { toolDetails } from '@/lib/tool-details'
 import { useView } from '@/lib/view'
 import { cn } from '@/lib/utils'
@@ -35,6 +37,7 @@ export function SessionView({ project, id, agent: agentParam }: { project: strin
   const { projects, archiveSession, deleteSession, renameSession } = useData()
   const renaming = useRenaming()
   const view = useView()
+  const pane = usePane() // 分着栏（lib/panes.ts）时这一页只是其中一栏
 
   const query = `project=${encodeURIComponent(project)}&agent=${agent}&id=${encodeURIComponent(id)}`
   const tools = useMemo(() => toolDetails(`/api/session/tools?${query}&`), [query])
@@ -83,6 +86,8 @@ export function SessionView({ project, id, agent: agentParam }: { project: strin
 
   // 会话记录一般是来接着干的，打开就落在最底下（只在刚打开时；往上翻加载的那几页不动）。
   // 先摆的是缓存：服务器的换上来时人还在底下，就再贴一次底
+  // 往上翻的时候，你发的那条话停在最上面（components/pin.tsx）
+  const pins = usePins(scrollRef)
   const landed = useRef(false)
   const atBottom = useRef(true)
   useLayoutEffect(() => {
@@ -117,27 +122,27 @@ export function SessionView({ project, id, agent: agentParam }: { project: strin
         }
       >
         {/* 会话还没拿到（或者不存在）时，页头不给任何针对它的操作。
-            正在 tmux 里跑、rcweb 认得的 claude 是网页对话，打开它；认不出的、codex / grok 只能接回终端；
-            没在跑的：claude 在底下的输入框里接着说（起一个网页对话），也能新开一个 tmux 续它 */}
-        {s?.tmux && s.status && agent === 'claude' ? (
+            正在 tmux 里跑、rcweb 认得的 claude / codex 是网页对话，打开它；认不出的、grok 只能接回终端；
+            没在跑的：claude / codex 在底下的输入框里接着说（起一个网页对话），也能新开一个 tmux 续它 */}
+        {s?.tmux && s.status && hasChat(agent) ? (
           <Button size="sm" asChild>
             <a href={href.chat(s.tmux)} aria-label="打开对话">
               <StatusDot status={s.status} plain />
-              <span className="hidden sm:inline">打开对话 · {statusLabel[s.status]}</span>
+              <span className="hidden @2xl/header:inline">打开对话 · {statusLabel[s.status]}</span>
             </a>
           </Button>
         ) : s?.tmux ? (
           <Button size="sm" asChild>
             <a href={href.term(s.tmux, { mode: 'attach' })} aria-label="接回终端">
               {s.status ? <StatusDot status={s.status} plain /> : <SquareTerminalIcon />}
-              <span className="hidden sm:inline">接回终端{s.status && ` · ${statusLabel[s.status]}`}</span>
+              <span className="hidden @2xl/header:inline">接回终端{s.status && ` · ${statusLabel[s.status]}`}</span>
             </a>
           </Button>
         ) : (
           s && (
-            <Button size="sm" variant={agent === 'claude' ? 'outline' : 'default'} asChild>
+            <Button size="sm" variant={hasChat(agent) ? 'outline' : 'default'} asChild>
               <a href={href.term(termName(project, id, agent), { project, mode: agent, resume: id })} aria-label="终端里继续">
-                <SquareTerminalIcon /> <span className="hidden sm:inline">终端里继续</span>
+                <SquareTerminalIcon /> <span className="hidden @2xl/header:inline">终端里继续</span>
               </a>
             </Button>
           )
@@ -150,11 +155,11 @@ export function SessionView({ project, id, agent: agentParam }: { project: strin
                 <EllipsisVerticalIcon />
               </Button>
             </DropdownMenuTrigger>
-            <DropdownMenuContent align="end" onCloseAutoFocus={renaming.onMenuClosed}>
+            <DropdownMenuContent align="end" className="max-sm:w-60" onCloseAutoFocus={renaming.onMenuClosed}>
               <DropdownMenuItem onClick={renaming.fromMenu}>
                 <PencilIcon /> 重命名
               </DropdownMenuItem>
-              {s.tmux && s.status && agent === 'claude' && (
+              {s.tmux && s.status && hasChat(agent) && (
                 <DropdownMenuItem asChild>
                   <a href={href.term(s.tmux, { mode: 'attach' })}>
                     <SquareTerminalIcon /> 接回终端
@@ -165,9 +170,10 @@ export function SessionView({ project, id, agent: agentParam }: { project: strin
                 {s.archived ? <ArchiveRestoreIcon /> : <ArchiveIcon />}
                 {s.archived ? '取消归档' : '归档'}
               </DropdownMenuItem>
-              <DropdownMenuItem variant="destructive" onClick={() => deleteSession(project, s).then((ok) => ok && navigate(href.project(project)))}>
+              <DropdownMenuItem variant="destructive" onClick={() => deleteSession(project, s).then((ok) => ok && pane.navigate(href.project(project)))}>
                 <Trash2Icon /> 删除
               </DropdownMenuItem>
+              <ViewMenuItems />
             </DropdownMenuContent>
           </DropdownMenu>
         )}
@@ -190,9 +196,9 @@ export function SessionView({ project, id, agent: agentParam }: { project: strin
         </NotFound>
       ) : (
         <div className="flex min-h-0 flex-1">
-          <div className={cn('flex min-w-0 flex-1 flex-col', panelOpen && 'max-md:hidden')}>
+          <div className={cn('flex min-w-0 flex-1 flex-col', panelOpen && (pane.compact ? 'hidden' : 'max-md:hidden'))}>
             {stale === 'offline' && (
-              <div className="shrink-0 border-b bg-amber-500/10 px-4 py-1.5 text-center text-xs text-amber-800 dark:text-amber-200">
+              <div className="shrink-0 border-b bg-amber-500/10 px-4 py-2 text-center text-xs text-amber-800 dark:text-amber-200">
                 连不上服务器，显示的是这个浏览器上次缓存的内容
               </div>
             )}
@@ -204,25 +210,27 @@ export function SessionView({ project, id, agent: agentParam }: { project: strin
               }}
               className="min-h-0 flex-1 overflow-y-auto"
             >
-              <div className="mx-auto flex max-w-3xl flex-col gap-3 px-4 py-5">
+              <div className="mx-auto flex max-w-3xl flex-col gap-3 px-4 py-6">
                 {!data && [0, 1, 2].map((i) => <Skeleton key={i} className="h-16 rounded-lg" />)}
                 {data && <LoadOlder more={data.more} loading={older.loading} truncated={data.truncated} onLoad={older.trigger} />}
                 {data && (
                   // 子代理的过程只有 claude 的会话有（subagents/agent-*.jsonl）
                   <SubagentSource.Provider value={agent === 'claude' ? `/api/session/agent?${query}&` : undefined}>
-                    <Transcript
-                      entries={data.entries}
-                      offset={data.start}
-                      tools={tools}
-                      cwd={s?.cwd}
-                      thinkingOpen={view.thinking}
-                      toolMode={view.tools}
-                    />
+                    <PinContext.Provider value={pins}>
+                      <Transcript
+                        entries={data.entries}
+                        offset={data.start}
+                        tools={tools}
+                        cwd={s?.cwd}
+                        thinkingOpen={view.thinking}
+                        toolMode={view.tools}
+                      />
+                    </PinContext.Provider>
                   </SubagentSource.Provider>
                 )}
               </div>
             </div>
-            {data && !s?.tmux && agent === 'claude' && <StartComposer project={project} sessionId={id} placeholder="接着这个会话说（/ 看命令）" />}
+            {data && !s?.tmux && hasChat(agent) && <StartComposer project={project} sessionId={id} agent={agent} placeholder="接着这个会话说（/ 看命令）" />}
           </div>
           {s && <SidePanel cwd={sessionCwd} project={project} />}
         </div>

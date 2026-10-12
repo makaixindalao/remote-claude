@@ -1,11 +1,12 @@
 import { useSyncExternalStore } from 'react'
-import { agentModes, agentOf, defaultMode, type Agent } from '@/lib/agents'
+import { agentModes, defaultMode, type Agent } from '@/lib/agents'
 import { api, type ChatChoice, type ChatPrefs } from '@/lib/api'
 import { readLocal, writeLocal } from '@/lib/cache'
+import { hostKey, onHostChange } from '@/lib/host'
 
 // 新对话用什么模型 / effort / 权限模式：设置页里的默认值（每一项都可以是「和上次一致」）+ 上次用的，按 CLI 各一份。
 // 都存在 VPS 上（/api/prefs，见 ../../prefs.go），手机和电脑是同一套；浏览器里另存一份上次用的，
-// 服务端那份还没到、或者以前只存在浏览器里时用。选哪个 CLI、哪个项目只记在这个浏览器里
+// 服务端那份还没到、或者以前只存在浏览器里时用。哪个项目只记在这个浏览器里；用哪个 CLI 不记，新对话每次都从 claude 开始
 
 export type Settings = { model: string; effort: string; mode: string }
 
@@ -18,6 +19,11 @@ type AllPrefs = Partial<Record<Agent, ChatPrefs>>
 let prefs: AllPrefs | undefined = readLocal<AllPrefs>('prefs')
 let loading: Promise<void> | undefined
 const subs = new Set<() => void>()
+// 换了机器：那一台的默认值是另一份，先换成它上次缓存的，用到时再问
+onHostChange(() => {
+  prefs = readLocal<AllPrefs>('prefs')
+  loading = undefined
+})
 const publish = (next: AllPrefs) => {
   prefs = next
   writeLocal('prefs', next)
@@ -54,7 +60,7 @@ export function useChatPrefs() {
 }
 
 // claude 沿用最早的键名，老浏览器里记的设置不丢
-const key = (agent: Agent) => (agent === 'claude' ? 'rcweb.settings' : `rcweb.settings.${agent}`)
+const key = (agent: Agent) => hostKey(agent === 'claude' ? 'rcweb.settings' : `rcweb.settings.${agent}`)
 
 function localLast(agent: Agent): Partial<Settings> {
   try {
@@ -98,25 +104,9 @@ export async function saveDefaults(agent: Agent, defaults: ChatChoice) {
   publish({ ...prefs, [agent]: saved })
 }
 
-export function loadAgent(): Agent {
-  try {
-    return agentOf(localStorage.getItem('rcweb.agent'))
-  } catch {
-    return 'claude'
-  }
-}
-
-export function saveAgent(a: Agent) {
-  try {
-    localStorage.setItem('rcweb.agent', a)
-  } catch {
-    /* 同上 */
-  }
-}
-
 export function loadProject() {
   try {
-    return localStorage.getItem('rcweb.project') ?? ''
+    return localStorage.getItem(hostKey('rcweb.project')) ?? ''
   } catch {
     return ''
   }
@@ -124,7 +114,7 @@ export function loadProject() {
 
 export function saveProject(p: string) {
   try {
-    localStorage.setItem('rcweb.project', p)
+    localStorage.setItem(hostKey('rcweb.project'), p)
   } catch {
     /* 同上 */
   }

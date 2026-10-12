@@ -26,8 +26,8 @@ import (
 //	grok   active_sessions.json 记着进程号 → 会话 ID；会话目录里 events.jsonl 是一轮的头尾、阶段（等模型 / 思考 /
 //	       回复 / 跑工具 / 等批准）和工具的起止，signals.json 有上下文用量，updates.jsonl 里有工具调用的标题
 //
-// 认出来以后和扫出来的 claude 一样记进 statusStore（状态、做完 / 等你 / 出错的通知、会话列表里标出正在跑的），
-// 只是没有网页对话，点进去是终端。
+// 认出来以后和扫出来的 claude 一样记进 statusStore（状态、做完 / 等你 / 出错的通知、会话列表里标出正在跑的）。
+// codex 还能当网页对话用（chat_codex.go）；grok 没有，点进去是终端。
 
 // AgentHealth：一个 CLI 现在健康不健康。Level 不是 ok 时 Notes 里一条一句写为什么
 type AgentHealth struct {
@@ -90,31 +90,6 @@ func doingOf(a agentState) string {
 	return "思考中"
 }
 
-// procStartMs：进程是什么时候起的（毫秒）。/proc/<pid>/stat 里是开机以来的 tick（USER_HZ 在 Linux 上是 100）
-func procStartMs(pid int) int64 {
-	ticks, err := strconv.ParseInt(procStart(pid), 10, 64)
-	if err != nil {
-		return 0
-	}
-	bootOnce.Do(func() {
-		data, _ := os.ReadFile("/proc/stat")
-		for _, line := range strings.Split(string(data), "\n") {
-			if v, ok := strings.CutPrefix(line, "btime "); ok {
-				bootTime, _ = strconv.ParseInt(strings.TrimSpace(v), 10, 64)
-			}
-		}
-	})
-	if bootTime == 0 {
-		return 0
-	}
-	return bootTime*1000 + ticks*10
-}
-
-var (
-	bootOnce sync.Once
-	bootTime int64
-)
-
 // tailLines：文件最后 limit 字节里的完整行。truncated = 前面还有没读的（第一行多半是从中间切开的，已经丢掉）
 func tailLines(path string, limit int64) (lines [][]byte, truncated bool) {
 	f, err := os.Open(path)
@@ -151,6 +126,8 @@ type codexLive struct {
 	calls   []codexCall // 发出去还没回来的工具调用，按先后
 
 	model, effort   string
+	mode            string // 权限预设（见 chat_codex.go 的 codexModeOf）
+	settingsAt      int64  // 上面三项是哪一刻的（毫秒）：和网页上刚切的比谁新
 	ctxUsed, ctxMax int
 	limit           float64
 	limitResets     int64
@@ -209,8 +186,9 @@ func parseCodexLive(lines [][]byte, truncated bool) codexLive {
 			continue
 		}
 		var l struct {
-			Type    string `json:"type"`
-			Payload struct {
+			Timestamp string `json:"timestamp"`
+			Type      string `json:"type"`
+			Payload   struct {
 				Type string `json:"type"`
 				// event_msg
 				LastMessage string `json:"last_agent_message"`
@@ -236,6 +214,16 @@ func parseCodexLive(lines [][]byte, truncated bool) codexLive {
 				// turn_context
 				Model  string `json:"model"`
 				Effort string `json:"effort"`
+				codexPermissions
+				Sandbox *struct {
+					Type string `json:"type"`
+				} `json:"sandbox_policy"`
+				// event_msg / thread_settings_applied：在 TUI 里切了模型、权限（不用等下一轮）
+				Settings *struct {
+					Model  string `json:"model"`
+					Effort string `json:"reasoning_effort"`
+					codexPermissions
+				} `json:"thread_settings"`
 			} `json:"payload"`
 		}
 		if json.Unmarshal(line, &l) != nil {
@@ -244,11 +232,22 @@ func parseCodexLive(lines [][]byte, truncated bool) codexLive {
 		p := &l.Payload
 		switch l.Type {
 		case "turn_context":
-			live.model, live.effort = p.Model, p.Effort
+			live.model, live.effort, live.settingsAt = p.Model, p.Effort, stampedAt("", l.Timestamp).t
+			sandbox := ""
+			if p.Sandbox != nil {
+				sandbox = p.Sandbox.Type
+			}
+			live.mode = p.codexPermissions.mode(sandbox)
 		case "event_msg":
 			switch p.Type {
+			case "thread_settings_applied":
+				if ts := p.Settings; ts != nil {
+					live.model, live.effort, live.settingsAt = ts.Model, ts.Effort, stampedAt("", l.Timestamp).t
+					live.mode = ts.codexPermissions.mode("")
+				}
 			case "task_started":
 				live.open, live.abort, live.errMsg, live.kind, live.calls, live.lastCmd = true, "", "", "thinking", nil, ""
+				live.lastMsg = "" // 这一轮要是被打断了，就没有「最后说的」，别拿上一轮的顶
 			case "task_complete":
 				live.open, live.lastMsg = false, p.LastMessage
 			case "turn_aborted":
@@ -358,10 +357,15 @@ func codexCallDesc(name string, args, input json.RawMessage, lastCmd *string) st
 func (l *codexLive) doing() (activity, doing string) {
 	if n := len(l.calls); n > 0 {
 		c := l.calls[n-1]
-		if n > 1 {
-			return "tool:" + c.name, fmt.Sprintf("%s（共 %d 个调用在跑）", c.desc, n)
+		// 对话页那一行写「正在运行 <这个>」：认得出命令的写命令（codex 的工具名就一个 exec，写出来没意思），其余写工具名
+		what := c.name
+		if cmd, ok := strings.CutPrefix(c.desc, "运行 "); ok {
+			what = oneLine(cmd, 60)
 		}
-		return "tool:" + c.name, c.desc
+		if n > 1 {
+			return "tool:" + what, fmt.Sprintf("%s（共 %d 个调用在跑）", c.desc, n)
+		}
+		return "tool:" + what, c.desc
 	}
 	if l.kind == "text" {
 		return "text", "正在回复"
@@ -369,35 +373,133 @@ func (l *codexLive) doing() (activity, doing string) {
 	return "thinking", "思考中"
 }
 
-// codexFileOf：窗格里这个 codex 进程对应哪份会话文件。claimed 是这一遍里别的窗格已经占了的
-func (s *Server) codexFileOf(pid int, claimed map[string]bool) (codexFile, bool) {
-	args := procArgs(pid)
+// codexPane：认一个窗格里的 codex 对应哪份会话文件时手上有的线索
+type codexPane struct {
+	pid   int
+	title string          // 窗格的标题：codex 把「线程名 | 目录名」设在上面
+	prev  string          // 上一遍给这个窗格认的会话 ID（还是同一个进程的话）
+	held  map[string]bool // 别的窗格现在认着的会话：不能抢
+}
+
+// codexFileOf：窗格里这个 codex 进程对应哪份会话文件。TUI 只是个客户端，进程和文件对不上号，按线索从硬到软地认：
+//
+//  1. 终端标题上的线程名在这个目录下只对得上一份 —— 就是它（在 TUI 里 /new、/resume 换了会话也跟得上）
+//  2. 上一遍认的那份、命令行上 resume <ID> 的那份：照旧。除非标题说现在是个还没起名的新线程（只剩目录名），
+//     那份是起了名的，而且新线程的文件已经有了 —— 在 TUI 里 /new 了
+//  3. 这个进程起来以后建的线程里最早的那个（同一个目录先后开两个，各认各的）
+//  4. 都对不上：同目录下、这个进程起来以后动过的、最近的那份（老办法）
+//
+// 会话文件要到说了第一句话才有，所以刚起的 codex 认不到是正常的。claimed 是这一遍里别的窗格已经占了的
+func (s *Server) codexFileOf(c codexPane, claimed map[string]bool) (codexFile, bool) {
+	args := procArgs(c.pid)
 	files := s.codexAll()
+	byID := map[string]codexFile{}
+	for _, f := range files {
+		byID[f.id] = f
+	}
+	free := func(f codexFile) bool { return f.path != "" && !claimed[f.path] && !c.held[f.id] }
+	var resumed codexFile
 	for i, a := range args {
 		if a == "resume" && i+1 < len(args) && sessionIDRe.MatchString(args[i+1]) {
-			for _, f := range files {
-				if f.id == strings.ToLower(args[i+1]) {
-					return f, true
-				}
-			}
+			resumed = byID[strings.ToLower(args[i+1])]
 		}
 	}
-	cwd, err := os.Readlink("/proc/" + strconv.Itoa(pid) + "/cwd")
-	started := procStartMs(pid)
+	known := []codexFile{byID[c.prev], resumed} // 手上已经有的两条线索，先上一遍认的
+	cwd, err := procCwd(c.pid)
+	started := procStartMs(c.pid)
 	if err != nil || started == 0 {
+		for _, k := range known {
+			if free(k) {
+				return k, true
+			}
+		}
 		return codexFile{}, false
 	}
 	origin := "codex-tui"
 	if slices.Contains(args, "exec") {
 		origin = "codex_exec"
 	}
-	var best codexFile
+	// 进程的工作目录是解开软链以后的（macOS 上 /tmp 其实是 /private/tmp），会话文件里记的不一定，两边解开再比
+	real := map[string]string{}
+	resolved := func(p string) string {
+		r, ok := real[p]
+		if !ok {
+			if r, _ = filepath.EvalSymlinks(p); r == "" {
+				r = p
+			}
+			real[p] = r
+		}
+		return r
+	}
+	var here []codexFile // 这个目录下、TUI 开的、没被别的窗格占着的
 	for _, f := range files {
-		if f.cwd == cwd && f.originator == origin && f.mtime >= started-5000 && !claimed[f.path] && f.mtime > best.mtime {
+		if f.originator == origin && free(f) && (f.cwd == cwd || resolved(f.cwd) == resolved(cwd)) {
+			here = append(here, f)
+		}
+	}
+	name, unnamed := codexPaneName(c.title, cwd)
+	if name != "" {
+		var named []codexFile
+		for _, f := range here {
+			if s.codexThreadName(f.id) == name {
+				named = append(named, f)
+			}
+		}
+		for _, k := range known {
+			if len(named) > 1 && slices.ContainsFunc(named, func(f codexFile) bool { return f.id == k.id }) {
+				return k, true
+			}
+		}
+		if len(named) > 0 {
+			return slices.MaxFunc(named, func(a, b codexFile) int { return cmp.Compare(a.mtime, b.mtime) }), true
+		}
+	}
+	// 标题只剩目录名 = 现在这个线程还没起名：这时候只看没起名的
+	fits := func(f codexFile) bool { return !unnamed || s.codexThreadName(f.id) == "" }
+	var fresh codexFile
+	for _, f := range here {
+		if f.created >= started-5000 && (fresh.path == "" || f.created < fresh.created) && fits(f) {
+			fresh = f
+		}
+	}
+	for _, k := range known {
+		if !free(k) {
+			continue
+		}
+		// 手上这份是起了名的，标题却说现在是个没起名的新线程，那个新线程的文件也有了：在 TUI 里 /new 了，跟过去。
+		// 光凭标题不换：它偶尔会短一下（刚续上、还没把线程读进来），那时候把认好的会话丢了，对话页会空一下
+		if !fits(k) && fresh.path != "" {
+			break
+		}
+		return k, true
+	}
+	if fresh.path != "" {
+		return fresh, true
+	}
+	var best codexFile
+	for _, f := range here {
+		if f.mtime >= started-5000 && f.mtime > best.mtime && fits(f) {
 			best = f
 		}
 	}
 	return best, best.path != ""
+}
+
+// codex 设的终端标题：干活时前面有个转圈的盲文点，等你处理时是「[ ! ] Action Required」，都不是名字的一部分
+var codexTitleMarkRe = regexp.MustCompile(`^(?:[\x{2800}-\x{28FF}]\s+|\[ ! \] Action Required \| )+`)
+
+// codexPaneName：标题里的线程名（「回复收到 | demo」→ 回复收到）。unnamed：标题只剩目录名 —— 现在这个线程还没起名
+// （刚开的、/new 出来的）。标题被 /title 改成了别的样子的，两样都认不出来
+func codexPaneName(title, cwd string) (name string, unnamed bool) {
+	title = codexTitleMarkRe.ReplaceAllString(strings.TrimSpace(title), "")
+	dir := filepath.Base(cwd)
+	if title == dir {
+		return "", true
+	}
+	if n, ok := strings.CutSuffix(title, " | "+dir); ok {
+		return strings.TrimSpace(n), false
+	}
+	return "", false
 }
 
 // 这一轮开着、终端上却没有「esc to interrupt」：多半是弹了个选择列表在等你（批准命令、选模型）
@@ -419,15 +521,28 @@ func codexChoice(pane string) string {
 	return ""
 }
 
-func (s *Server) probeCodex(pid int, t *TmuxSession, claimed map[string]bool) (agentProbe, bool) {
-	f, ok := s.codexFileOf(pid, claimed)
+// probeCodex：tmux 会话 t 里那个 codex（进程 pid）现在的样子。prev 是上一遍记的（没有就是零值）。
+// 认不到会话文件（还没说过话）也算认出来了：没有会话 ID，闲着
+func (s *Server) probeCodex(pid int, t *TmuxSession, prev agentState, claimed map[string]bool) agentProbe {
+	c := codexPane{pid: pid, title: t.paneTitle, held: s.status.codexHeld(t.Name)}
+	if normAgent(prev.Agent) == agentCodex && prev.Pid == pid {
+		c.prev = prev.SessionID
+	}
+	f, ok := s.codexFileOf(c, claimed)
 	if !ok {
-		return agentProbe{}, false
+		cwd, _ := procCwd(pid)
+		return agentProbe{scanInfo: scanInfo{Agent: agentCodex, Pid: pid, Cwd: cmp.Or(cwd, prev.Cwd), Status: "idle"}, Health: &AgentHealth{Level: "ok"}}
 	}
 	claimed[f.path] = true
+	return s.probeCodexFile(f, pid, t)
+}
+
+// probeCodexFile：已经知道是哪份会话文件了，读它的最后一截
+func (s *Server) probeCodexFile(f codexFile, pid int, t *TmuxSession) agentProbe {
 	live := readCodexLive(f.path)
 	p := agentProbe{Title: s.codexTitle(f.path), Health: &AgentHealth{Level: "ok"}}
-	p.scanInfo = scanInfo{Agent: agentCodex, Pid: pid, SessionID: f.id, Cwd: f.cwd}
+	p.scanInfo = scanInfo{Agent: agentCodex, Pid: pid, SessionID: f.id, Cwd: f.cwd, Transcript: f.path,
+		Model: live.model, Effort: live.effort, Mode: live.mode, SettingsAt: live.settingsAt}
 	h := p.Health
 	h.Model = strings.TrimSpace(live.model + " " + live.effort)
 	if live.ctxMax > 0 {
@@ -442,7 +557,7 @@ func (s *Server) probeCodex(pid int, t *TmuxSession, claimed map[string]bool) (a
 		p.Activity, p.Doing = live.doing()
 		if pane, err := s.capturePane(t.Name); err == nil && !strings.Contains(pane, "esc to interrupt") {
 			if q := codexChoice(pane); q != "" {
-				p.Status, p.Doing, p.Detail = "waiting", "", "在终端里等你处理："+q
+				p.Status, p.Doing, p.Detail = "waiting", "", q
 			}
 		}
 	case live.errMsg != "" || (live.abort != "" && live.abort != "interrupted"):
@@ -458,7 +573,7 @@ func (s *Server) probeCodex(pid int, t *TmuxSession, claimed map[string]bool) (a
 		h.note("warn", fmt.Sprintf("账号限额已经用了 %d%%", h.Limit))
 	}
 	p.finish(t)
-	return p, true
+	return p
 }
 
 // ---- grok ----

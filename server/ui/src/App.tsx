@@ -1,15 +1,20 @@
-import { lazy, Suspense, useEffect, useState } from 'react'
+import { Fragment, lazy, Suspense, useEffect, useState, type ReactNode } from 'react'
 import { ThemeProvider } from 'next-themes'
+import { toast } from 'sonner'
 import { SidebarInset, SidebarProvider } from '@/components/ui/sidebar'
 import { Toaster } from '@/components/ui/sonner'
 import { TooltipProvider } from '@/components/ui/tooltip'
 import { AppSidebar } from '@/components/app-sidebar'
+import { ConfirmHost } from '@/components/confirm'
 import { Login } from '@/components/login'
+import { OfflineView } from '@/components/machines'
+import { Panes } from '@/components/panes'
 import { StatusBar } from '@/components/status-bar'
-import { DataProvider } from '@/hooks/use-data'
+import { DataProvider, useData } from '@/hooks/use-data'
+import { BUILD_TOAST } from '@/lib/build'
 import { clearCache } from '@/lib/cache'
-import { closePanel } from '@/lib/file-panel'
-import { parseHash, useHash } from '@/lib/route'
+import { onHostChange, useHostScope } from '@/lib/host'
+import { parseHash } from '@/lib/route'
 import { ChatView } from '@/views/chat'
 import { HomeView } from '@/views/home'
 import { NewChatView } from '@/views/new-chat'
@@ -45,27 +50,44 @@ export default function App() {
       <TooltipProvider>
         {auth === 'out' && <Login onDone={() => setAuth('in')} />}
         {auth === 'in' && (
-          <DataProvider>
-            <SidebarProvider className="h-dvh min-h-0">
-              <AppSidebar onLogout={logout} />
-              <SidebarInset className="min-h-0 min-w-0 overflow-hidden">
-                <Routes />
-                <StatusBar />
-              </SidebarInset>
-            </SidebarProvider>
-          </DataProvider>
+          <SidebarProvider className="h-dvh min-h-0">
+            <HostScope>
+              <DataProvider>
+                <AppSidebar onLogout={logout} />
+                <SidebarInset className="min-h-0 min-w-0 overflow-hidden">
+                  <Panes render={renderRoute} />
+                  <StatusBar />
+                </SidebarInset>
+              </DataProvider>
+            </HostScope>
+          </SidebarProvider>
         )}
         <Toaster position="top-center" />
+        <ConfirmHost />
       </TooltipProvider>
     </ThemeProvider>
   )
 }
 
-function Routes() {
-  const hash = useHash()
+// 提示条不在 HostScope 里，换机器时还挂着：上一台留下的「撤销」到了这一台再点，撤的就是这一台上同名的东西了，收掉
+onHostChange(() => toast.getToasts().forEach((t) => t.id !== BUILD_TOAST && toast.dismiss(t.id)))
+
+// 和机器有关的页面都在这里面：换一台（lib/host.ts）就整个拆掉、按新的一台重建，里面记着的东西串不到另一台上去。
+// 留在外面的（登录、主题、侧栏开合）和看哪台无关，换的时候不动 —— 所以不用重新载入，页面不会白一下
+function HostScope({ children }: { children: ReactNode }) {
+  const host = useHostScope()
+  if (host === null) return null
+  return <Fragment key={host}>{children}</Fragment>
+}
+
+// 页面能分栏（components/panes.tsx）：每一栏各开各的地址，地址栏里写的是当前那一栏的。只有一栏时和不分栏一样
+const renderRoute = (hash: string) => <Routes hash={hash} />
+
+function Routes({ hash }: { hash: string }) {
   const route = parseHash(hash)
-  // 右侧打开的文件是按当前页面的工作目录解析的，换页面就收起来
-  useEffect(() => closePanel(), [hash])
+  const { offline } = useData()
+  // 看的是节点而它没连着；外观之类的设置不靠它，照常打开
+  if (offline && route.name !== 'settings') return <OfflineView />
   // key 保证换一个会话 / 对话 / 终端时整个视图重建，不串状态
   switch (route.name) {
     case 'new':

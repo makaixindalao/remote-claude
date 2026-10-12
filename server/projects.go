@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 // 项目 = Root 下的一个目录；它的 Claude 会话在 <ClaudeDir>/projects/<mangle(路径)>/*.jsonl，
@@ -45,6 +46,7 @@ type Project struct {
 	Sessions   int            `json:"sessions"` // 没归档的
 	Archived   int            `json:"archived"`
 	Agents     map[string]int `json:"agents"`     // 没归档的会话按 CLI 分：claude / codex / grok
+	Recent     int            `json:"recent"`     // 没归档的里面，近 7 天有过动静的（新对话页上的统计）
 	LastActive int64          `json:"lastActive"` // unix 毫秒
 	Discovered bool           `json:"discovered,omitempty"`
 	Hidden     bool           `json:"hidden,omitempty"` // 页面上隐藏了（见 handleProjectHide）
@@ -148,11 +150,15 @@ func ownedBy(cwd string, paths []string) string {
 }
 
 // projects：项目列表带统计（会话数、最近活动），给首页和侧栏
+// 「近 7 天」统计的窗口：会话文件最后一次写入落在这段时间里的算数
+const recentWindow = 7 * 24 * time.Hour
+
 func (s *Server) projects() []Project {
 	refs := s.projectList()
 	out := make([]Project, len(refs))
 	byPath := map[string]*Project{}
 	hidden := s.settings.get().HiddenProjects
+	since := time.Now().Add(-recentWindow).UnixMilli()
 	for i, r := range refs {
 		p := Project{Name: r.name, Path: r.path, Discovered: r.discovered, Agents: map[string]int{}}
 		p.Hidden = slices.Contains(hidden, r.name)
@@ -170,8 +176,12 @@ func (s *Server) projects() []Project {
 				}
 				p.Sessions++
 				p.Agents[agentClaude]++
-				if fi, err := e.Info(); err == nil && fi.ModTime().UnixMilli() > p.LastActive {
-					p.LastActive = fi.ModTime().UnixMilli()
+				if fi, err := e.Info(); err == nil {
+					mtime := fi.ModTime().UnixMilli()
+					p.LastActive = max(p.LastActive, mtime)
+					if mtime >= since {
+						p.Recent++
+					}
 				}
 			}
 		}
@@ -189,6 +199,9 @@ func (s *Server) projects() []Project {
 			p.Sessions++
 			p.Agents[agent]++
 			p.LastActive = max(p.LastActive, mtime)
+			if mtime >= since {
+				p.Recent++
+			}
 		}
 	}
 	for _, f := range s.codexAll() {
@@ -447,11 +460,17 @@ func readEntries(path string, limit int) ([]Entry, bool, error) {
 	}
 	defer f.Close()
 	var out []Entry
+	fk := forks{} // 回退过的：只留现在这条分支（见 rewind.go）
 	err = eachLine(f, 32<<20, func(line []byte) bool {
 		var r record
 		if json.Unmarshal(line, &r) == nil {
+			if k := fk.at(&r); k >= 0 {
+				out = out[:min(k, len(out))]
+				fk.cut(k)
+			}
 			if e := entryFromRecord(&r); e != nil {
 				out = append(out, *e)
+				fk.note(&r, len(out)-1)
 			}
 		}
 		return true
@@ -513,7 +532,7 @@ func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request) {
 	}
 	// filter=active（默认）/ archived / all
 	all := s.listSessions(path)
-	list := all[:0:0]
+	list := make([]SessionInfo, 0, len(all)) // 从来没有会话的项目也回 []，不回 null
 	for _, x := range all {
 		switch r.URL.Query().Get("filter") {
 		case "all":

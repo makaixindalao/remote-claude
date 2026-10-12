@@ -1,6 +1,8 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { ArrowDownIcon, EllipsisVerticalIcon, Loader2Icon, PencilIcon, SquareIcon, SquareTerminalIcon, Trash2Icon, TriangleAlertIcon, XIcon } from 'lucide-react'
+import { ArchiveIcon, ArrowDownIcon, EllipsisVerticalIcon, Loader2Icon, PencilIcon, SquareIcon, SquareTerminalIcon, Trash2Icon, TriangleAlertIcon, Undo2Icon, XIcon } from 'lucide-react'
+import { toast } from 'sonner'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
+import { AutoRetry } from '@/components/auto-retry'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
@@ -10,32 +12,41 @@ import { NotFound } from '@/components/not-found'
 import { PageHeader } from '@/components/page-header'
 import { useRenaming } from '@/components/title-input'
 import { PermissionCard } from '@/components/permission-card'
+import { PinContext, usePins } from '@/components/pin'
 import { TerminalDialogCard } from '@/components/terminal-dialog'
 import { QueuedMessages } from '@/components/queued'
+import { RewindCard, RewindContext, RewindListCard, RewindPicker, type RewindActions } from '@/components/rewind'
 import { Spark } from '@/components/spark'
 import { StatusDot, statusLabel, useBeat } from '@/components/state-dot'
+import { StreamText } from '@/components/stream-text'
 import { AgentsPanel } from '@/components/subagents'
 import { SidePanel, useSidePanelOpen } from '@/components/side-panel'
 import { Transcript } from '@/components/transcript'
-import { ViewToggles } from '@/components/view-toggles'
+import { ViewMenuItems, ViewToggles } from '@/components/view-toggles'
 import { useChat } from '@/hooks/use-chat'
 import { useLoadOlder } from '@/hooks/use-load-older'
-import { useData } from '@/hooks/use-data'
+import { useData, type CloseHow } from '@/hooks/use-data'
 import { useHistory } from '@/hooks/use-history'
 import { agentLabel, agentOf, defaultMode } from '@/lib/agents'
 import type { Entry } from '@/lib/api'
+import { splitAttachments } from '@/lib/attachments'
 import { modelName } from '@/lib/models'
 import { agentColor, statusText } from '@/lib/palette'
 import { SubagentSource } from '@/lib/subagent-source'
 import { rememberSettings, type Settings } from '@/lib/prefs'
-import { href, navigate } from '@/lib/route'
+import { rewindTargets } from '@/lib/rewind'
+import { usePane } from '@/lib/panes'
+import { href } from '@/lib/route'
 import { useView } from '@/lib/view'
 import { cn } from '@/lib/utils'
 
-// 网页对话：tmux 里的 claude（见 ../../chat.go）。id 就是 tmux 会话名，右上角「终端」切到同一个 TUI
+// 网页对话：tmux 里的 claude / codex（见 ../../chat.go、../../chat_codex.go）。id 就是 tmux 会话名，右上角「终端」切到同一个 TUI
 export function ChatView({ id }: { id: string }) {
   const chat = useChat(id)
   const { refresh, closeChat, renameSession } = useData()
+  // 分着栏（lib/panes.ts）的时候这一页只是其中一栏：跳转跳自己这一栏，挂在整个页面上的按键只在自己是当前栏时管
+  const pane = usePane()
+  const navigate = pane.navigate
   const renaming = useRenaming()
   const { info, entries, pending, live, conn, result } = chat
   const agent = agentOf(info?.agent)
@@ -63,11 +74,12 @@ export function ChatView({ id }: { id: string }) {
     return () => document.removeEventListener('visibilitychange', mark)
   }, [status, seen])
 
-  // 人在底部时跟着新内容往下滚；往上翻看历史时不打扰
+  // 人在底部时跟着新内容往下滚；往上翻看历史时不打扰。出错 / 等着自动重试的那一条也算新内容：它比记录先到，
+  // 等下面的 ResizeObserver 来贴就晚了 —— 中间插进一个滚动事件，会把它多出来的这一截当成「人往上翻了」
   useLayoutEffect(() => {
     const el = scrollRef.current
     if (el && stick.current) el.scrollTop = el.scrollHeight
-  }, [entries, live, pending, result])
+  }, [entries, live, pending, result, info?.status, info?.retry?.attempt, info?.retry?.at])
 
   // 代码高亮、图片、mermaid 这些是渲染完才撑高的，上面那个跟不到：内容区一变高就再贴一次底
   const contentRef = useRef<HTMLDivElement>(null)
@@ -89,9 +101,21 @@ export function ChatView({ id }: { id: string }) {
     const el = scrollRef.current
     if (!el) return
     const bottom = el.scrollHeight - el.scrollTop - el.clientHeight < 80
+    if (bottom && jumping.current) return
     stick.current = bottom
     setAtBottom(bottom)
   }
+  // 你发的那条话吸顶，点它往回跳（components/pin.tsx）。平滑滚动的头几帧离底部还不到 80px，
+  // 这时候不能还算「人在底部」，不然新来的内容又把它拉回去；跳得很近、一直没离开底部的，一秒后照常算
+  const jumping = useRef(0)
+  const pins = usePins(scrollRef, () => {
+    stick.current = false
+    clearTimeout(jumping.current)
+    jumping.current = window.setTimeout(() => {
+      jumping.current = 0
+      onScroll()
+    }, 1000)
+  })
   const toBottom = () => {
     const el = scrollRef.current
     if (el) el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' })
@@ -102,11 +126,69 @@ export function ChatView({ id }: { id: string }) {
   // 网页上有卡片时 TUI 可能也同时弹着同一个框，在这里答了它那边也就关了，不用提
   // 终端里那个框认得出来（选择列表）的话直接显示成卡片，在这里就能选；认不出来的才提示去终端
   const dialog = pending.length === 0 ? chat.dialog : undefined
-  // 还没连上时摆的是浏览器里缓存的上次的样子，终端里现在有没有框、认不认得出来都还不知道，先不下结论
-  const inTerminal = conn === 'open' && pending.length === 0 && !dialog && (info?.status === 'waiting' || !!info?.dialog)
+  // 还没连上时摆的是浏览器里缓存的上次的样子，终端里现在有没有框、认不认得出来都还不知道，先不下结论。
+  // 连着成立一会儿才说：请求刚来时 claude 先报「等你回答」、卡片随后才到，中间那一下不算
+  const inTerminal = useSteady(conn === 'open' && pending.length === 0 && !dialog && (info?.status === 'waiting' || !!info?.dialog), 600)
 
-  // 结束：关掉 tmux 里的 claude，会话记录还在；remove 是删除：记录也挪进回收站
-  const close = (remove = false) => closeChat({ name: id, title: info?.title, agent }, remove)
+  // 回退（components/rewind.tsx）：消息下面的「回退」、页头的「回退」/ 连按两下 Esc 打开的面板，都是请服务器在终端里
+  // 选中那条，终端里的确认框作为 dialog（kind=rewind）推过来。只有 claude 有；在跑、在等你处理别的时候不行
+  const targets = useMemo(() => (agent === 'claude' ? rewindTargets(entries, chat.start) : []), [agent, entries, chat.start])
+  const [picking, setPicking] = useState(false)
+  const [finding, setFinding] = useState<number>() // 点了哪条、服务器正在终端里找
+  const canRewind = agent === 'claude' && conn === 'open' && !running && pending.length === 0 && !dialog && !inTerminal
+  const startRewind = (ei: number) => {
+    if (canRewind && finding === undefined && chat.rewind(ei)) setFinding(ei)
+  }
+  // 确认框来了 / 服务器报错了 / 等太久：放开
+  useEffect(() => {
+    if (dialog?.kind !== 'rewind') return
+    setFinding(undefined)
+    setPicking(false)
+  }, [dialog?.kind, dialog?.id])
+  useEffect(() => setFinding(undefined), [chat.errors])
+  useEffect(() => {
+    if (finding === undefined) return
+    const t = setTimeout(() => setFinding(undefined), 20_000)
+    return () => clearTimeout(t)
+  }, [finding])
+  useEffect(() => {
+    if (!canRewind && finding === undefined) setPicking(false)
+  }, [canRewind, finding])
+  const rewindCtx = useMemo<RewindActions>(
+    () => ({ targets: new Set(targets.map((t) => t.ei)), busy: finding, disabled: !canRewind, start: startRewind }),
+    [targets, finding, canRewind],
+  )
+  // 和终端里一样：输入框空着时连按两下 Esc 打开回退面板。别的输入框、菜单、弹窗、终端里的 Esc 归它们自己
+  useEffect(() => {
+    if (!canRewind || picking) return
+    let last = 0
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.defaultPrevented || e.isComposing || e.repeat || !pane.active()) return
+      const t = e.target as HTMLElement | null
+      if (t?.closest('input, select, [contenteditable], [role=dialog], [role=menu], [role=listbox], .xterm') || (t instanceof HTMLTextAreaElement && t.value)) {
+        last = 0
+        return
+      }
+      if (Date.now() - last < 700) {
+        last = 0
+        setPicking(true)
+      } else last = Date.now()
+    }
+    document.addEventListener('keydown', onKey)
+    return () => document.removeEventListener('keydown', onKey)
+  }, [canRewind, picking])
+  // 恢复了对话：那条消息放回输入框（终端输入框里的服务器已经清掉了）。附件没法原样放回去
+  const [fill, setFill] = useState<{ text: string; seq: number }>()
+  useEffect(() => {
+    const r = chat.rewound
+    if (!r) return
+    const att = splitAttachments(r.text)
+    setFill({ text: att ? att.text : r.text, seq: r.seq })
+    toast.info(att?.files.length ? '回退好了，那条消息放回了输入框；附件没跟着回来，要的话重新加上' : '回退好了，那条消息放回了输入框，改一改可以再发')
+  }, [chat.rewound?.seq])
+
+  // 结束：关掉 tmux 里的 claude，会话记录还在；archive 再把记录归档，delete 再把记录挪进回收站
+  const close = (how?: CloseHow) => closeChat({ name: id, title: info?.title, agent, status: running ? 'running' : info?.status }, how)
 
   // 同一个 tmux 会话、同一个 TUI，直接切过去；那边能用所有交互命令
   const toTerminal = () => navigate(href.term(id, { mode: 'attach' }))
@@ -160,10 +242,14 @@ export function ChatView({ id }: { id: string }) {
       ? pending[0].tool === 'AskUserQuestion'
         ? `${who} 有问题想问你`
         : `${who} 等你批准：${pending[0].tool}`
-      : inTerminal || dialog
+      : dialog?.kind === 'rewind'
+        ? '回退：选恢复对话、恢复代码，还是压缩'
+        : inTerminal || dialog
         ? `${who} 在终端里等你处理`
         : conn === 'retrying'
         ? '连接断了，正在重连'
+        : info?.status === 'error' && info.retry
+        ? `${who} 回复到一半连接断了，会自动重试`
         : result?.ok
           ? `${who} 这一轮做完了`
           : ''
@@ -178,7 +264,7 @@ export function ChatView({ id }: { id: string }) {
       >
         {info && (
           <>
-            <Badge variant="outline" className={cn('hidden gap-1 sm:inline-flex', statusText[info.status])}>
+            <Badge variant="outline" className={cn('hidden gap-1 @2xl/header:inline-flex', statusText[info.status])}>
               <StatusDot status={info.status} agent={agent} />
               {statusLabel[info.status]}
             </Badge>
@@ -186,22 +272,40 @@ export function ChatView({ id }: { id: string }) {
             {conn === 'connecting' && (
               <span className="flex items-center gap-1 text-xs text-muted-foreground" role="status">
                 <Loader2Icon className="size-3 animate-spin" />
-                <span className="hidden sm:inline">同步中</span>
+                <span className="hidden @2xl/header:inline">同步中</span>
               </span>
             )}
             {/* 手机上放不下徽标，至少留个点 */}
-            <span className="sm:hidden" role="img" aria-label={statusLabel[info.status]}>
+            <span className="@2xl/header:hidden" role="img" aria-label={statusLabel[info.status]}>
               <StatusDot status={info.status} agent={agent} />
             </span>
           </>
         )}
-        {running && (
-          <Button variant="outline" size="sm" onClick={chat.interrupt}>
+        {running ? (
+          <Button variant="outline" size="sm" onClick={chat.interrupt} aria-keyshortcuts="Escape" title="中断（Esc）">
             <SquareIcon /> 中断
           </Button>
+        ) : (
+          agent === 'claude' &&
+          info && (
+            // 没在跑的时候同一个位置是「回退」：终端里的 Esc Esc
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => setPicking((p) => !p)}
+              disabled={!canRewind && !picking}
+              aria-expanded={picking}
+              aria-label="回退到之前的某条消息"
+              title="回退到之前的某条消息（终端里的 Esc Esc；输入框空着时连按两下 Esc）"
+              className={cn(picking && 'text-(--rc-rewind)')}
+            >
+              <Undo2Icon /> <span className="hidden @2xl/header:inline">回退</span>
+            </Button>
+          )
         )}
-        <Button variant="outline" size="sm" onClick={toTerminal} aria-label="切到终端" title="切到网页终端：同一个 TUI">
-          <SquareTerminalIcon /> <span className="hidden sm:inline">终端</span>
+        {/* 分栏里窄的那一栏先让出这个：右边「⋮」里也有 */}
+        <Button variant="outline" size="sm" onClick={toTerminal} aria-label="切到终端" title="切到网页终端：同一个 TUI" className={cn(pane.compact && 'hidden @md/header:inline-flex')}>
+          <SquareTerminalIcon /> <span className="hidden @2xl/header:inline">终端</span>
         </Button>
         <ViewToggles />
         <DropdownMenu>
@@ -210,7 +314,7 @@ export function ChatView({ id }: { id: string }) {
               <EllipsisVerticalIcon />
             </Button>
           </DropdownMenuTrigger>
-          <DropdownMenuContent align="end" onCloseAutoFocus={renaming.onMenuClosed}>
+          <DropdownMenuContent align="end" className="max-sm:w-60" onCloseAutoFocus={renaming.onMenuClosed}>
             {info?.sessionId && (
               <DropdownMenuItem onClick={renaming.fromMenu}>
                 <PencilIcon /> 重命名
@@ -227,19 +331,25 @@ export function ChatView({ id }: { id: string }) {
             <DropdownMenuItem onClick={() => close().then((ok) => ok && navigate(href.home()))}>
               <XIcon /> 结束对话
             </DropdownMenuItem>
-            <DropdownMenuItem variant="destructive" onClick={() => close(true).then((ok) => ok && navigate(href.home()))}>
+            {info?.sessionId && (
+              <DropdownMenuItem onClick={() => close('archive').then((ok) => ok && navigate(href.home()))}>
+                <ArchiveIcon /> 归档对话
+              </DropdownMenuItem>
+            )}
+            <DropdownMenuItem variant="destructive" onClick={() => close('delete').then((ok) => ok && navigate(href.home()))}>
               <Trash2Icon /> 删除对话
             </DropdownMenuItem>
+            <ViewMenuItems />
           </DropdownMenuContent>
         </DropdownMenu>
       </PageHeader>
 
       <div className="flex min-h-0 flex-1">
-        {/* 手机上终端面板占满屏，对话先藏起来 */}
-        <div className={cn('flex min-w-0 flex-1 flex-col', panelOpen && 'max-md:hidden')}>
+        {/* 手机上（和分栏里窄的那一栏）终端面板占满，对话先藏起来 */}
+        <div className={cn('flex min-w-0 flex-1 flex-col', panelOpen && (pane.compact ? 'hidden' : 'max-md:hidden'))}>
           <div className="relative min-h-0 flex-1">
             <div ref={scrollRef} onScroll={onScroll} className="h-full overflow-y-auto">
-              <div ref={contentRef} className="mx-auto flex max-w-3xl flex-col gap-3 px-4 py-5">
+              <div ref={contentRef} className="mx-auto flex max-w-3xl flex-col gap-3 px-4 py-6">
                 {conn === 'connecting' && !info && <p className="text-center text-sm text-muted-foreground">连接中…</p>}
                 <LoadOlder more={chat.more} loading={older.loading} onLoad={older.trigger} />
                 {info && entries.length === 0 && (
@@ -248,22 +358,27 @@ export function ChatView({ id }: { id: string }) {
                     <p className="mt-1">发条消息开始吧</p>
                   </div>
                 )}
-                <SubagentSource.Provider value={`/api/chats/${encodeURIComponent(id)}/agent?`}>
-                  <Transcript
-                    entries={entries}
-                    offset={chat.start}
-                    tools={chat.tools}
-                    cwd={info?.cwd}
-                    live={running}
-                    animateFrom={chat.baseline}
-                    thinkingOpen={view.thinking}
-                    toolMode={view.tools}
-                  />
+                {/* 子代理自己的过程只有 claude 记了（subagents/agent-*.jsonl） */}
+                <SubagentSource.Provider value={agent === 'claude' ? `/api/chats/${encodeURIComponent(id)}/agent?` : undefined}>
+                  <RewindContext.Provider value={rewindCtx}>
+                    <PinContext.Provider value={pins}>
+                      <Transcript
+                        entries={entries}
+                        offset={chat.start}
+                        tools={chat.tools}
+                        cwd={info?.cwd}
+                        live={running}
+                        animateFrom={chat.baseline}
+                        thinkingOpen={view.thinking}
+                        toolMode={view.tools}
+                      />
+                    </PinContext.Provider>
+                  </RewindContext.Provider>
                   <AgentsPanel agents={chat.agents} cwd={info?.cwd} />
                 </SubagentSource.Provider>
                 {live && (
                   <div className="animate-in text-sm leading-relaxed whitespace-pre-wrap duration-300 fade-in">
-                    {live}
+                    <StreamText text={live} />
                     <span className="ml-0.5 inline-block h-4 w-1.5 animate-pulse rounded-[1px] bg-primary align-text-bottom" />
                   </div>
                 )}
@@ -274,30 +389,43 @@ export function ChatView({ id }: { id: string }) {
                     完成 · {(result.durationMs / 1000).toFixed(1)}s{result.cost > 0 && ` · $${result.cost.toFixed(4)}`}
                   </p>
                 )}
-                {info?.status === 'error' && !running && (
-                  <Alert variant="destructive">
-                    <TriangleAlertIcon />
-                    <AlertTitle>这一轮出错停下了</AlertTitle>
-                    {info.detail && <AlertDescription className="break-words">{info.detail}</AlertDescription>}
-                  </Alert>
-                )}
+                {info?.status === 'error' &&
+                  !running &&
+                  (info.retry ? (
+                    <AutoRetry key={info.retry.attempt} retry={info.retry} skew={chat.skew} onNow={chat.retryNow} onCancel={chat.retryCancel} />
+                  ) : (
+                    <Alert variant="destructive">
+                      <TriangleAlertIcon />
+                      <AlertTitle>这一轮出错停下了</AlertTitle>
+                      {info.detail && <AlertDescription className="break-words">{info.detail}</AlertDescription>}
+                    </Alert>
+                  ))}
               </div>
             </div>
-            {!atBottom && (
-              <Button size="icon-sm" variant="secondary" className="absolute right-4 bottom-3 rounded-full shadow" onClick={toBottom}>
-                <ArrowDownIcon />
-              </Button>
-            )}
+            {/* 一直挂着，离开底部才显出来：出现、收回去都有个过渡，不是一下子冒出来 */}
+            <Button
+              size="icon-sm"
+              variant="secondary"
+              aria-label="回到最下面"
+              inert={atBottom}
+              className={cn(
+                'absolute right-4 bottom-4 rounded-full shadow transition-[color,background-color,opacity,scale,translate] ease-out-expo',
+                atBottom && 'translate-y-2 scale-90 opacity-0',
+              )}
+              onClick={toBottom}
+            >
+              <ArrowDownIcon />
+            </Button>
           </div>
 
           {conn === 'retrying' && (
-            <div className="flex items-center justify-center gap-2 border-t bg-amber-500/10 py-1.5 text-xs text-amber-700 dark:text-amber-300">
+            <div className="flex animate-in items-center justify-center gap-2 border-t bg-amber-500/10 px-4 py-2 text-xs text-amber-700 duration-300 fade-in-0 dark:text-amber-300">
               <Loader2Icon className="size-3.5 animate-spin" /> 连接断了，正在重连（{who} 在服务器上照常跑）
             </div>
           )}
 
           {inTerminal && (
-            <div className="flex shrink-0 flex-wrap items-center justify-center gap-x-3 gap-y-1.5 border-t bg-amber-500/10 px-4 py-2 text-sm text-amber-800 dark:text-amber-200">
+            <div className="flex shrink-0 animate-in flex-wrap items-center justify-center gap-x-3 gap-y-1.5 border-t bg-amber-500/10 px-4 py-3 text-sm text-amber-800 duration-300 fade-in-0 dark:text-amber-200">
               <span className="min-w-0 text-center">
                 {who} 在终端里等你处理{info?.detail ? `：${info.detail}` : '（权限确认、提问或者选择列表）'}
               </span>
@@ -307,17 +435,40 @@ export function ChatView({ id }: { id: string }) {
             </div>
           )}
 
+          {/* 下面三块（回退面板、终端里的框、等你批准的卡片）不写 shrink-0：上下分栏里矮的那一栏放不下时自己缩、里面滚，
+              不然会把卡片上的按钮和底下的输入框顶到栏外面去 */}
+          {picking && !dialog && (
+            <div className="max-h-[70dvh] min-h-24 overflow-y-auto border-t bg-muted/30 px-3 py-4 md:px-5">
+              <div className="mx-auto max-w-3xl animate-in duration-300 ease-out-expo fade-in-0 slide-in-from-bottom-2">
+                <RewindPicker targets={targets} busy={finding} onPick={startRewind} onClose={() => setPicking(false)} />
+              </div>
+            </div>
+          )}
+
           {dialog && (
-            <div className="max-h-[70dvh] shrink-0 overflow-y-auto border-t bg-muted/30 px-4 py-3">
-              <div className="mx-auto max-w-3xl">
-                <TerminalDialogCard key={dialog.id} dialog={dialog} skew={chat.skew} agent={agent} onChoose={chat.chooseDialog} onHold={chat.hold} onTerminal={toTerminal} />
+            <div className="max-h-[70dvh] min-h-24 overflow-y-auto border-t bg-muted/30 px-3 py-4 md:px-5">
+              <div className="mx-auto max-w-3xl animate-in duration-300 ease-out-expo fade-in-0 slide-in-from-bottom-2">
+                {dialog.kind === 'rewind' ? (
+                  <RewindCard
+                    key={dialog.id}
+                    dialog={dialog}
+                    target={targets.find((t) => t.ei === dialog.index)}
+                    onChoose={chat.chooseDialog}
+                    onCancel={chat.rewindCancel}
+                    onTerminal={toTerminal}
+                  />
+                ) : dialog.kind === 'rewind-list' ? (
+                  <RewindListCard onCancel={chat.rewindCancel} onTerminal={toTerminal} />
+                ) : (
+                  <TerminalDialogCard key={dialog.id} dialog={dialog} skew={chat.skew} agent={agent} onChoose={chat.chooseDialog} onHold={chat.hold} onTerminal={toTerminal} />
+                )}
               </div>
             </div>
           )}
 
           {pending.length > 0 && (
-            <div className="max-h-[60dvh] shrink-0 space-y-2 overflow-y-auto border-t bg-muted/30 px-4 py-3">
-              <div className="mx-auto max-w-3xl space-y-2">
+            <div className="max-h-[60dvh] min-h-24 space-y-2 overflow-y-auto border-t bg-muted/30 px-3 py-4 md:px-5">
+              <div className="mx-auto max-w-3xl space-y-2 animate-in duration-300 ease-out-expo fade-in-0 slide-in-from-bottom-2">
                 {pending.map((p, i) => (
                   <PermissionCard key={p.id} req={p} onAnswer={chat.answer} agent={agent} autoFocus={i === 0} skew={chat.skew} onHold={chat.hold} />
                 ))}
@@ -334,13 +485,15 @@ export function ChatView({ id }: { id: string }) {
             webCommands={webCommands}
             // 有请求等你处理时先别让发消息：桌面上输入框有焦点，一按回车就误发了（TUI 里这时也打不了字）
             disabled={conn !== 'open' || pending.length > 0 || inTerminal || !!dialog}
-            // 运行中不另写提示：输入框照常能发（发的会先排队），占位字留给 Claude 的建议
+            // 运行中不另写提示：输入框照常能发（claude 先排队，codex 当场插进这一轮），占位字留给 Claude 的建议
             placeholder={pending.length > 0 || dialog ? '先处理上面的请求' : inTerminal ? '先到终端里处理掉那个对话框' : undefined}
             running={running}
             onSend={chat.sendText}
             onInterrupt={chat.interrupt}
             suggestion={chat.suggestion}
             history={history}
+            draftKey={`chat:${id}`}
+            fill={fill}
             autoFocus
           />
         </div>
@@ -398,4 +551,15 @@ function turnStart(entries: Entry[]) {
     const e = entries[i]
     if (e.role === 'user' && !e.mid && e.ts && e.blocks.some((b) => b.t === 'text')) return Date.parse(e.ts) || undefined
   }
+}
+
+// 一个条件连着成立了 ms 毫秒才算数，不成立了马上不算：只成立一下子的不值得摆出来（摆了就是一闪）
+function useSteady(on: boolean, ms: number) {
+  const [steady, setSteady] = useState(false)
+  useEffect(() => {
+    if (!on) return setSteady(false)
+    const t = setTimeout(() => setSteady(true), ms)
+    return () => clearTimeout(t)
+  }, [on, ms])
+  return on && steady
 }

@@ -63,6 +63,15 @@
     --text-2xl: calc(1.5rem * var(--rc-text-scale));
 }
 
+/* 动效用的曲线和时长，规矩写在下面「动效」那一节。
+   transition-* 这些类自己不另写时长、曲线的，用的就是这两个默认值 */
+@theme {
+    --default-transition-duration: 180ms;
+    --default-transition-timing-function: cubic-bezier(0.2, 0, 0, 1);
+    --ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);
+    --ease-glide: cubic-bezier(0.32, 0.72, 0, 1);
+}
+
 :root {
     /* 没在设置页改过时的样子 */
     --rc-font-sans: 'Geist Variable', sans-serif;
@@ -124,6 +133,8 @@
     --rc-tool-web: oklch(0.51 0.11 275);
     --rc-tool-agent: oklch(0.51 0.12 315);
     --rc-tool-mcp: oklch(0.51 0.09 115);
+    /* 回退：Claude Code 终端里回退界面用的那个淡蓝紫（256 色的 153） */
+    --rc-rewind: oklch(0.5 0.13 268);
     --rc-tint: 11%;
 }
 
@@ -178,6 +189,7 @@
     --rc-tool-web: oklch(0.77 0.09 275);
     --rc-tool-agent: oklch(0.77 0.1 315);
     --rc-tool-mcp: oklch(0.77 0.09 115);
+    --rc-rewind: oklch(0.78 0.1 268);
     --rc-tint: 17%;
 }
 
@@ -191,6 +203,111 @@
   html {
     @apply font-sans;
     }
+  /* 选中的字：垫一层淡淡的主题色，不用浏览器那个蓝 */
+  ::selection {
+    background: color-mix(in oklab, var(--primary) 24%, transparent);
+  }
+}
+
+/* ---- 动效 ----
+   三条曲线：
+     默认的          悬停、按下、聚焦、选中这些状态变化（颜色、描边、按下去的那一点缩小）
+     ease-out-expo   从无到有的东西：菜单、弹窗、提示、新来的消息、刚打开的页面 —— 冲出来，稳稳停住
+     ease-glide      要走一段路的东西：选中的那块底、开关的圆点、抽屉、侧栏
+   几条规矩：
+     · 进场 180–320ms，出场比进场快；悬停是进快出慢（hover:duration-75），鼠标划过一排会拖一点尾巴
+     · 经常发生的只动 transform / opacity，不碰布局；高度只在侧栏那几行短列表上动
+     · 不写 transition-all，不留 will-change
+     · 系统里开了「减少动态效果」：位移、缩放都去掉，只留淡入淡出和颜色（这一节最后） */
+@layer components {
+  /* 选中的那一格底下垫的底（components/glide.tsx）：换一格时滑过去，位置、大小一起变。
+     位置是脚本量了写在 style 上的，这里只管怎么过去 */
+  .rc-glide {
+    position: absolute;
+    top: 0;
+    left: 0;
+    z-index: -1;
+    opacity: 0;
+    pointer-events: none;
+    transition:
+      translate 0.32s var(--ease-glide),
+      width 0.32s var(--ease-glide),
+      height 0.32s var(--ease-glide),
+      border-radius 0.32s var(--ease-glide),
+      opacity 0.18s ease-out;
+  }
+  .rc-glide[data-on] { opacity: 1; }
+
+  /* 换了一页：页头不动，下面的内容淡入、往上落 6px。只在挂上去的那一下播，不拦着操作。
+     底部状态栏不属于哪一页，不算 */
+  [data-slot='page-header'] ~ :not(.sr-only, [data-slot='status-bar']) {
+    animation: rc-view-in 0.28s var(--ease-out-expo) backwards;
+  }
+
+  /* 打的勾是画出来的：从短的那一笔起，一笔带过（path 上要有 pathLength=1） */
+  .rc-check path {
+    stroke-dasharray: 1;
+    animation: rc-check-draw 0.26s var(--ease-out-expo) backwards;
+  }
+
+  /* 正在写的字（components/stream-text.tsx）：新到的一小段淡进来 */
+  .rc-stream { animation: rc-fade-in 0.45s ease-out backwards; }
+
+  /* 「等你回答」的点：一圈同色的波纹散开 */
+  .rc-ping { position: relative; }
+  .rc-ping::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    background: inherit;
+    animation: rc-ping 2s var(--default-transition-timing-function) infinite;
+  }
+}
+/* 那一格自己的底色让给滑过来的那块；鼠标正停在上面时留着悬停的底，免得点下去的瞬间闪一下。
+   不放进 @layer：要压过那一格自己带的 Tailwind 类 */
+[data-glide-target]:not(:hover) { background-color: transparent; }
+
+@keyframes rc-view-in {
+  from { opacity: 0; translate: 0 6px; }
+}
+@keyframes rc-check-draw {
+  from { stroke-dashoffset: 1; }
+}
+@keyframes rc-fade-in {
+  from { opacity: 0; }
+}
+@keyframes rc-ping {
+  from { scale: 1; opacity: 0.55; }
+  75%, to { scale: 2.6; opacity: 0; }
+}
+
+/* 换主题（lib/theme-transition.ts）：整页新旧两张画面叠着化过去，不是一下子翻过来 */
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation-duration: 0.26s;
+  animation-timing-function: ease-out;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  /* tw-animate-css 的进出场（animate-in / animate-out）：位移、缩放归零，剩下淡入淡出 */
+  *, ::before, ::after {
+    --tw-enter-translate-x: 0;
+    --tw-enter-translate-y: 0;
+    --tw-enter-scale: 1;
+    --tw-exit-translate-x: 0;
+    --tw-exit-translate-y: 0;
+    --tw-exit-scale: 1;
+  }
+  .rc-glide { transition: opacity 0.18s ease-out; }
+  [data-slot='page-header'] ~ :not(.sr-only, [data-slot='status-bar']) { animation-name: rc-fade-in; }
+  .rc-check path { animation: none; }
+  .rc-ping::after { animation: none; scale: 1.9; opacity: 0.25; }
+  /* 侧栏开合、展开收起的高度：直接到位 */
+  [data-slot='sidebar-gap'], [data-slot='sidebar-container'] { transition-duration: 0s; }
+  [data-slot='collapsible-content'] { animation: none; }
+  /* 抽屉平时是整块滑进来、不淡入；位移去掉以后改成淡入淡出 */
+  [data-slot='sheet-content'] { --tw-enter-opacity: 0; --tw-exit-opacity: 0; }
 }
 /* 消息里的 Markdown（lib/md.ts 产出的 HTML） */
 @layer components {
@@ -223,8 +340,8 @@
     font-family: var(--font-mono);
     font-size: 0.85em;
     background: var(--muted);
-    border-radius: 0.3em;
-    padding: 0.1em 0.35em;
+    border-radius: 0.35em;
+    padding: 0.15em 0.4em;
   }
   .markdown pre {
     font-family: var(--font-mono);
@@ -232,7 +349,7 @@
     line-height: 1.55;
     background: var(--muted);
     border-radius: var(--radius-md);
-    padding: 0.7em 0.9em;
+    padding: 0.9em 1.1em;
     overflow-x: auto;
   }
   .markdown pre code { background: none; padding: 0; font-size: inherit; }
@@ -241,7 +358,7 @@
   .markdown .table-wrap { overflow-x: auto; }
   .markdown table { border-collapse: collapse; font-size: 0.9em; }
   .markdown th,
-  .markdown td { border: 1px solid color-mix(in oklab, var(--foreground) 22%, transparent); padding: 0.35em 0.7em; text-align: left; vertical-align: top; }
+  .markdown td { border: 1px solid color-mix(in oklab, var(--foreground) 22%, transparent); padding: 0.5em 0.85em; text-align: left; vertical-align: top; }
   .markdown th { background: var(--muted); font-weight: 600; }
 }
 
@@ -309,10 +426,47 @@
   align-items: center;
   gap: 0.3rem;
   border-radius: 0.4rem;
-  padding: 0.1rem 0.5rem;
+  padding: 0.15rem 0.55rem;
   color: var(--c);
   background: color-mix(in oklch, var(--c) var(--rc-tint), var(--background));
   box-shadow: inset 0 0 0 1px color-mix(in oklch, var(--c) 28%, transparent);
+}
+
+/* 新对话页选 CLI 的那排单选（components/agent-switch.tsx）里选中那格的底：和 .rc-chip 一个路数，
+   垫一点那个 CLI 的颜色（--c），描一圈同色的细线。在 oklab 里混：oklch 混两个色相差得远的颜色会绕道
+   （紫色往暖白里掺，中间是橙的），垫出来的底就不是那个 CLI 的颜色了 */
+.rc-agent-thumb {
+  background: color-mix(in oklab, var(--c) var(--rc-tint), var(--card));
+  box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--c) 42%, transparent);
+}
+
+/* 「新对话」的按钮（Button 的 variant="cta"）。以前是整块实心的陶土色：浅色下是一块发闷的砖红，深色下是亮橙底压深色字，
+   底和字挨得近。现在和上面两个一个路数：淡淡垫一层陶土色、描一圈同色细线，字用正文色（两种主题下对比度都在 11:1 以上），
+   颜色留给前面那个实心小圆里的加号。按钮里的第一个图标就是那个加号 */
+.rc-cta {
+  --c: var(--primary);
+  color: var(--foreground);
+  background: color-mix(in oklab, var(--c) 13%, var(--card));
+  /* 细线画在按钮本来就有的那圈透明边框上：box-shadow 留给键盘聚焦时的那一圈 */
+  border-color: color-mix(in oklab, var(--c) 36%, transparent);
+  background-clip: border-box;
+}
+.rc-cta > svg:first-child {
+  box-sizing: border-box;
+  width: 1.25rem;
+  height: 1.25rem;
+  padding: 0.1875rem;
+  border-radius: 9999px;
+  background: var(--c);
+  color: var(--primary-foreground);
+  stroke-width: 2.75;
+}
+.rc-cta:active { background-color: color-mix(in oklab, var(--c) 24%, var(--card)); }
+@media (hover: hover) {
+  .rc-cta:hover:not(:active) {
+    background-color: color-mix(in oklab, var(--c) 19%, var(--card));
+    border-color: color-mix(in oklab, var(--c) 52%, transparent);
+  }
 }
 
 /* 新的扫光：同色系的一道光，两头各停一会儿；光带边缘几档 color-mix 过渡，不是硬边。
@@ -377,7 +531,7 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 0.25rem 0.5rem 0.25rem 0.9rem;
+    padding: 0.375rem 0.5rem 0.375rem 1rem;
     border-bottom: 1px solid var(--border);
     font-size: calc(0.72rem * var(--rc-text-scale));
     color: var(--muted-foreground);
@@ -385,7 +539,7 @@
   }
   .markdown .code-copy {
     border-radius: var(--radius-sm);
-    padding: 0.1rem 0.5rem;
+    padding: 0.25rem 0.625rem;
     font-family: var(--font-sans);
     cursor: pointer;
   }
@@ -404,16 +558,137 @@
   .file-link-btn:hover { text-decoration-style: solid; }
   .markdown code .file-link { text-decoration: none; }
 
+  /* 图怎么配色见 lib/mermaid.ts。居中用 margin 不用 flex：图比面板宽、横着滚的时候，flex 居中会把左半边裁掉够不着 */
   .markdown .mermaid-block {
     border: 1px solid var(--border);
     border-radius: var(--radius-lg);
-    padding: 0.75rem;
+    padding: 1rem;
     overflow-x: auto;
     background: var(--card);
   }
-  .markdown .mermaid-block.rendered { display: flex; justify-content: center; }
-  .markdown .mermaid-block svg { max-width: 100%; height: auto; }
+  .markdown .mermaid-block.rendered { padding: 1.25rem; }
+  .markdown .mermaid-block svg { display: block; margin-inline: auto; height: auto; }
   .markdown .mermaid-error { font-size: var(--text-xs); color: var(--muted-foreground); margin-top: 0.4rem; }
+}
+
+/* 右侧文件面板里渲染的整篇 Markdown（lib/doc.ts 产出，components/doc-view.tsx）。
+   上面那些是按「对话里的一条消息」调的：标题压得很小、段落挤着。这里是一篇文档：一栏到底（中文一行 40 字上下），
+   标题有大小层次、上面留的空比下面多，行距放开 */
+@layer components {
+  .markdown.doc {
+    max-width: 45rem;
+    margin-inline: auto;
+    padding: 1.75rem 1.5rem 4.5rem;
+    font-size: calc(0.9375rem * var(--rc-text-scale));
+    line-height: 1.75;
+  }
+  .markdown.doc ::selection { background: color-mix(in oklab, var(--primary) 24%, transparent); }
+  .markdown.doc > * + * { margin-top: 1em; }
+  .markdown.doc > :is(p, ul, ol, blockquote, h2, h3, h4, h5, h6) { max-width: none; }
+  .markdown.doc > :first-child { margin-top: 0; }
+  .markdown.doc p { text-wrap: pretty; }
+
+  .markdown.doc :is(h1, h2, h3, h4, h5, h6) {
+    font-weight: 620;
+    line-height: 1.3;
+    text-wrap: balance;
+    scroll-margin-top: 1rem;
+  }
+  .markdown.doc > h1 { font-size: 1.7em; font-weight: 660; letter-spacing: -0.02em; margin-top: 2em; }
+  .markdown.doc > h2 {
+    font-size: 1.32em;
+    letter-spacing: -0.01em;
+    margin-top: 2.2em;
+    padding-bottom: 0.4em;
+    border-bottom: 1px solid var(--border);
+  }
+  .markdown.doc > h3 { font-size: 1.12em; margin-top: 1.9em; }
+  .markdown.doc > h4 { font-size: 1em; margin-top: 1.6em; }
+  .markdown.doc > :is(h5, h6) { font-size: 0.9em; color: var(--muted-foreground); margin-top: 1.6em; }
+  .markdown.doc > :is(h1, h2, h3, h4, h5, h6) + * { margin-top: 0.7em; }
+  .markdown.doc > h1:first-child { margin-top: 0; }
+
+  .markdown.doc ul { padding-left: 1.5em; }
+  .markdown.doc ol { padding-left: 1.7em; }
+  .markdown.doc li + li,
+  .markdown.doc li > :is(ul, ol) { margin-top: 0.3em; }
+  .markdown.doc :is(li, blockquote, details, .md-alert) > * + * { margin-top: 0.55em; }
+  .markdown.doc li::marker { color: var(--muted-foreground); }
+  /* 任务列表：不要圆点，勾对齐到圆点的位置 */
+  .markdown.doc li:has(> input[type='checkbox']),
+  .markdown.doc li:has(> p:first-child > input[type='checkbox']) { list-style: none; margin-left: -1.45em; }
+  .markdown.doc li:has(> input[type='checkbox']) > :is(ul, ol) { padding-left: 2.95em; }
+  /* 勾是自己画的：这些复选框点不动（disabled），浏览器会把它们连同打了的勾一起刷成灰的 */
+  .markdown.doc input[type='checkbox'] {
+    appearance: none;
+    display: inline-grid;
+    place-content: center;
+    width: 1.05em;
+    height: 1.05em;
+    margin: 0 0.55em 0 0;
+    vertical-align: -0.16em;
+    border: 1.5px solid color-mix(in oklab, var(--foreground) 32%, transparent);
+    border-radius: 0.3em;
+    background: var(--card);
+  }
+  .markdown.doc input[type='checkbox']:checked { border-color: var(--primary); background: var(--primary); }
+  .markdown.doc input[type='checkbox']:checked::before {
+    content: '';
+    width: 0.62em;
+    height: 0.62em;
+    background: var(--primary-foreground);
+    clip-path: polygon(14% 44%, 0 65%, 50% 100%, 100% 16%, 80% 0%, 43% 62%);
+  }
+
+  .markdown.doc blockquote { padding-left: 1em; }
+  .markdown.doc hr { margin-block: 2.2em; }
+  .markdown.doc img { display: inline-block; max-width: 100%; height: auto; border-radius: var(--radius-md); }
+  .markdown.doc kbd {
+    font-family: var(--font-mono);
+    font-size: 0.8em;
+    padding: 0.1em 0.45em;
+    border: 1px solid var(--input);
+    border-bottom-width: 2px;
+    border-radius: 0.4em;
+    background: var(--card);
+  }
+  .markdown.doc details {
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    padding: 0.6em 1em;
+    background: var(--card);
+  }
+  .markdown.doc summary { cursor: pointer; font-weight: 600; }
+  .markdown.doc table { font-size: 0.92em; line-height: 1.55; }
+  /* 格子里的变量名、路径别从中间掰开（.markdown 的 anywhere 会）：列宽撑到最长的那个词，放不下就整张表横着滚 */
+  .markdown.doc :is(th, td) { overflow-wrap: break-word; }
+  .markdown.doc th { white-space: nowrap; }
+  .markdown.doc .front-matter { font-size: 0.9em; }
+
+  /* > [!NOTE] 这类提示块：整块淡淡染上那一类的颜色，标题用同一个颜色写。颜色是页面上已有的那几个有含义的 */
+  .markdown.doc .md-alert {
+    --c: var(--rc-mode-auto);
+    border: 1px solid color-mix(in oklab, var(--c) 32%, var(--border));
+    border-radius: var(--radius-lg);
+    padding: 0.8em 1.1em;
+    background: color-mix(in oklab, var(--c) 7%, var(--card));
+  }
+  .markdown.doc .md-alert-tip { --c: var(--rc-done); }
+  .markdown.doc .md-alert-important { --c: var(--rc-mode-edits); }
+  .markdown.doc .md-alert-warning { --c: var(--rc-waiting); }
+  .markdown.doc .md-alert-caution { --c: var(--rc-error); }
+  .markdown.doc .md-alert-title {
+    display: flex;
+    align-items: center;
+    gap: 0.45em;
+    font-weight: 600;
+    color: var(--c);
+  }
+  .markdown.doc .md-alert-title svg { width: 1.05em; height: 1.05em; flex: none; }
+
+  @media (max-width: 40rem) {
+    .markdown.doc { padding: 1.25rem 1.125rem 4rem; }
+  }
 }
 
 /* highlight.js 配色：浅色偏 GitHub，深色偏 Claude 的暖色 */
@@ -436,3 +711,145 @@
 .dark .hljs-type, .dark .hljs-title.class_, .dark .hljs-class .hljs-title { color: #f2d28d; }
 .dark .hljs-attr, .dark .hljs-attribute, .dark .hljs-variable, .dark .hljs-template-variable, .dark .hljs-property { color: #8ee6ee; }
 .dark .hljs-deletion { color: #ff8e87; }
+
+/* 吸顶的消息（components/pin.tsx）。不放进 @layer：副本要压过气泡自己带的 Tailwind 类 */
+.rc-pin {
+  position: sticky;
+  top: 0; /* 长消息由组件改成负的：往上卷，只留头两行 */
+  z-index: 10;
+  display: flex;
+  justify-content: flex-end;
+  /* 往上多出 8px（停住时离上沿的边），往两边多出一点（挡住从底下过的卡片的阴影、焦点环）。平时这一圈就是底色，看不出来 */
+  margin: -0.5rem -0.5rem 0;
+  padding: 0.5rem 0.5rem 0;
+  background: var(--background);
+}
+/* 停住以后，底下滚过去的内容在它下沿淡出 */
+.rc-pin::after {
+  content: '';
+  position: absolute;
+  inset: 100% 0 auto;
+  height: 1rem;
+  background: linear-gradient(var(--background), transparent);
+  opacity: 0;
+  transition: opacity 0.2s ease-out;
+  pointer-events: none;
+}
+.rc-pin[data-stuck]::after { opacity: 1; }
+
+/* 气泡和它的副本叠在同一格里，一样宽、一样换行 */
+.rc-pin-cell {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
+  max-width: 85%;
+}
+.rc-pin-cell > * { grid-area: 1 / 1; }
+.rc-pin-probe {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 1px;
+  height: 1px;
+  pointer-events: none;
+}
+
+/* 副本外面的按钮：气泡往上卷的时候它留在上沿（气泡这一格就是它能走的范围，卷完正好到格子底） */
+.rc-pin-head {
+  position: sticky;
+  top: 0.5rem;
+  display: block;
+  align-self: start;
+  justify-self: stretch;
+  text-align: start;
+  cursor: pointer;
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-tap-highlight-color: transparent;
+}
+/* 副本后面垫底色，分两块。上面一块从上沿 8px 垫到上圆角为止：卷上去的气泡在上沿那一条、在副本上圆角外面露出来的部分都被它挡住。
+   下面一块（.rc-pin-clip::before）两边各让出 4px：副本左下角被 .rc-pin-clip 裁掉的那一点要透出底下的气泡
+   （平时是气泡的边，停住时是它的下圆角）。字的后面一直有不透明的底，Windows / Linux 上副本的字才和原文用同一种抗锯齿 */
+.rc-pin-head::before,
+.rc-pin-clip::before {
+  content: '';
+  position: absolute;
+  background: var(--background);
+}
+.rc-pin-head::before {
+  inset: -0.5rem 0 auto;
+  height: calc(0.5rem + var(--pin-cap, 0px));
+}
+.rc-pin-clip::before { inset: var(--pin-cap, 0px) 0.25rem var(--pin-tail, 0px); }
+.rc-pin:not([data-stuck]) .rc-pin-head { pointer-events: none; }
+/* 最上面一层：悬停、按下时罩一层淡淡的深色，键盘聚焦时画一圈（画在按钮自己身上的话，上半圈会被垫的底色盖住） */
+.rc-pin-head:focus-visible { outline: none; }
+.rc-pin-head::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  transition: background-color 0.15s ease-out;
+  pointer-events: none;
+}
+.rc-pin-head:focus-visible::after {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+.rc-pin[data-stuck] .rc-pin-head:active::after { background-color: color-mix(in oklab, var(--foreground) 10%, transparent); }
+
+/* 和停住时露出来的那块气泡一样大、一样圆角的框：下面留出气泡的下边距（透明的，露出气泡自己的下沿），
+   副本的直角伸到气泡下圆角外面的那一点由它裁掉 */
+.rc-pin-clip {
+  display: block;
+  overflow: hidden;
+  border-radius: inherit;
+  padding-bottom: var(--pin-tail, 0px);
+}
+/* 副本：上边距 + 两行字，下面齐着切掉（没有下边距、下圆角，不然平时会盖住第三行） */
+.rc-pin-fold {
+  position: relative;
+  display: block;
+  box-sizing: content-box;
+  max-height: 2lh;
+  overflow: hidden;
+  padding-bottom: 0;
+  border-bottom-width: 0;
+  border-bottom-right-radius: 0;
+  border-bottom-left-radius: 0;
+}
+/* 卷起来了：第二行末尾淡出，表示后面还有 */
+.rc-pin-fold::after {
+  content: '';
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  width: 6em;
+  height: 1lh;
+  background: linear-gradient(to right, transparent, var(--muted) 85%);
+  opacity: 0;
+  transition: opacity 0.2s ease-out;
+}
+.rc-pin[data-stuck][data-long] .rc-pin-fold::after { opacity: 1; }
+
+/* 停住时左边的小箭头：点它（或者点消息）回到那条 */
+.rc-pin-go {
+  position: absolute;
+  top: 50%;
+  right: 100%;
+  width: 0.875rem;
+  height: 0.875rem;
+  margin-right: 0.5rem;
+  translate: 0 -50%;
+  color: var(--primary);
+  opacity: 0;
+  transition: opacity 0.2s ease-out, translate 0.25s cubic-bezier(0.16, 1, 0.3, 1);
+}
+.rc-pin[data-stuck] .rc-pin-go { opacity: 1; }
+@media (hover: hover) {
+  .rc-pin[data-stuck] .rc-pin-head:hover:not(:active)::after { background-color: color-mix(in oklab, var(--foreground) 5%, transparent); }
+}
+@media (hover: hover) and (prefers-reduced-motion: no-preference) {
+  .rc-pin[data-stuck] .rc-pin-head:hover .rc-pin-go { translate: 0 calc(-50% - 2px); }
+}

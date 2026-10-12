@@ -44,11 +44,11 @@ export function DiffPanel({ target, cwd, project }: { target: DiffTarget; cwd?: 
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <div className="flex h-9 shrink-0 items-center gap-1.5 border-b px-3 text-xs text-muted-foreground">
+      <div className="flex h-11 shrink-0 items-center gap-2 border-b pr-2 pl-3.5 text-xs text-muted-foreground">
         <GitCompareArrowsIcon className="size-3.5 shrink-0" />
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
-            <button type="button" className="flex min-w-0 items-center gap-1 rounded-md px-1.5 py-0.5 hover:bg-muted hover:text-foreground">
+            <button type="button" className="flex min-w-0 items-center gap-1.5 rounded-md px-2 py-1 hover:bg-muted hover:text-foreground">
               {scope === 'turn' ? (
                 <span className="truncate text-foreground">这一轮的改动</span>
               ) : (
@@ -112,14 +112,14 @@ function Worktree({ summary, query, focus, target, onTurn }: { summary: DiffSumm
   return (
     <>
       {target.focus && !focus && (
-        <p className="border-b px-3 py-2 text-xs text-muted-foreground">
+        <p className="border-b px-3.5 py-2.5 text-xs text-muted-foreground">
           「{target.focus.split('/').pop()}」在工作区里没有未提交的改动（可能已经提交了），
           <button type="button" className="underline underline-offset-2 hover:text-foreground" onClick={onTurn}>
             看这一轮的
           </button>
         </p>
       )}
-      {files.some((f) => !open(f.path)) && <p className="px-3 py-2 text-xs text-muted-foreground">改动多的文件先收着，点文件名展开。</p>}
+      {files.some((f) => !open(f.path)) && <p className="px-3.5 py-2.5 text-xs text-muted-foreground">改动多的文件先收着，点文件名展开。</p>}
       {files.map((f) => (
         <FileSection
           key={f.path}
@@ -134,7 +134,7 @@ function Worktree({ summary, query, focus, target, onTurn }: { summary: DiffSumm
           }
         />
       ))}
-      {summary.more && <p className="px-3 py-2 text-xs text-muted-foreground">文件太多，只列了前 {files.length} 个。</p>}
+      {summary.more && <p className="px-3.5 py-2.5 text-xs text-muted-foreground">文件太多，只列了前 {files.length} 个。</p>}
     </>
   )
 }
@@ -144,7 +144,7 @@ function Turn({ target, cwd, note }: { target: DiffTarget; cwd?: string; note?: 
   const open = defaultOpen(target.turn, focus)
   return (
     <>
-      {note && <p className="border-b px-3 py-2 text-xs text-muted-foreground">{note}，下面是这一轮对话里的改动。</p>}
+      {note && <p className="border-b px-3.5 py-2.5 text-xs text-muted-foreground">{note}，下面是这一轮对话里的改动。</p>}
       {target.turn.map((t) => (
         <FileSection
           key={t.path}
@@ -221,7 +221,7 @@ function FileSection({
       <button
         type="button"
         className={cn(
-          'sticky top-0 z-10 flex w-full min-w-0 items-center gap-2 bg-muted/80 px-3 py-2 text-left backdrop-blur transition-colors hover:bg-muted',
+          'sticky top-0 z-10 flex w-full min-w-0 items-center gap-2 bg-muted/80 px-3.5 py-2.5 text-left backdrop-blur transition-colors hover:bg-muted',
           focus && 'bg-primary/8',
         )}
         onClick={() => setOpen((o) => !o)}
@@ -250,12 +250,12 @@ function FileBody({ data, path }: { data?: Loaded; path: string }) {
         ))}
       </div>
     )
-  if ('error' in data) return <p className="px-3 py-2 text-xs text-destructive">{data.error}</p>
-  if (data.binary) return <p className="px-3 py-2 text-xs text-muted-foreground">二进制文件，不显示内容。</p>
+  if ('error' in data) return <p className="px-3.5 py-2.5 text-xs text-destructive">{data.error}</p>
+  if (data.binary) return <p className="px-3.5 py-2.5 text-xs text-muted-foreground">二进制文件，不显示内容。</p>
   return (
     <>
       <DiffView hunks={data.hunks ?? []} path={path} />
-      {data.truncated && <p className="px-3 py-2 text-xs text-muted-foreground">改动太长，只显示了前面一部分。</p>}
+      {data.truncated && <p className="px-3.5 py-2.5 text-xs text-muted-foreground">改动太长，只显示了前面一部分。</p>}
     </>
   )
 }

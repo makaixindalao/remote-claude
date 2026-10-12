@@ -51,7 +51,7 @@ export function TermSettings() {
         终端（tmux 会话）开了不关会越攒越多：会话记录页右侧的 shell、接进来看一眼就走的。闲置够久的自动关掉；侧栏和首页上也能随时手动关。
       </p>
       <Section title="自动关闭闲置的终端" desc="只关确实闲着的：没有人连着、只有一个窗格、里面是个什么都没在跑的 shell（或者程序已经退出）。对话（Claude / Codex / Grok）和 Remote Control 不会被自动关。">
-        <div className="divide-y rounded-lg border">
+        <div className="divide-y rounded-xl border">
           <Field label="闲置多久关掉" hint="既没人操作也没有输出">
             <Select disabled={!cfg} value={cfg ? String(cfg.idleHours) : undefined} onValueChange={(v) => save(Number(v))}>
               <SelectTrigger className="w-full">
@@ -74,9 +74,9 @@ export function TermSettings() {
           {closing.length === 0 ? (
             <p className="text-sm text-muted-foreground">{terms.length ? `${terms.length} 个终端都在用着，没有闲置的。` : '没有终端。'}</p>
           ) : (
-            <div className="divide-y rounded-lg border">
+            <div className="divide-y rounded-xl border">
               {closing.map((t) => (
-                <div key={t.name} className="flex items-center gap-3 px-3 py-2 text-sm">
+                <div key={t.name} className="flex items-center gap-3 px-4 py-3 text-sm">
                   <span className="min-w-0 flex-1 truncate font-mono text-xs">{t.name}</span>
                   <span className="shrink-0 text-xs text-muted-foreground">
                     {timeAgo(t.lastActive ?? 0)}用过 · {timeUntil(t.expiresAt!)}关闭

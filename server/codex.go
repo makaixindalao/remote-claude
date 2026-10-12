@@ -34,6 +34,7 @@ type codexFile struct {
 	originator    string // codex-tui（终端里的 TUI）/ codex_exec（codex exec）…：认窗格里的进程对应哪份文件时用（tmux_agents.go）
 	skip          bool   // 子代理线程、读不出 session_meta 的：不列出来
 	mtime, size   int64
+	created       int64  // 线程是什么时候建的（session_meta 里的 timestamp，毫秒）；0 = 没写
 	prompt        string // 第一句提问
 	promptAt      int64  // 读 prompt 时的文件大小：还没找到的话，文件变大了再找
 }
@@ -135,6 +136,7 @@ func readCodexMeta(f *codexFile) {
 				ID         string          `json:"id"`
 				Cwd        string          `json:"cwd"`
 				Originator string          `json:"originator"`
+				Timestamp  string          `json:"timestamp"`
 				Source     json.RawMessage `json:"source"`
 			} `json:"payload"`
 		}
@@ -145,6 +147,9 @@ func readCodexMeta(f *codexFile) {
 			f.id = l.Payload.ID
 		}
 		f.cwd, f.originator = l.Payload.Cwd, l.Payload.Originator
+		if t, err := time.Parse(time.RFC3339Nano, l.Payload.Timestamp); err == nil {
+			f.created = t.UnixMilli()
+		}
 		// source 是字符串（cli / exec / vscode …）或者 {"subagent": …}：子代理线程是主线程的内部过程，不单列
 		f.skip = f.cwd == "" || bytes.Contains(l.Payload.Source, []byte(`"subagent"`))
 		return false
@@ -168,6 +173,15 @@ func (s *Server) codexTitle(path string) string {
 		f.prompt, f.promptAt = codexFirstPrompt(f.path), f.size
 	}
 	return f.prompt
+}
+
+// codexThreadName：codex 给这个线程起的名字（TUI 把它设在终端标题上）；还没起就是空的
+func (s *Server) codexThreadName(id string) string {
+	ix := &s.codex
+	ix.mu.Lock()
+	defer ix.mu.Unlock()
+	s.loadCodexNamesLocked()
+	return strings.TrimSpace(ix.names[id])
 }
 
 func (s *Server) loadCodexNamesLocked() {
@@ -557,66 +571,122 @@ func (it *codexItem) entries(ts string) []Entry {
 	return nil
 }
 
-// readCodexEntries 整个 rollout 转成 Entry 列表；太长的只留最后 limit 条。
+// codexReader：一行一行读 rollout，攒出页面用的 Entry，顺带记下这一轮开没开着、上下文用了多少、现在的模型和权限。
+// 会话记录页一次读完（readCodexEntries），网页对话跟着文件往下读（chat_codex.go），用的是同一个。
 // 0.147 起每个条目都有一条 item_completed，用它；更老的文件没有，退回去拼 response_item
+type codexReader struct {
+	haveItems   bool // 见过 item_completed：之后不再拼 response_item
+	legacy      int  // 按老格式拼出来的条数（发现是新格式时这些要作废）
+	legacyUsers int  // 其中人说的话有几句
+
+	open    bool          // 这一轮开着
+	prompts int           // 这一轮里人说了几句：第二句起是中途插进去的
+	users   int           // 一共读到几句人说的话（网页刚发的那条进没进记录，见 queue.go 的 outbox）
+	turns   []int64       // 读到的「一轮结束」各花了多久（毫秒），调用方取走后清掉
+	usage   *ContextUsage // 最近一次 token_count
+}
+
+// line 读一行，返回它带来的 Entry。flip：这才发现文件是新格式的，之前按老格式拼的不算数，调用方清掉重来
+func (cr *codexReader) line(line []byte) (out []Entry, flip bool) {
+	var l struct {
+		Timestamp string          `json:"timestamp"`
+		Type      string          `json:"type"`
+		Payload   json.RawMessage `json:"payload"`
+	}
+	if json.Unmarshal(line, &l) != nil {
+		return nil, false
+	}
+	switch l.Type {
+	case "event_msg":
+		var ev struct {
+			Type     string          `json:"type"`
+			Item     json.RawMessage `json:"item"`
+			Reason   string          `json:"reason"`
+			Duration int64           `json:"duration_ms"`
+			Error    *struct {
+				Message string `json:"message"`
+			} `json:"error"`
+			Info *struct {
+				Last struct {
+					Input int `json:"input_tokens"`
+				} `json:"last_token_usage"`
+				Window int `json:"model_context_window"`
+			} `json:"info"`
+		}
+		if json.Unmarshal(l.Payload, &ev) != nil {
+			return nil, false
+		}
+		switch ev.Type {
+		case "task_started":
+			cr.open, cr.prompts = true, 0
+		case "item_completed":
+			if !cr.haveItems {
+				cr.haveItems, flip = true, cr.legacy > 0
+				cr.users -= cr.legacyUsers // 那几句会作为 item_completed 再来一遍
+				cr.legacy, cr.legacyUsers = 0, 0
+			}
+			it, ok := parseCodexItem(ev.Item)
+			if !ok {
+				return nil, flip
+			}
+			out = it.entries(l.Timestamp)
+			if it.Type == "userMessage" && len(out) > 0 {
+				cr.users++
+				// 这一轮开着的时候又说了一句：codex 当场把它插进这一轮，不另起一轮
+				out[0].Mid = cr.open && cr.prompts > 0
+				cr.prompts++
+			}
+		case "turn_aborted":
+			cr.open = false
+			text := "已中断"
+			if ev.Reason != "" && ev.Reason != "interrupted" {
+				text += "：" + ev.Reason
+			}
+			out = []Entry{noteEntry(text, l.Timestamp)}
+		case "task_complete":
+			cr.open = false
+			if ev.Error != nil && ev.Error.Message != "" {
+				out = []Entry{noteEntry("出错："+oneLine(ev.Error.Message, 200), l.Timestamp)}
+			} else {
+				cr.turns = append(cr.turns, ev.Duration)
+			}
+		case "token_count":
+			if ev.Info != nil && ev.Info.Window > 0 {
+				cr.usage = &ContextUsage{TotalTokens: ev.Info.Last.Input, MaxTokens: ev.Info.Window}
+			}
+		}
+	case "response_item":
+		if !cr.haveItems {
+			out = codexResponseItem(l.Payload, l.Timestamp)
+			cr.legacy += len(out)
+			for _, e := range out {
+				if isPrompt(e) {
+					cr.users++
+					cr.legacyUsers++
+				}
+			}
+		}
+	}
+	return out, flip
+}
+
+// readCodexEntries 整个 rollout 转成 Entry 列表；太长的只留最后 limit 条
 func readCodexEntries(path string, limit int) ([]Entry, bool, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, false, err
 	}
 	defer f.Close()
-	var items, legacy []Entry
-	haveItems := false
+	var out []Entry
+	var cr codexReader
 	err = eachLine(f, 32<<20, func(line []byte) bool {
-		var l struct {
-			Timestamp string          `json:"timestamp"`
-			Type      string          `json:"type"`
-			Payload   json.RawMessage `json:"payload"`
+		es, flip := cr.line(line)
+		if flip {
+			out = out[:0]
 		}
-		if json.Unmarshal(line, &l) != nil {
-			return true
-		}
-		switch l.Type {
-		case "event_msg":
-			var ev struct {
-				Type   string          `json:"type"`
-				Item   json.RawMessage `json:"item"`
-				Reason string          `json:"reason"`
-				Error  *struct {
-					Message string `json:"message"`
-				} `json:"error"`
-			}
-			if json.Unmarshal(l.Payload, &ev) != nil {
-				return true
-			}
-			var n []Entry
-			switch ev.Type {
-			case "item_completed":
-				haveItems = true
-				if it, ok := parseCodexItem(ev.Item); ok {
-					items = append(items, it.entries(l.Timestamp)...)
-				}
-			case "turn_aborted":
-				text := "已中断"
-				if ev.Reason != "" && ev.Reason != "interrupted" {
-					text += "：" + ev.Reason
-				}
-				n = []Entry{noteEntry(text, l.Timestamp)}
-			case "task_complete":
-				if ev.Error != nil && ev.Error.Message != "" {
-					n = []Entry{noteEntry("出错："+oneLine(ev.Error.Message, 200), l.Timestamp)}
-				}
-			}
-			items, legacy = append(items, n...), append(legacy, n...)
-		case "response_item":
-			legacy = append(legacy, codexResponseItem(l.Payload, l.Timestamp)...)
-		}
+		out = append(out, es...)
 		return true
 	})
-	out := items
-	if !haveItems {
-		out = legacy
-	}
 	truncated := false
 	if limit > 0 && len(out) > limit {
 		out, truncated = out[len(out)-limit:], true

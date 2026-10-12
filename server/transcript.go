@@ -62,6 +62,13 @@ type record struct {
 	CustomTitle string `json:"customTitle"`
 	AITitle     string `json:"aiTitle"`
 	Summary     string `json:"summary"`
+
+	// 每条记录接在哪条后面。回退以后再发的话接回被回退那句的 parent，两条分支都在同一个文件里（见 rewind.go 的 forks）
+	UUID       string `json:"uuid"`
+	ParentUUID string `json:"parentUuid"`
+	// type=system：compact_boundary（压缩边界）的 parentUuid 是空的，压缩前接在哪条后面写在 logicalParentUuid
+	Subtype           string `json:"subtype"`
+	LogicalParentUUID string `json:"logicalParentUuid"`
 }
 
 type rawBlock struct {
@@ -303,26 +310,31 @@ func promptTitle(r *record) string {
 	if r.Type != "user" || r.Message == nil || r.IsMeta || r.IsSidechain || r.IsCompactSummary {
 		return ""
 	}
-	text := ""
-	var s string
-	if json.Unmarshal(r.Message.Content, &s) == nil {
-		text = s
-	} else {
-		var blocks []rawBlock
-		_ = json.Unmarshal(r.Message.Content, &blocks)
-		for _, b := range blocks {
-			if b.Type == "text" {
-				text = b.Text
-				break
-			}
-		}
-	}
-	text = strings.TrimSpace(stripAttachments(unwrapPasted(text)))
+	text := strings.TrimSpace(stripAttachments(recordText(r)))
 	if text == "" || strings.HasPrefix(text, "<") || strings.HasPrefix(text, "Caveat:") ||
 		strings.HasPrefix(text, "[Request interrupted") {
 		return ""
 	}
 	return oneLine(text, 80)
+}
+
+// recordText：一条 user / assistant 记录的第一段文字（粘贴的包装拆掉）
+func recordText(r *record) string {
+	if r.Message == nil {
+		return ""
+	}
+	var s string
+	if json.Unmarshal(r.Message.Content, &s) == nil {
+		return unwrapPasted(s)
+	}
+	var blocks []rawBlock
+	_ = json.Unmarshal(r.Message.Content, &blocks)
+	for _, b := range blocks {
+		if b.Type == "text" {
+			return unwrapPasted(b.Text)
+		}
+	}
+	return ""
 }
 
 // TUI 里粘贴的一大段（网页对话发的消息都是粘贴进去的，见 chat.go）在会话文件里包成
