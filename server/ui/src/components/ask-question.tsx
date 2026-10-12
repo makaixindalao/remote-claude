@@ -1,10 +1,12 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from 'react'
 import { CheckIcon, ChevronRightIcon, Loader2Icon, MessageCircleQuestionIcon, PenLineIcon } from 'lucide-react'
 import { Button } from '@/components/ui/button'
+import { CheckMark } from '@/components/ui/check-mark'
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible'
 import type { Block, ToolDetail } from '@/lib/api'
 import type { ToolDetails } from '@/lib/tool-details'
 import { cn } from '@/lib/utils'
+import { usePane } from '@/lib/panes'
 
 // AskUserQuestion（codex 的 request_user_input 也翻成它）：
 //   - QuestionForm：等你回答时的卡片。和 TUI 一样一次一题，上面一排是题目的小标签（选好了就写上选了什么，顺便当回顾），
@@ -26,7 +28,7 @@ const descOf = (o: AskOption) => (o.description && o.description.trim() !== o.la
 function Preview({ q, picked }: { q: AskQuestion; picked: string[] }) {
   const p = q.options?.find((o) => picked.includes(o.label))?.preview
   if (!p) return null
-  return <pre className="max-h-64 overflow-auto rounded-md border bg-muted/40 p-2.5 font-mono text-xs leading-relaxed whitespace-pre">{p}</pre>
+  return <pre className="max-h-64 overflow-auto rounded-md border bg-muted/40 p-3 font-mono text-xs leading-relaxed whitespace-pre">{p}</pre>
 }
 
 // 选项前面的圆 / 方框：单选是圆点，多选是勾
@@ -40,7 +42,7 @@ function Mark({ multi, on }: { multi?: boolean; on: boolean }) {
         on ? 'border-primary bg-primary text-primary-foreground' : 'border-muted-foreground/45 bg-background',
       )}
     >
-      {on && (multi ? <CheckIcon className="size-3" strokeWidth={3} /> : <span className="size-1.5 rounded-full bg-current" />)}
+      {on && (multi ? <CheckMark className="size-3" strokeWidth={3} /> : <span className="size-1.5 animate-in rounded-full bg-current duration-200 ease-out-expo zoom-in-50" />)}
     </span>
   )
 }
@@ -152,10 +154,13 @@ export function QuestionForm({
   }
 
   // 出现的时候如果没在打字（焦点在空白处，或者输入框是空的），就把焦点拿过来，直接按数字就能选
+  // 分着栏（lib/panes.ts）时只有当前栏里的卡片拿焦点，不是当前栏的等换过来再拿：不然旁边那一栏冒出一张卡片，这边正要打的字就按到它上面去了
+  const { focused } = usePane()
   useEffect(() => {
+    if (!focused) return
     const a = document.activeElement
     if (!a || a === document.body || (a instanceof HTMLTextAreaElement && !a.value)) root.current?.focus({ preventScroll: true })
-  }, [])
+  }, [focused])
 
   if (!q) return null
   const kbdHint = Math.min(9, opts.length)
@@ -175,7 +180,7 @@ export function QuestionForm({
                   aria-selected={i === cur}
                   onClick={() => go(i)}
                   className={cn(
-                    'flex max-w-56 shrink-0 items-center gap-1 rounded-md px-2 py-0.5 text-xs transition-colors',
+                    'flex max-w-56 shrink-0 items-center gap-1.5 rounded-md px-2.5 py-1 text-xs transition-colors pointer-coarse:py-2',
                     i === cur ? 'bg-primary/12 font-medium text-primary' : 'text-muted-foreground hover:bg-muted hover:text-foreground',
                   )}
                 >
@@ -194,7 +199,7 @@ export function QuestionForm({
             {multi && ' · 可多选'}
           </span>
         )}
-        <Button variant="ghost" size="sm" className="h-7 shrink-0 px-2 text-muted-foreground" disabled={busy} onClick={onSkip}>
+        <Button variant="ghost" size="sm" className="shrink-0 text-muted-foreground" disabled={busy} onClick={onSkip}>
           跳过
         </Button>
       </div>
@@ -204,7 +209,7 @@ export function QuestionForm({
         {total > 1 && multi && <span className="ml-1.5 text-xs font-normal text-muted-foreground">可多选</span>}
       </p>
 
-      <div role={multi ? 'group' : 'radiogroup'} aria-label={q.question} className="divide-y overflow-hidden rounded-lg border bg-background">
+      <div role={multi ? 'group' : 'radiogroup'} aria-label={q.question} className="divide-y overflow-hidden rounded-xl border bg-background">
         {opts.map((o, oi) => {
           const on = (picked[cur] ?? []).includes(o.label)
           const desc = descOf(o)
@@ -217,7 +222,7 @@ export function QuestionForm({
               disabled={busy}
               onClick={() => pick(o.label)}
               className={cn(
-                'flex w-full items-start gap-2.5 px-3 py-2 text-left text-sm transition-colors duration-150 focus-visible:bg-muted focus-visible:outline-none disabled:opacity-60',
+                'flex w-full items-start gap-3 px-4 py-3 text-left text-sm transition-colors duration-150 focus-visible:bg-muted focus-visible:outline-none disabled:opacity-60',
                 on ? 'bg-primary/8' : 'hover:bg-muted/60',
               )}
             >
@@ -230,7 +235,7 @@ export function QuestionForm({
             </button>
           )
         })}
-        <label className={cn('flex items-center gap-2.5 px-3 py-2 text-sm', other[cur]?.trim() && 'bg-primary/8')}>
+        <label className={cn('flex items-center gap-3 px-4 py-2.5 text-sm', other[cur]?.trim() && 'bg-primary/8')}>
           <PenLineIcon className="size-4 shrink-0 text-muted-foreground" />
           <input
             ref={otherRef}
@@ -238,7 +243,7 @@ export function QuestionForm({
             onChange={(e) => typeOther(e.target.value)}
             disabled={busy}
             placeholder={multi ? '其他（可以和上面的一起选）' : '其他，自己写'}
-            className="h-6 min-w-0 flex-1 bg-transparent outline-none placeholder:text-muted-foreground"
+            className="h-7 min-w-0 flex-1 bg-transparent outline-none placeholder:text-muted-foreground"
           />
         </label>
       </div>
@@ -349,7 +354,7 @@ export function AskedQuestion({
 
   return (
     <Collapsible open={open} onOpenChange={setOpen} className="rounded-lg border bg-card">
-      <CollapsibleTrigger className="flex w-full min-w-0 items-center gap-2 px-3 py-1.5 text-left text-xs">
+      <CollapsibleTrigger className="flex w-full min-w-0 items-center gap-2.5 px-3.5 py-2.5 text-left text-xs">
         <MessageCircleQuestionIcon className="size-3.5 shrink-0 text-primary" />
         <span className="shrink-0 font-medium">{questions.length > 1 ? `问了 ${questions.length} 个问题` : '问了你'}</span>
         <span className="min-w-0 flex-1 truncate text-muted-foreground">
@@ -369,7 +374,7 @@ export function AskedQuestion({
         </span>
         <ChevronRightIcon className={cn('size-3.5 shrink-0 text-muted-foreground transition-transform', open && 'rotate-90')} />
       </CollapsibleTrigger>
-      <CollapsibleContent className="space-y-3 border-t px-3 py-2.5">
+      <CollapsibleContent className="space-y-3 border-t px-3.5 py-3">
         {questions.length === 0 && needs && !detail && (
           <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
             <Loader2Icon className="size-3 animate-spin" /> 加载中…

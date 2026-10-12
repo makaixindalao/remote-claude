@@ -41,8 +41,8 @@ func gzipBytes(data []byte) []byte {
 
 func gzipAPI(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// 附件原样发：图片本来就压过，而且要支持 Range（http.ServeContent）
-		if !strings.HasPrefix(r.URL.Path, "/api/") || strings.HasPrefix(r.URL.Path, "/api/uploads/") {
+		// 附件、工作区里的文件原样发：图片本来就压过，而且要支持 Range（http.ServeContent）
+		if !strings.HasPrefix(r.URL.Path, "/api/") || strings.HasPrefix(r.URL.Path, "/api/uploads/") || rawPath(r.URL.Path) {
 			next.ServeHTTP(w, r)
 			return
 		}

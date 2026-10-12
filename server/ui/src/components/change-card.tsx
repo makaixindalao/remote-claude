@@ -17,7 +17,7 @@ export function ChangeCard({ files, cwd, tools, partial }: { files: TurnChange[]
       {files.length > 1 && (
         <button
           type="button"
-          className="flex w-full items-center gap-2 border-b px-3.5 py-2 text-left text-xs text-muted-foreground transition-colors hover:bg-muted/50"
+          className="flex w-full items-center gap-2 border-b px-4 py-2.5 text-left text-xs text-muted-foreground transition-colors hover:bg-muted/50"
           onClick={() => open()}
         >
           <span>改了 {files.length} 个文件</span>
@@ -32,7 +32,7 @@ export function ChangeCard({ files, cwd, tools, partial }: { files: TurnChange[]
           <button
             key={f.path}
             type="button"
-            className="flex w-full min-w-0 items-center gap-2.5 px-3.5 py-2.5 text-left transition-colors not-last:border-b hover:bg-muted/50"
+            className="flex w-full min-w-0 items-center gap-3 px-4 py-3 text-left transition-colors not-last:border-b hover:bg-muted/50"
             onClick={() => open(f.path)}
             title={f.path}
           >
@@ -47,13 +47,13 @@ export function ChangeCard({ files, cwd, tools, partial }: { files: TurnChange[]
       {files.length > shown.length && (
         <button
           type="button"
-          className="w-full px-3.5 py-2 text-left text-xs text-muted-foreground transition-colors hover:bg-muted/50"
+          className="w-full px-4 py-2.5 text-left text-xs text-muted-foreground transition-colors hover:bg-muted/50"
           onClick={() => open()}
         >
           还有 {files.length - shown.length} 个文件
         </button>
       )}
-      {partial && <p className="border-t px-3.5 py-1.5 text-xs text-muted-foreground">这一轮开头的记录还没加载，往上翻加载后这里会补全</p>}
+      {partial && <p className="border-t px-4 py-2 text-xs text-muted-foreground">这一轮开头的记录还没加载，往上翻加载后这里会补全</p>}
     </div>
   )
 }

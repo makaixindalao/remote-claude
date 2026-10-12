@@ -16,8 +16,8 @@ export function SideTerminal({ cwd, project }: { cwd: string; project: string })
   const [sig, setSig] = useState(0)
   const name = shellName(cwd)
   return (
-    <div className="flex min-h-0 w-full flex-col border-l md:w-1/2">
-      <div className="flex h-9 shrink-0 items-center gap-2 border-b px-3 text-xs text-muted-foreground">
+    <div className="flex min-h-0 flex-1 flex-col">
+      <div className="flex h-11 shrink-0 items-center gap-2 border-b pr-2 pl-3.5 text-xs text-muted-foreground">
         <SquareTerminalIcon className="size-3.5 shrink-0" />
         <span className="min-w-0 truncate font-mono" title={cwd}>
           {cwd}

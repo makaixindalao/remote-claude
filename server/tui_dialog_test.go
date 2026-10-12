@@ -199,7 +199,7 @@ func TestDialogRealTmux(t *testing.T) {
 	if _, err := exec.LookPath("tmux"); err != nil {
 		t.Skip("没有 tmux")
 	}
-	t.Setenv("TMUX_TMPDIR", t.TempDir())
+	tmuxTmp(t)
 	t.Setenv("RCWEB_STATE_DIR", t.TempDir())
 	s := &Server{cfg: &Config{TmuxBin: "tmux"}, settings: newSettingsStore(stateDir())}
 	s.status = newStatusStore(stateDir())
@@ -243,19 +243,19 @@ func TestDialogRealTmux(t *testing.T) {
 	if d.Title != "Bash command" || d.Body != "rm -f build/x\n清理" || d.Approve != 1 || d.Cursor != 0 || d.Options[1].Label != "Yes, and don't ask again" {
 		t.Fatalf("对话框 = %+v", d)
 	}
-	if err := h.chooseDialog("cc-pick", "别的对话框", 1); err == nil || chosen(out) != "" {
+	if _, err := h.chooseDialog("cc-pick", "别的对话框", 1); err == nil || chosen(out) != "" {
 		t.Fatalf("页面上看到的不是现在这个对话框，不能按：%v %q", err, chosen(out))
 	}
-	if err := h.chooseDialog("cc-pick", d.ID, 9); err == nil || chosen(out) != "" {
+	if _, err := h.chooseDialog("cc-pick", d.ID, 9); err == nil || chosen(out) != "" {
 		t.Fatalf("没有第 9 项：%v", err)
 	}
-	if err := h.chooseDialog("cc-pick", d.ID, 3); err != nil || chosen(out) != "3" {
+	if _, err := h.chooseDialog("cc-pick", d.ID, 3); err != nil || chosen(out) != "3" {
 		t.Fatalf("选第 3 项：%v，终端里选的是 %q", err, chosen(out))
 	}
 	if _, ok := s.readDialog("cc-pick"); ok {
 		t.Fatal("选完对话框应该关了")
 	}
-	if err := h.chooseDialog("cc-pick", d.ID, 1); err == nil {
+	if _, err := h.chooseDialog("cc-pick", d.ID, 1); err == nil {
 		t.Fatal("对话框不在了要报错")
 	}
 
@@ -458,5 +458,251 @@ func TestPermissionAutoApprove(t *testing.T) {
 	<-out
 	if len(notices) != 1 {
 		t.Fatalf("只有自动同意的那一次发通知：%+v", notices)
+	}
+}
+
+// 网页上的权限卡片和终端里弹着的框是同一个请求的两半：卡片挂着、刚答掉（终端里的还没来得及关）时都不能再显示成另一张卡，
+// 也不能让页面以为「得去终端处理」。真 tmux 里放一个不会自己关的假确认框，走真的 hook 命令
+func TestCardTwinDialog(t *testing.T) {
+	for _, bin := range []string{"tmux", "curl"} {
+		if _, err := exec.LookPath(bin); err != nil {
+			t.Skip("没有 " + bin)
+		}
+	}
+	tmuxTmp(t)
+	var s *Server
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { s.handleHook(w, r) }))
+	defer srv.Close()
+	s = hookServer(t, strings.TrimPrefix(srv.URL, "http://"))
+	s.cfg.TmuxBin = "tmux"
+	s.settings = newSettingsStore(stateDir())
+	defer s.tmux("kill-server").Run()
+	h := s.chats
+	dir := t.TempDir()
+
+	// 起一个弹着确认框的假 TUI（它不认 hook 的决定，框一直在，除非按回车），订上这间屋子推出来的消息
+	open := func(name string) (*room, TUIDialog, chan []byte, string) {
+		t.Helper()
+		out := filepath.Join(dir, name)
+		if b, err := s.tmux("new-session", "-d", "-s", name, "-x", "80", "-y", "24", "sh -c "+shq(fakeDialogTUI(out, "Do you want to proceed?"))).CombinedOutput(); err != nil {
+			t.Fatalf("%v %s", err, b)
+		}
+		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+			if d, ok := s.readDialog(name); ok && len(d.Options) == 3 {
+				rm := h.room(name)
+				sub := &subscriber{ch: make(chan []byte, 256)}
+				rm.mu.Lock()
+				rm.subs[sub] = struct{}{}
+				rm.mu.Unlock()
+				return rm, d, sub.ch, out
+			}
+		}
+		t.Fatal("没认出对话框")
+		return nil, TUIDialog{}, nil, ""
+	}
+	type pushed struct {
+		Type   string     `json:"type"`
+		ID     string     `json:"id"`
+		Dialog *TUIDialog `json:"dialog"`
+		Chat   *ChatInfo  `json:"chat"`
+	}
+	// 到现在为止推了哪些（不等）
+	drain := func(ch chan []byte) (msgs []pushed) {
+		for {
+			select {
+			case b := <-ch:
+				var m pushed
+				_ = json.Unmarshal(b, &m)
+				msgs = append(msgs, m)
+			default:
+				return msgs
+			}
+		}
+	}
+	types := func(msgs []pushed) (out []string) {
+		for _, m := range msgs {
+			out = append(out, m.Type)
+		}
+		return out
+	}
+	hookCmd := func(name string) string {
+		var settings struct {
+			Hooks map[string][]struct {
+				Hooks []struct{ Command string } `json:"hooks"`
+			} `json:"hooks"`
+		}
+		must(t, json.Unmarshal([]byte(s.claudeHookSettings(name)), &settings))
+		return settings.Hooks["PermissionRequest"][0].Hooks[0].Command
+	}
+	// claude 来问了（hook 挂上，等网页上的决定）；返回 hook 的输出、挂上的那张卡片
+	ask := func(name, tool string, rm *room, n int) (chan string, *PermissionReq) {
+		t.Helper()
+		out := make(chan string, 1)
+		cmd := exec.Command("sh", "-c", hookCmd(name))
+		cmd.Stdin = strings.NewReader(`{"hook_event_name":"PermissionRequest","tool_name":"` + tool + `","tool_input":{"command":"rm -f build/x"}}`)
+		go func() {
+			b, _ := cmd.Output()
+			out <- string(b)
+		}()
+		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+			rm.mu.Lock()
+			var p *PermissionReq
+			if len(rm.pending) == n {
+				p = rm.pending[n-1]
+			}
+			rm.mu.Unlock()
+			if p != nil {
+				return out, p
+			}
+		}
+		t.Fatal("请求没挂上")
+		return nil, nil
+	}
+	// 在卡片上答，等 hook 那头收到、卡片撤掉
+	answer := func(name string, rm *room, out chan string, p *PermissionReq, choice string, left int) {
+		t.Helper()
+		must(t, h.respond(name, PermissionAnswer{ID: p.ID, Choice: choice}))
+		if o := <-out; !strings.Contains(o, `"behavior":"`+choice+`"`) {
+			t.Fatalf("hook 收到的决定 = %q", o)
+		}
+		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+			rm.mu.Lock()
+			n := len(rm.pending)
+			rm.mu.Unlock()
+			if n == left {
+				return
+			}
+		}
+		t.Fatal("卡片没撤掉")
+	}
+	look := func(name string, rm *room) {
+		t.Helper()
+		a, ok := s.status.chat(name)
+		if !ok {
+			t.Fatal("没有这个对话的状态")
+		}
+		h.lookAtPane(rm, a)
+	}
+	// 屋子里记的：页面上那张「终端里的选择」卡、「终端里弹着框」的标记
+	shown := func(rm *room) (string, bool) {
+		rm.mu.Lock()
+		defer rm.mu.Unlock()
+		if rm.tui == nil {
+			return "", rm.dialog
+		}
+		return rm.tui.ID, rm.dialog
+	}
+	state := func(name string) agentState {
+		a, _ := s.status.get(name)
+		return a
+	}
+
+	// ---- 卡片挂着：终端里那个框不重复显示 ----
+	rm, d, ch, picked := open("cc-twin")
+	out, p := ask("cc-twin", "Bash", rm, 1)
+	look("cc-twin", rm)
+	if id, alone := shown(rm); id != "" || alone {
+		t.Fatalf("网页上有卡片时不该再显示终端里的：%q %v", id, alone)
+	}
+	drain(ch)
+
+	// ---- 答掉了，终端里的框还没关（真的 claude 要等 hook 的输出回去才关）----
+	answer("cc-twin", rm, out, p, "allow", 0)
+	msgs := drain(ch)
+	last := msgs[len(msgs)-1]
+	// 「卡片没了」带着新的状态：不再是等你回答，也没有「终端里弹着框」
+	if last.Type != "permission_done" || last.ID != p.ID || last.Chat == nil || last.Chat.Status != "running" || last.Chat.Pending != 0 || last.Chat.Dialog {
+		t.Fatalf("推了 %v，最后一条 = %+v %+v", types(msgs), last, last.Chat)
+	}
+	if a := state("cc-twin"); a.Status != "running" || a.Pending != "" || a.Detail != "" {
+		t.Fatalf("答完状态要当场改成在跑：%+v", a)
+	}
+	look("cc-twin", rm)
+	h.autoApproveDialog("cc-twin")
+	if id, alone := shown(rm); id != "" || alone || h.dialogs["cc-twin"] != nil {
+		t.Fatalf("刚答掉，终端里那个还没关的框不能当成新的：%q %v %+v", id, alone, h.dialogs["cc-twin"])
+	}
+	for _, m := range drain(ch) {
+		if m.Dialog != nil || (m.Chat != nil && (m.Chat.Dialog || m.Chat.Status == "waiting")) {
+			t.Fatalf("不该推这条：%+v %+v", m, m.Chat)
+		}
+	}
+	if b, _ := os.ReadFile(picked); len(b) != 0 {
+		t.Fatalf("没人在终端里按过键：%q", b)
+	}
+
+	// ---- 过了宽限还在：决定没送到，照常显示出来让人处理 ----
+	rm.mu.Lock()
+	rm.settled = time.Now().Add(-settleGrace - time.Second)
+	rm.mu.Unlock()
+	look("cc-twin", rm)
+	if id, alone := shown(rm); id != d.ID || !alone {
+		t.Fatalf("过了宽限要显示：%q %v", id, alone)
+	}
+	if msgs := drain(ch); len(msgs) == 0 || msgs[0].Type != "dialog" || msgs[0].Dialog == nil || msgs[0].Dialog.ID != d.ID {
+		t.Fatalf("推了 %v", types(msgs))
+	}
+
+	// ---- 终端里的框先被认出来、显示成卡了，hook 的请求随后才到：收掉那张，留卡片 ----
+	out, p = ask("cc-twin", "Bash", rm, 1)
+	msgs = drain(ch)
+	if len(msgs) < 2 || msgs[0].Type != "dialog" || msgs[0].Dialog != nil || msgs[1].Type != "permission" {
+		t.Fatalf("请求来了要先收掉终端那张：%v", types(msgs))
+	}
+	if id, alone := shown(rm); id != "" || alone {
+		t.Fatalf("收掉以后：%q %v", id, alone)
+	}
+	// 没来得及再看一眼窗格就答了：还是它
+	answer("cc-twin", rm, out, p, "deny", 0)
+	look("cc-twin", rm)
+	if id, alone := shown(rm); id != "" || alone {
+		t.Fatalf("答得再快，终端里那个也不能闪出来：%q %v", id, alone)
+	}
+	// 拒绝了：claude 不会再报这个工具的事，状态也得当场改
+	if a := state("cc-twin"); a.Status != "running" || a.Activity != "thinking" {
+		t.Fatalf("拒绝以后：%+v", a)
+	}
+
+	// ---- 刚答掉、终端里换了一个别的框：是新弹的，不等宽限 ----
+	rm.mu.Lock()
+	rm.twin = "别的框"
+	rm.mu.Unlock()
+	look("cc-twin", rm)
+	if id, alone := shown(rm); id != d.ID || !alone {
+		t.Fatalf("换了一个框要马上显示：%q %v", id, alone)
+	}
+
+	// ---- 并行的两个请求：答掉一个，另一个还挂着，还是等你回答 ----
+	rm, _, ch, _ = open("cc-two")
+	out1, p1 := ask("cc-two", "Bash", rm, 1)
+	out2, p2 := ask("cc-two", "Edit", rm, 2)
+	drain(ch)
+	answer("cc-two", rm, out1, p1, "allow", 1)
+	msgs = drain(ch)
+	if last = msgs[len(msgs)-1]; last.Type != "permission_done" || last.Chat == nil || last.Chat.Status != "waiting" || last.Chat.Pending != 1 {
+		t.Fatalf("还有一张卡片：%v %+v", types(msgs), last.Chat)
+	}
+	look("cc-two", rm)
+	if id, alone := shown(rm); id != "" || alone {
+		t.Fatalf("还有卡片挂着：%q %v", id, alone)
+	}
+	answer("cc-two", rm, out2, p2, "allow", 0)
+	if a := state("cc-two"); a.Status != "running" {
+		t.Fatalf("都答完了：%+v", a)
+	}
+
+	// ---- 框关了（输入框回来了）：记的那些清掉，之后再弹的是新的 ----
+	must(t, s.keys("cc-two", "Enter"))
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+		if _, ok := s.readDialog("cc-two"); !ok {
+			break
+		}
+	}
+	look("cc-two", rm)
+	rm.mu.Lock()
+	twin, settled := rm.twin, rm.settled
+	rm.mu.Unlock()
+	if twin != "" || !settled.IsZero() {
+		t.Fatalf("框关了还记着：%q %v", twin, settled)
 	}
 }

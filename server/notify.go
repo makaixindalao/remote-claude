@@ -30,6 +30,7 @@ type Notice struct {
 	Title string
 	Body  string
 	Tmux  string // tmux 会话名：点通知打开这个对话
+	Node  string // 哪台节点上的（主机收到节点报上来的通知时填，见 node.go）；空 = 这台自己的
 }
 
 var noticeKinds = []string{"done", "waiting", "error"}
@@ -88,6 +89,9 @@ func pendingText(tool string, input json.RawMessage) string {
 
 // notify 按设置把一条通知发到各条路上
 func (s *Server) notify(n Notice) {
+	if s.uplink != nil {
+		s.uplink.forward(n) // 这台是节点：报给主机，按那边的设置发。本机自己配了的照发
+	}
 	cfg := s.notifyConfig()
 	if slices.Contains(cfg.Off, n.Kind) {
 		return
@@ -106,11 +110,17 @@ func (s *Server) notifyConfig() NotifyConfig {
 
 // sendNotice 同时发给所有订阅的浏览器和配了的 App；only 非空就只发这一条路（设置页的「试一下」）
 func (s *Server) sendNotice(n Notice, cfg NotifyConfig, only string) []error {
-	path, topic := "/", ""
+	path, topic, tag := "/", "", "rcweb-"
 	if n.Tmux != "" {
 		path = "/#/c/" + url.PathEscape(n.Tmux) // 挂着 hooks 的都是 claude，打开它的网页对话（那里能切到终端）
+		id := n.Tmux
+		if n.Node != "" { // 节点上的：地址里带着是哪台（见 ui 的 lib/host.ts）；两台机器上可能有同名的 tmux 会话
+			path = "/#/@" + url.PathEscape(n.Node) + "/c/" + url.PathEscape(n.Tmux)
+			id = n.Node + ":" + n.Tmux
+		}
+		tag = "rcweb-" + id
 		// Topic 头只能是 32 个以内的 URL 安全字符，tmux 名里可能有中文
-		sum := sha256.Sum256([]byte(n.Tmux))
+		sum := sha256.Sum256([]byte(id))
 		topic = hex.EncodeToString(sum[:])[:32]
 	}
 	var (
@@ -130,7 +140,7 @@ func (s *Server) sendNotice(n Notice, cfg NotifyConfig, only string) []error {
 		}()
 	}
 	if only == "" || strings.HasPrefix(only, "https://") {
-		payload, _ := json.Marshal(map[string]string{"title": n.Title, "body": n.Body, "tag": "rcweb-" + n.Tmux, "url": path, "kind": n.Kind})
+		payload, _ := json.Marshal(map[string]string{"title": n.Title, "body": n.Body, "tag": tag, "url": path, "kind": n.Kind})
 		urgency := "high"
 		if n.Kind == "done" {
 			urgency = "normal"

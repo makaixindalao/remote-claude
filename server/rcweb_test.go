@@ -186,6 +186,16 @@ func TestUnderDirFollowsSymlinks(t *testing.T) {
 	}
 }
 
+// tmuxTmp：测试用自己的 tmux server，不碰机器上在跑的。socket 的路径有长度上限（一百来个字符），
+// macOS 上 t.TempDir() 在 /var/folders/… 底下，光它自己就超了，所以另找个短的
+func tmuxTmp(t *testing.T) {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "rcw")
+	must(t, err)
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	t.Setenv("TMUX_TMPDIR", dir)
+}
+
 func must(t *testing.T, err error) {
 	t.Helper()
 	if err != nil {
@@ -254,6 +264,34 @@ func TestHideProject(t *testing.T) {
 	s.cfg.Projects = []string{"app"}
 	if code := hide("tool", false); code != 200 || len(s.settings.get().HiddenProjects) != 0 {
 		t.Errorf("项目没了以后取消隐藏: %d %v", code, s.settings.get().HiddenProjects)
+	}
+}
+
+// 项目的「近 7 天」：只数没归档、最后一次写入在 7 天以内的会话
+func TestProjectsRecent(t *testing.T) {
+	t.Setenv("RCWEB_STATE_DIR", t.TempDir())
+	root := t.TempDir()
+	must(t, os.MkdirAll(filepath.Join(root, "app"), 0o755))
+	cfg := &Config{Root: root, Projects: []string{"app"}, ClaudeDir: t.TempDir(), CodexDir: t.TempDir(), GrokDir: t.TempDir(), Password: "x"}
+	s := newServer(cfg)
+
+	dir := filepath.Join(s.projectsDir(), mangle(filepath.Join(root, "app")))
+	must(t, os.MkdirAll(dir, 0o755))
+	now := time.Now()
+	session := func(id string, age time.Duration) {
+		path := filepath.Join(dir, id+".jsonl")
+		must(t, os.WriteFile(path, []byte("{}\n"), 0o644))
+		must(t, os.Chtimes(path, now.Add(-age), now.Add(-age)))
+	}
+	session("11111111-0000-4000-8000-000000000001", time.Minute)
+	session("11111111-0000-4000-8000-000000000002", 6*24*time.Hour)
+	session("11111111-0000-4000-8000-000000000003", 8*24*time.Hour)
+	session("11111111-0000-4000-8000-000000000004", time.Hour)
+	must(t, s.archive.set("11111111-0000-4000-8000-000000000004", true)) // 归档了的不算
+
+	p := s.projects()[0]
+	if p.Sessions != 3 || p.Archived != 1 || p.Recent != 2 {
+		t.Errorf("sessions=%d archived=%d recent=%d，应该是 3 / 1 / 2", p.Sessions, p.Archived, p.Recent)
 	}
 }
 

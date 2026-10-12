@@ -225,13 +225,17 @@ func (s *Server) handleHook(w http.ResponseWriter, r *http.Request) {
 			Context struct {
 				Size int `json:"context_window_size"`
 			} `json:"context_window"`
+			RateLimits *statusLineLimits `json:"rate_limits"`
 		}
-		if json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&sl) == nil && sl.Model != nil {
-			effort := ""
-			if sl.Effort != nil {
-				effort = sl.Effort.Level
+		if json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&sl) == nil {
+			s.limits.update(sl.RateLimits)
+			if sl.Model != nil {
+				effort := ""
+				if sl.Effort != nil {
+					effort = sl.Effort.Level
+				}
+				s.status.statusLine(name, sl.Model.ID, effort, sl.Context.Size)
 			}
-			s.status.statusLine(name, sl.Model.ID, effort, sl.Context.Size)
 		}
 		w.WriteHeader(http.StatusNoContent)
 		return
@@ -248,6 +252,9 @@ func (s *Server) handleHook(w http.ResponseWriter, r *http.Request) {
 	}
 	if in.Event == "Stop" {
 		in.background = s.chats.hasBackground(name) // 后台还有命令 / 子代理在跑：不算做完
+	}
+	if agent == agentClaude {
+		s.chats.retryHook(name, &in) // 连接断了的 StopFailure：排上自动重试
 	}
 	s.status.event(name, agent, in)
 	if in.Event == "PermissionRequest" && q.Get("w") == "1" {

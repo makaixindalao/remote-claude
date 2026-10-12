@@ -16,7 +16,7 @@ export function QueuedMessages({ items }: { items: QueuedMsg[] }) {
         const files = m.files || att?.files.length || 0
         return (
           <div key={m.id} className="flex max-w-[85%] animate-in flex-col items-end gap-1 duration-200 fade-in">
-            <div className="rounded-2xl rounded-br-md border border-dashed border-foreground/20 px-3.5 py-2 text-sm text-foreground/70">
+            <div className="rounded-2xl rounded-br-md border border-dashed border-foreground/20 px-4 py-2.5 text-sm text-foreground/70">
               {text && <p className="line-clamp-6 whitespace-pre-wrap break-words">{text}</p>}
               {files > 0 && (
                 <p className="mt-0.5 flex items-center gap-1 text-xs text-muted-foreground">

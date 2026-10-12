@@ -15,7 +15,8 @@ import { isChat } from '@/lib/api'
 import { MAX_FILE, pastedName, uploadFile } from '@/lib/attachments'
 import { agentOf } from '@/lib/agents'
 import { statusText } from '@/lib/palette'
-import { href, navigate } from '@/lib/route'
+import { usePane } from '@/lib/panes'
+import { href } from '@/lib/route'
 import { cn } from '@/lib/utils'
 
 // 整页终端：tmux 会话里跑着 Claude TUI（或 codex / grok / shell），所有交互命令都能用。
@@ -30,12 +31,13 @@ export function TermView({ session, project, mode, resume, newId }: { session: s
   const pick = useRef<HTMLInputElement>(null)
   const { tmux, projects, closeChat, closeTerminal, renameSession } = useData()
   const renaming = useRenaming()
+  const here = usePane() // 分着栏（lib/panes.ts）时这一页只是其中一栏
   const t = tmux.find((x) => x.name === session)
   // 认出了会话的 codex / grok：能跳到它的会话记录（归哪个项目按目录算，嵌套的归里面那个）
   const owner = t?.sessionId && !isChat(t) ? projects.filter((p) => t.path === p.path || t.path.startsWith(p.path + '/')).sort((a, b) => b.path.length - a.path.length)[0] : undefined
   const upload = useUploadToTerminal(pane)
   const dragging = useFileDrop(upload)
-  usePastedFiles(upload)
+  usePastedFiles(upload, here.active)
 
   return (
     <>
@@ -45,29 +47,29 @@ export function TermView({ session, project, mode, resume, newId }: { session: s
         // 认出了会话的 CLI 才有名称可改（普通终端显示的是 tmux 会话名）
         rename={t?.sessionId ? { value: t.title ?? '', ...renaming, onSave: (title) => renameSession(t.sessionId!, title) } : undefined}
       >
-        {/* codex / grok：模型、上下文和限额用了多少，有毛病写原因（窄屏上只留一个小三角） */}
-        <HealthChips health={t?.health} className="hidden max-w-80 lg:flex" />
-        <HealthMark health={t?.health} className="lg:hidden" />
+        {/* codex / grok：模型、上下文和限额用了多少，有毛病写原因（窄屏上、分栏里窄的那一栏只留一个小三角） */}
+        <HealthChips health={t?.health} className={cn('hidden max-w-80', !here.compact && 'lg:flex')} />
+        <HealthMark health={t?.health} className={cn(!here.compact && 'lg:hidden')} />
         {t?.status && (
           <Badge variant="outline" className="max-w-56 gap-1.5" title={[t.doing, t.detail].filter(Boolean).join('\n')}>
             <StatusDot status={t.status} agent={agentOf(t.agent)} />
-            <span className={cn('hidden shrink-0 sm:inline', statusText[t.status])}>{statusLabel[t.status]}</span>
-            {t.doing && <span className="hidden truncate text-muted-foreground md:inline">{t.doing}</span>}
+            <span className={cn('hidden shrink-0 @2xl/header:inline', statusText[t.status])}>{statusLabel[t.status]}</span>
+            {t.doing && <span className="hidden truncate text-muted-foreground @4xl/header:inline">{t.doing}</span>}
           </Badge>
         )}
-        <Badge variant="outline" className="gap-1.5">
+        <Badge variant="outline" className="gap-1.5" title={termStatusLabel[status]}>
           <span className={`size-2 rounded-full ${status === 'open' ? 'bg-emerald-500' : status === 'connecting' || status === 'retrying' ? 'animate-pulse bg-amber-500' : 'bg-muted-foreground/40'}`} />
-          {termStatusLabel[status]}
+          <span className={cn(here.compact && 'sr-only @md/header:not-sr-only')}>{termStatusLabel[status]}</span>
         </Badge>
         {t && isChat(t) && (
           <Button size="sm" asChild>
             <a href={href.chat(session)} aria-label="切到对话">
-              <MessageSquareIcon /> <span className="hidden sm:inline">对话</span>
+              <MessageSquareIcon /> <span className="hidden @2xl/header:inline">对话</span>
             </a>
           </Button>
         )}
         <Button size="sm" variant="outline" onClick={() => pick.current?.click()} aria-label="上传文件">
-          <PaperclipIcon /> <span className="hidden sm:inline">上传</span>
+          <PaperclipIcon /> <span className="hidden @2xl/header:inline">上传</span>
         </Button>
         <input
           ref={pick}
@@ -81,7 +83,7 @@ export function TermView({ session, project, mode, resume, newId }: { session: s
           }}
         />
         <Button size="sm" variant="outline" onClick={() => setSig((n) => n + 1)} aria-label="重新连接">
-          <RotateCcwIcon /> <span className="hidden sm:inline">重新连接</span>
+          <RotateCcwIcon /> <span className="hidden @2xl/header:inline">重新连接</span>
         </Button>
         {/* 关掉这个 tmux 会话（里面的程序一起结束）；是对话的话会话记录还在 */}
         {t && (
@@ -102,7 +104,7 @@ export function TermView({ session, project, mode, resume, newId }: { session: s
                   <a href={href.session(owner.name, t.sessionId!, agentOf(t.agent))}>查看会话记录</a>
                 </DropdownMenuItem>
               )}
-              <DropdownMenuItem variant="destructive" onClick={() => (isChat(t) ? closeChat(t) : closeTerminal(t)).then((ok) => ok && navigate(href.home()))}>
+              <DropdownMenuItem variant="destructive" onClick={() => (isChat(t) ? closeChat(t) : closeTerminal(t)).then((ok) => ok && here.navigate(href.home()))}>
                 <XIcon /> {isChat(t) ? '结束对话' : '关闭终端'}
               </DropdownMenuItem>
             </DropdownMenuContent>
@@ -144,14 +146,15 @@ function useUploadToTerminal(pane: React.RefObject<TerminalHandle | null>) {
 }
 
 // 粘贴：剪贴板里有文件（截图、复制的文件）就上传；纯文字照常交给终端。
-// 从网页复制的富文本常常顺带一张图，有正经文字的时候当文字粘
-function usePastedFiles(upload: (files: File[]) => void) {
+// 从网页复制的富文本常常顺带一张图，有正经文字的时候当文字粘。
+// active：分着栏时只有当前栏的终端接 —— 不然在旁边那一栏的输入框里贴图，也被这里截走
+function usePastedFiles(upload: (files: File[]) => void, active: () => boolean) {
   const cb = useRef(upload)
   cb.current = upload
   useEffect(() => {
     const onPaste = (e: ClipboardEvent) => {
       const dt = e.clipboardData
-      if (!dt?.files.length) return
+      if (!dt?.files.length || !active()) return
       if (dt.types.includes('text/html') && dt.getData('text/plain').trim()) return
       e.preventDefault()
       e.stopPropagation()

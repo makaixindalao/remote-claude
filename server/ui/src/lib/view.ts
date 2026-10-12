@@ -5,16 +5,20 @@ import { useSyncExternalStore } from 'react'
 // merged：连续的工具调用合成一行摘要（「运行了 4 个命令」）；compact：摘要点开的样子，一个调用一行、参数和输出收着
 // （点开单个调用时输出截短）；expanded：每个调用都展开，输出全部显示
 export type ToolMode = 'merged' | 'compact' | 'expanded'
-export type ViewPrefs = { thinking: boolean; tools: ToolMode; terminal: boolean }
+// panelWidth：右半屏（终端 / 文件 / diff）占整行的比例，拖它左边那条线调
+export type ViewPrefs = { thinking: boolean; tools: ToolMode; terminal: boolean; panelWidth: number }
 
 const KEY = 'rcweb.view'
-const DEFAULTS: ViewPrefs = { thinking: false, tools: 'merged', terminal: false }
+const DEFAULTS: ViewPrefs = { thinking: false, tools: 'merged', terminal: false, panelWidth: 0.5 }
 const MODES: ToolMode[] = ['merged', 'compact', 'expanded']
+export const PANEL_MIN = 0.2
+export const PANEL_MAX = 0.8
 
 let state: ViewPrefs = (() => {
   try {
     const v = { ...DEFAULTS, ...JSON.parse(localStorage.getItem(KEY) ?? '{}') }
     if (!MODES.includes(v.tools)) v.tools = DEFAULTS.tools // 老版本存的 collapsed
+    if (!(v.panelWidth >= PANEL_MIN && v.panelWidth <= PANEL_MAX)) v.panelWidth = DEFAULTS.panelWidth
     return v
   } catch {
     return DEFAULTS

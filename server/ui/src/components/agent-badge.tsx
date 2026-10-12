@@ -7,7 +7,7 @@ import { cn } from '@/lib/utils'
 export function AgentBadge({ agent, className }: { agent?: Agent; className?: string }) {
   if (!agent || agent === 'claude') return null
   return (
-    <span className={cn('rc-chip shrink-0 px-1! py-0! text-3xs leading-4 font-medium', className)} style={{ '--c': agentColor[agent] } as CSSProperties}>
+    <span className={cn('rc-chip shrink-0 px-1.5! py-0! text-3xs leading-[1.125rem] font-medium', className)} style={{ '--c': agentColor[agent] } as CSSProperties}>
       {agentLabel[agent]}
     </span>
   )

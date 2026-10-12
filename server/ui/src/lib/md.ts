@@ -7,7 +7,7 @@
 //   - 裸 URL 自动成链接
 
 const escMap: Record<string, string> = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }
-const esc = (s: string) => s.replace(/[&<>"']/g, (c) => escMap[c])
+export const esc = (s: string) => s.replace(/[&<>"']/g, (c) => escMap[c])
 
 // 认得这些扩展名才当文件：宁可漏，别把「e.g.」「v1.5」这种当成文件
 const EXT =
@@ -22,7 +22,7 @@ const barePathRe = new RegExp(
 
 export const isFilePath = (s: string) => pathRe.test(s)
 
-const fileLink = (path: string, inner: string) => `<a class="file-link" data-path="${esc(path)}" role="button" tabindex="0">${inner}</a>`
+export const fileLink = (path: string, inner: string) => `<a class="file-link" data-path="${esc(path)}" role="button" tabindex="0">${inner}</a>`
 
 function inline(src: string) {
   const held: string[] = []
@@ -43,9 +43,10 @@ function inline(src: string) {
   return s.replace(/\u0000(\d+)\u0000/g, (_, i: string) => held[+i])
 }
 
-function codeBlock(lang: string, body: string) {
+// 整篇文件渲染（lib/doc.ts）用的也是这一份代码块 / mermaid 占位
+export function codeBlock(lang: string, body: string) {
   if (lang.toLowerCase() === 'mermaid') {
-    // 先把源码显示出来，markdown.tsx 按需加载 mermaid 后换成图
+    // 先把源码显示出来，lib/mermaid.ts 按需加载 mermaid 后换成图
     return `<div class="mermaid-block" data-src="${esc(body)}"><pre><code>${esc(body)}</code></pre></div>`
   }
   const langAttr = lang ? ` class="language-${esc(lang.toLowerCase())}"` : ''

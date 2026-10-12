@@ -1,17 +1,18 @@
 import { useSyncExternalStore } from 'react'
-import { termPrefix, type Agent } from '@/lib/agents'
+import { hasChat, termPrefix, type Agent } from '@/lib/agents'
+import { HOST, hostHash } from '@/lib/host'
 
 // 用 hash 路由：刷新、前进后退、把链接发到手机上都能回到同一个页面，后端也不用管前端路由
 
-// 设置页的分页：外观只存在浏览器里，对话（新对话的默认模型这些）、终端、通知、reclaude、Remote Control 是 VPS 上的设置
-export type SettingsTab = 'appearance' | 'chat' | 'term' | 'notify' | 'reclaude' | 'rc'
+// 设置页的分页：外观只存在浏览器里，对话（新对话的默认模型这些）、快捷命令、终端、通知、reclaude、Remote Control 是 VPS 上的设置
+export type SettingsTab = 'appearance' | 'chat' | 'quick' | 'term' | 'notify' | 'reclaude' | 'rc'
 
 export type Route =
   | { name: 'home' }
   | { name: 'new'; project?: string }
   | { name: 'project'; project: string }
   | { name: 'session'; project: string; id: string; agent?: string }
-  | { name: 'chat'; id: string } // 网页对话，id 是 tmux 会话名（../../chat.go）
+  | { name: 'chat'; id: string } // 网页对话（claude / codex），id 是 tmux 会话名（../../chat.go）
   // newId：新对话预先定好的会话 ID（claude / grok 的 --session-id，见 ../../term.go）
   | { name: 'term'; session: string; project?: string; mode?: string; resume?: string; newId?: string }
   | { name: 'settings'; tab?: SettingsTab }
@@ -20,6 +21,7 @@ export type Route =
 export function parseHash(hash: string): Route {
   const [path, query = ''] = hash.replace(/^#/, '').split('?')
   const parts = path.split('/').filter(Boolean).map(decodeURIComponent)
+  if (parts[0]?.startsWith('@')) parts.shift() // 看的是哪台机器（lib/host.ts），和是哪个页面无关
   const q = new URLSearchParams(query)
   const opt = (k: string) => q.get(k) ?? undefined
   switch (parts[0]) {
@@ -41,29 +43,38 @@ export function parseHash(hash: string): Route {
     case 'demo':
       return { name: 'demo' }
     case 'settings':
-      return { name: 'settings', tab: (['chat', 'term', 'notify', 'reclaude', 'rc'] as const).find((t) => t === parts[1]) ?? 'appearance' }
+      return { name: 'settings', tab: (['chat', 'quick', 'term', 'notify', 'reclaude', 'rc'] as const).find((t) => t === parts[1]) ?? 'appearance' }
   }
   return { name: 'home' }
 }
 
-export const href = {
-  home: () => '#/',
-  // 新对话：选项目，claude 是网页对话、codex / grok 直接开终端（views/new-chat.tsx）
-  newSession: (project?: string) => (project ? `#/new?project=${encodeURIComponent(project)}` : '#/new'),
-  project: (p: string) => `#/p/${encodeURIComponent(p)}`,
-  // claude 的会话不带 agent 参数，老链接照样能用
-  session: (p: string, id: string, agent?: Agent) =>
-    `#/s/${encodeURIComponent(p)}/${id}${agent && agent !== 'claude' ? `?agent=${agent}` : ''}`,
-  chat: (id: string) => `#/c/${encodeURIComponent(id)}`,
-  // 正在某个 tmux 会话里跑的会话点进去是哪：claude 是网页对话，codex / grok 只有终端
-  running: (tmux: string, agent?: Agent): string => (!agent || agent === 'claude' ? href.chat(tmux) : href.term(tmux, { mode: 'attach' })),
-  term: (session: string, opts: { project?: string; mode?: 'attach' | 'shell' | Agent; resume?: string; new?: string } = {}) => {
+// 某台机器上的页面地址。平时用下面的 href（现在看的这台，换了机器它跟着换）；指到别的机器上去的用 hrefOn(那台)，点了就换过去
+function hrefs(host: () => string) {
+  const at = (h: string) => hostHash(h, host())
+  const chat = (id: string) => at(`#/c/${encodeURIComponent(id)}`)
+  const term = (session: string, opts: { project?: string; mode?: 'attach' | 'shell' | Agent; resume?: string; new?: string } = {}) => {
     const q = new URLSearchParams(Object.entries(opts).filter((kv): kv is [string, string] => !!kv[1]))
-    return `#/t/${encodeURIComponent(session)}${q.size ? `?${q}` : ''}`
-  },
-  demo: () => '#/demo',
-  settings: (tab?: SettingsTab) => (tab && tab !== 'appearance' ? `#/settings/${tab}` : '#/settings'),
+    return at(`#/t/${encodeURIComponent(session)}${q.size ? `?${q}` : ''}`)
+  }
+  return {
+    home: () => at('#/'),
+    // 新对话：选项目、选 CLI，claude / codex 是网页对话、grok 直接开终端（views/new-chat.tsx）
+    newSession: (project?: string) => at(project ? `#/new?project=${encodeURIComponent(project)}` : '#/new'),
+    project: (p: string) => at(`#/p/${encodeURIComponent(p)}`),
+    // claude 的会话不带 agent 参数，老链接照样能用
+    session: (p: string, id: string, agent?: Agent) =>
+      at(`#/s/${encodeURIComponent(p)}/${id}${agent && agent !== 'claude' ? `?agent=${agent}` : ''}`),
+    chat,
+    // 正在某个 tmux 会话里跑的会话点进去是哪：claude / codex 是网页对话，grok 只有终端
+    running: (tmux: string, agent?: Agent): string => (hasChat(agent) ? chat(tmux) : term(tmux, { mode: 'attach' })),
+    term,
+    demo: () => at('#/demo'),
+    settings: (tab?: SettingsTab) => at(tab && tab !== 'appearance' ? `#/settings/${tab}` : '#/settings'),
+  }
 }
+
+export const href = hrefs(() => HOST)
+export const hrefOn = (host: string) => (host === HOST ? href : hrefs(() => host))
 
 export const navigate = (h: string) => {
   location.hash = h

@@ -1,6 +1,7 @@
 // 和 rcweb 后端（../../*.go）对应的类型与请求封装
 import type { Agent } from '@/lib/agents'
 import { checkBuild } from '@/lib/build'
+import { hostEpoch, hostPath } from '@/lib/host'
 
 export type Block = {
   t: 'text' | 'thinking' | 'tool_use' | 'tool_result' | 'image'
@@ -46,6 +47,7 @@ export type Project = {
   sessions: number // 没归档的
   archived: number
   agents?: Partial<Record<Agent, number>> // 没归档的会话按 CLI 分
+  recent?: number // 没归档的里面，近 7 天有过动静的；老版本的节点不报这一项
   lastActive: number
   discovered?: boolean
   hidden?: boolean // 页面上隐藏了：列表里不列，按名字照样打得开（../../projects.go 的 handleProjectHide）
@@ -74,7 +76,7 @@ export type TmuxSession = {
   lastActive?: number // 上面两个里新的那个：多久没动静了
   idle?: boolean // 里面什么都没在跑（空 shell、程序已经退了的空壳），关掉不用确认
   expiresAt?: number // 闲着的终端到这个时间自动关掉（../../tmux_reap.go）
-  chat?: boolean // 能当网页对话打开：claude，rcweb 知道它的会话
+  chat?: boolean // 能当网页对话打开：claude / codex，rcweb 知道它的会话
   doing?: string // 在干什么，一句话：运行 sleep 8 / 思考中 / 正在回复（认出了会话的 CLI 才有）
   health?: AgentHealth // codex / grok 的健康状况
   path: string
@@ -105,13 +107,20 @@ export type AgentStatus = 'running' | 'waiting' | 'background' | 'done' | 'idle'
 
 export type ChatState = 'idle' | 'running'
 
-// tmux 里的 claude（rcweb 起的，或者扫出来的）都能当网页对话打开，对话 ID 就是 tmux 会话名
+// tmux 里的 claude / codex（rcweb 起的，或者扫出来的）都能当网页对话打开，对话 ID 就是 tmux 会话名
 export const isChat = (t: Pick<TmuxSession, 'chat'>) => !!t.chat
 
-// 列进「对话」的：网页对话，加上认出来在跑 codex / grok 的终端（点进去是终端）；其余的是普通终端
+// 列进「对话」的：网页对话，加上认出来在跑 grok 的终端（点进去是终端）；其余的是普通终端
 export const isAgent = (t: Pick<TmuxSession, 'chat' | 'agent'>) => !!t.chat || !!t.agent
 
-// 网页对话（见 ../../chat.go）：tmux 里跑着的、挂着 hooks 的 claude，id 就是 tmux 会话名
+// 回复到一半连接断了，正等着自动重试（见 ../../auto_retry.go）
+export type RetryInfo = {
+  attempt: number // 这是第几次重试（从 1 数）
+  max: number // 最多几次
+  at?: number // 到这个时刻（服务器的毫秒）发；没有 = 正在发
+}
+
+// 网页对话（见 ../../chat.go、../../chat_codex.go）：tmux 里跑着的 claude / codex，id 就是 tmux 会话名
 export type ChatInfo = {
   id: string
   agent?: Agent
@@ -130,6 +139,7 @@ export type ChatInfo = {
   effort: string // 没选时也是具体的一档（模型自己的那档）
   pending: number
   dialog?: boolean // TUI 里弹着对话框（没有输入框）。认得出来的显示成卡片（TuiDialog），认不出来的得去终端
+  retry?: RetryInfo // status 是 error 时：连接断了，正等着自动重试
 }
 
 // 还没进记录的消息（../../queue.go）：sending = rcweb 还在往终端里打字；queued = 终端收下了，排着等 Claude 做完手上这一步
@@ -166,12 +176,22 @@ export type TuiDialog = {
   title?: string
   body?: string
   question?: string
-  options: { n: number; label: string; desc?: string }[]
+  options: { n: number; label: string; desc?: string; kind?: RewindKind }[]
   cursor: number // 终端里光标停在第几项（下标）
   hint?: string
   approve?: number // 是权限确认的话，「同意」是几号
   autoAt?: number // 到这个时刻（服务器的毫秒）没人处理就自动同意；没有 = 不会
+  // 回退（../../rewind.go）：rewind 是确认框，rewind-list 是终端里开着的回退列表；没有是普通的选择列表
+  kind?: 'rewind' | 'rewind-list'
+  quote?: string // 要回退到的那条消息，终端里引用的第一行
+  ago?: string // 终端里的原话：48s ago
+  changes?: string // 恢复代码会撤掉的改动，终端里的原话：+1 -1 in a.txt、No code changes
+  busy?: string // 选了压缩，正在做：Summarizing…
+  index?: number // 那条消息在会话里的下标；认不出是哪条时没有
 }
+
+// 回退确认框里的选项（终端里的原话认出来的）
+export type RewindKind = 'both' | 'conversation' | 'code' | 'summarize-from' | 'summarize-to' | 'cancel'
 
 export type PermissionAnswer = {
   id: string
@@ -180,23 +200,41 @@ export type PermissionAnswer = {
   message?: string
 }
 
-export async function api<T>(path: string, init?: { method?: string; body?: unknown }): Promise<T> {
-  const res = await fetch(path, {
-    method: init?.method ?? 'GET',
-    headers: init?.body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
-    body: init?.body !== undefined ? JSON.stringify(init.body) : undefined,
-  })
+// 请求发给现在看的那台机器（节点的经主机转，见 lib/host.ts）。hub：只有主机才有的东西（登录、通知的设置、机器列表），
+// 不管现在看的是哪台都直接找主机。
+// 等应答的时候换了机器：问它的那份页面已经拆了，这份应答（成功也好、出错也好）谁也不给 —— 不然上一台的东西会被
+// 记到这一台名下（缓存、新对话的默认值），或者替一个已经不在的页面弹出错提示
+export async function api<T>(path: string, init?: { method?: string; body?: unknown; hub?: boolean }): Promise<T> {
+  const epoch = hostEpoch()
+  const gone = () => !init?.hub && epoch !== hostEpoch()
+  const never = () => new Promise<never>(() => {})
+  let res: Response
+  try {
+    res = await fetch(init?.hub ? path : hostPath(path), {
+      method: init?.method ?? 'GET',
+      headers: init?.body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
+      body: init?.body !== undefined ? JSON.stringify(init.body) : undefined,
+    })
+  } catch (e) {
+    if (gone()) return never()
+    throw e
+  }
   checkBuild(res.headers.get('X-Rcweb-Build'))
   if (res.status === 401) {
     window.dispatchEvent(new Event('rcweb:unauthorized'))
     throw new Error('登录已失效')
   }
   const data = await res.json().catch(() => ({}))
+  if (gone()) return never()
   if (!res.ok) throw new Error(data.error || `${res.status} ${res.statusText}`)
   return data as T
 }
 
-export const wsURL = (path: string) => `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}${path}`
+export const wsURL = (path: string) => `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}${hostPath(path)}`
+
+// 能选的一台机器（../../node.go 的 Machine）。host 是地址里用的：'' = 打开的这台服务器自己，别的是连在它上面的节点。
+// sessions 没有 = 没取（就是页面现在看的这台）、掉线了、没问出来
+export type Machine = { host: string; name: string; online: boolean; os?: string; since?: number; sessions?: TmuxSession[] | null }
 
 // claude 对 initialize 的应答（../../catalog.go 里裁剪过）：可选模型、斜杠命令、agents
 export type ModelInfo = {

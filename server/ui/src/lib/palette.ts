@@ -22,6 +22,9 @@ export const modeColor: Record<string, string> = {
   auto: 'var(--rc-mode-auto)',
   dontAsk: 'var(--rc-mode-auto)',
   bypassPermissions: 'var(--rc-error)',
+  // codex 的四档（lib/agents.ts）
+  'ask-for-approval': 'var(--muted-foreground)',
+  'approve-for-me': 'var(--rc-mode-auto)',
   'read-only': 'var(--rc-mode-plan)',
   'full-access': 'var(--rc-error)',
 }

@@ -41,6 +41,8 @@ type Settings struct {
 	TermIdleHours *int `json:"termIdleHours,omitempty"`
 	// 权限确认等多少秒没人处理就自动同意（见 tui_dialog.go）。nil = 没设过，用 defaultAutoApproveSecs；0 = 不自动
 	AutoApproveSecs *int `json:"autoApproveSecs,omitempty"`
+	// 输入框上方那一排快捷命令（见 quick_commands.go）。nil = 没设过，用 defaultQuickCommands；空数组 = 删光了
+	QuickCommands *[]QuickCommand `json:"quickCommands,omitempty"`
 }
 
 type settingsStore struct {

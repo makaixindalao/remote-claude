@@ -6,7 +6,7 @@ import (
 	"net/http"
 )
 
-// 新对话用什么模型 / effort / 权限模式（只有 claude 有网页对话）。设置页里每一项都可以选「和上次一致」；
+// 新对话用什么模型 / effort / 权限模式，claude 和 codex 各记各的。设置页里每一项都可以选「和上次一致」；
 // 上次用的也记在这里（输入框里一改就记），所以手机和电脑是同一套。存在 settings.json 的 chat 下。
 
 // ChatPrefs：Defaults 里空着的一项 = 和上次一致（用 Last 里的）
@@ -86,8 +86,8 @@ func (s *Server) handlePrefsSave(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	agent := normAgent(body.Agent)
-	if agent != agentClaude {
-		writeErr(w, http.StatusBadRequest, "只有 claude 有网页对话")
+	if !chatAgent(agent) {
+		writeErr(w, http.StatusBadRequest, agentName(agent)+" 没有网页对话")
 		return
 	}
 	for _, c := range []struct {

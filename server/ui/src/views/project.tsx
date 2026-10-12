@@ -8,7 +8,7 @@ import {
   EyeIcon,
   EyeOffIcon,
   GitBranchIcon,
-  MessageSquarePlusIcon,
+  PlusIcon,
   SquareTerminalIcon,
   Trash2Icon,
 } from 'lucide-react'
@@ -18,6 +18,7 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigge
 import { Skeleton } from '@/components/ui/skeleton'
 import { AgentBadge } from '@/components/agent-badge'
 import { NotFound } from '@/components/not-found'
+import { Glide } from '@/components/glide'
 import { PageHeader } from '@/components/page-header'
 import { StartComposer } from '@/components/start-composer'
 import { StatusDot, statusLabel } from '@/components/state-dot'
@@ -82,9 +83,9 @@ export function ProjectView({ project }: { project: string }) {
       <PageHeader title={project} subtitle={p && [p.hidden && '已隐藏', p.path].filter(Boolean).join(' · ')}>
         {/* 新对话：每次新开一个 tmux 会话（claude 是网页对话）；「终端」接回这个项目共用的那个（和 Mac 上 scc 是同一个） */}
         {p?.exists && (
-          <Button size="sm" asChild>
+          <Button variant="cta" size="sm" asChild>
             <a href={href.newSession(project)}>
-              <MessageSquarePlusIcon /> <span className="hidden sm:inline">新对话</span>
+              <PlusIcon /> <span className="hidden @2xl/header:inline">新对话</span>
             </a>
           </Button>
         )}
@@ -92,7 +93,7 @@ export function ProjectView({ project }: { project: string }) {
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
               <Button size="sm" variant="outline">
-                <SquareTerminalIcon /> <span className="hidden sm:inline">终端</span>
+                <SquareTerminalIcon /> <span className="hidden @2xl/header:inline">终端</span>
                 <ChevronDownIcon />
               </Button>
             </DropdownMenuTrigger>
@@ -110,7 +111,7 @@ export function ProjectView({ project }: { project: string }) {
             <Button size="sm" variant="outline" disabled={!p?.exists} asChild={!!p?.exists}>
               {p?.exists ? (
                 <a href={href.term(termName(p.path), { project, mode: 'claude' })}>
-                  <SquareTerminalIcon /> <span className="hidden sm:inline">终端</span>
+                  <SquareTerminalIcon /> <span className="hidden @2xl/header:inline">终端</span>
                 </a>
               ) : (
                 <span>终端</span>
@@ -147,32 +148,37 @@ export function ProjectView({ project }: { project: string }) {
         </NotFound>
       ) : (
         <div className="min-h-0 flex-1 overflow-y-auto">
-          <div className="mx-auto max-w-3xl p-4 md:p-6">
-            <div className="mb-4 inline-flex rounded-lg bg-muted p-0.5">
+          <div className="mx-auto max-w-3xl p-4 md:p-8">
+            <div className="relative isolate mb-5 inline-flex rounded-xl bg-muted p-1">
+              {/* 选中的那格底下垫的底，换一格时滑过去 */}
+              <Glide selector='[aria-pressed="true"]' className="bg-background shadow-xs" />
               {filters.map(([f, label, n]) => (
                 <button
                   key={f}
+                  aria-pressed={filter === f}
                   onClick={() => setFilter(f)}
                   className={cn(
-                    'rounded-md px-3 py-1 text-sm text-muted-foreground transition-colors',
-                    filter === f && 'bg-background font-medium text-foreground shadow-xs',
+                    'rounded-lg px-3.5 py-1.5 text-sm text-muted-foreground transition-colors hover:text-foreground',
+                    filter === f && 'font-medium text-foreground',
                   )}
                 >
                   {label}
-                  {n !== undefined && <span className="ml-1 text-xs tabular-nums opacity-60">{n}</span>}
+                  {n !== undefined && <span className="ml-1.5 text-xs tabular-nums opacity-60">{n}</span>}
                 </button>
               ))}
             </div>
             {used.length > 1 && (
-              <div className="mb-4 ml-2 inline-flex rounded-lg bg-muted p-0.5">
+              <div className="relative isolate mb-5 ml-2 inline-flex rounded-xl bg-muted p-1">
+                <Glide selector='[aria-pressed="true"]' className="bg-background shadow-xs" />
                 {(['all', ...used] as const).map((a) => (
                   <button
                     key={a}
+                    aria-pressed={only === a}
                     onClick={() => setOnly(a)}
-                    className={cn('rounded-md px-3 py-1 text-sm text-muted-foreground transition-colors', only === a && 'bg-background font-medium text-foreground shadow-xs')}
+                    className={cn('rounded-lg px-3.5 py-1.5 text-sm text-muted-foreground transition-colors hover:text-foreground', only === a && 'font-medium text-foreground')}
                   >
                     {a === 'all' ? '全部' : agentLabel[a]}
-                    {a !== 'all' && <span className="ml-1 text-xs tabular-nums opacity-60">{p?.agents?.[a]}</span>}
+                    {a !== 'all' && <span className="ml-1.5 text-xs tabular-nums opacity-60">{p?.agents?.[a]}</span>}
                   </button>
                 ))}
               </div>
@@ -182,7 +188,7 @@ export function ProjectView({ project }: { project: string }) {
             {!sessions && !error && (
               <div className="space-y-2">
                 {[0, 1, 2, 3].map((i) => (
-                  <Skeleton key={i} className="h-14 rounded-lg" />
+                  <Skeleton key={i} className="h-16 rounded-lg" />
                 ))}
               </div>
             )}
@@ -193,11 +199,11 @@ export function ProjectView({ project }: { project: string }) {
               <div className="divide-y rounded-xl border bg-card">
                 {shown.map((s) => {
                   return (
-                    <div key={s.id} className="group flex items-center gap-2 pr-2 transition-colors first:rounded-t-xl last:rounded-b-xl hover:bg-muted/50">
+                    <div key={s.id} className="group flex items-center gap-2 pr-3 transition-colors duration-200 hover:duration-75 first:rounded-t-xl last:rounded-b-xl hover:bg-muted/50">
                       <a
                         href={s.tmux && s.status ? href.running(s.tmux, s.agent) : href.session(project, s.id, agentOf(s.agent))}
                         title={`会话 ${s.id}`}
-                        className="flex min-w-0 flex-1 items-center gap-3 py-3 pl-4"
+                        className="flex min-w-0 flex-1 items-center gap-3 py-3.5 pl-4 md:pl-5"
                       >
                         {s.status && <StatusDot status={s.status} agent={agentOf(s.agent)} />}
                         <div className="min-w-0 flex-1">
@@ -205,7 +211,7 @@ export function ProjectView({ project }: { project: string }) {
                             <AgentBadge agent={s.agent} />
                             <span className="truncate">{s.title || <span className="text-muted-foreground">（无标题）</span>}</span>
                           </div>
-                          <div className="mt-0.5 flex items-center gap-2 text-xs text-muted-foreground">
+                          <div className="mt-1 flex items-center gap-2 text-xs text-muted-foreground">
                             <span>{timeAgo(s.mtime)}</span>
                             {s.status && <span className={cn('font-medium text-foreground', statusText[s.status])}>{statusLabel[s.status]}</span>}
                           </div>
@@ -219,7 +225,7 @@ export function ProjectView({ project }: { project: string }) {
                       </a>
                       <DropdownMenu>
                         <DropdownMenuTrigger asChild>
-                          <Button variant="ghost" size="icon-sm" aria-label="会话操作" className="opacity-60 group-hover:opacity-100">
+                          <Button variant="ghost" size="icon-sm" aria-label="会话操作" className="opacity-60 group-hover:opacity-100 aria-expanded:opacity-100">
                             <EllipsisIcon />
                           </Button>
                         </DropdownMenuTrigger>

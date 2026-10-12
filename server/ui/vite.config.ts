@@ -36,6 +36,9 @@ export default defineConfig({
     proxy: {
       '/api': { target: `http://${backend}`, changeOrigin: false, xfwd: true },
       '/ws': { target: `ws://${backend}`, ws: true, changeOrigin: false, xfwd: true },
+      // 别的机器（节点）的接口和 WebSocket 都在 /n/<机器名>/ 下面（../node.go）
+      // 写成正则、带上后面的斜杠：只写 '/n' 的话 /node_modules/… 也会被转给后端，开发模式下页面一片白
+      '^/n/': { target: `http://${backend}`, ws: true, changeOrigin: false, xfwd: true },
     },
   },
 })

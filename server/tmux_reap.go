@@ -21,9 +21,18 @@ import (
 
 const defaultTermIdleHours = 24
 
+// defaultTermIdle：没设过时用多少小时。节点上默认不自动关：那台机器（自己的电脑）上的 tmux 多半是手动开的，
+// 不像主机上攒着一堆网页开出来的 shell
+func (s *Server) defaultTermIdle() int {
+	if s.cfg.Hub != "" {
+		return 0
+	}
+	return defaultTermIdleHours
+}
+
 // termIdle：闲置多久自动关；0 = 不自动关
 func (s *Server) termIdle() time.Duration {
-	h := defaultTermIdleHours
+	h := s.defaultTermIdle()
 	if v := s.settings.get().TermIdleHours; v != nil {
 		h = *v
 	}
@@ -102,7 +111,7 @@ func (s *Server) handleTmuxKill(w http.ResponseWriter, r *http.Request) {
 
 // GET /api/term/cleanup：闲置多少小时自动关（0 = 不自动关）
 func (s *Server) handleTermCleanup(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, map[string]int{"idleHours": int(s.termIdle() / time.Hour), "defaultHours": defaultTermIdleHours})
+	writeJSON(w, map[string]int{"idleHours": int(s.termIdle() / time.Hour), "defaultHours": s.defaultTermIdle()})
 }
 
 func (s *Server) handleTermCleanupSave(w http.ResponseWriter, r *http.Request) {

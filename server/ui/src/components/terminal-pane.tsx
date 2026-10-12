@@ -3,10 +3,13 @@ import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import '@xterm/xterm/css/xterm.css'
 import { SquareTerminalIcon } from 'lucide-react'
+import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
 import { wsURL } from '@/lib/api'
 import { fontReady, fontStack, MONO_FALLBACK, termFontSize, useAppearance } from '@/lib/appearance'
-import { isTouch } from '@/lib/format'
+import { usePane } from '@/lib/panes'
+import { copyText } from '@/lib/clipboard'
+import { isMac, isTouch } from '@/lib/format'
 import { termStatusLabel, type TermStatus } from '@/lib/term-status'
 import { termTheme } from '@/lib/term-theme'
 import { cn } from '@/lib/utils'
@@ -35,6 +38,24 @@ const KEYS: [string, string][] = [
   ['⏎', '\r'],
 ]
 
+// 复制粘贴快捷键，照 macOS 终端和 Windows Terminal 的习惯：
+// Mac：⌘C 复制、⌘V 粘贴，Ctrl 组合键照旧给终端（^C 中断、^V 留给程序）。
+// Windows / Linux：Ctrl+C 有选中就复制、没选中照旧是中断；Ctrl+Shift+C、Ctrl+Insert 复制；
+// Ctrl+V、Ctrl+Shift+V、Shift+Insert 粘贴
+function clipboardKey(e: KeyboardEvent, mac: boolean): 'copy' | 'copy-or-key' | 'paste' | undefined {
+  const k = e.key.toLowerCase()
+  if (mac) {
+    if (!e.metaKey || e.ctrlKey || e.altKey) return
+    if (k === 'c') return 'copy'
+    if (k === 'v') return 'paste'
+    return
+  }
+  if (e.metaKey || e.altKey) return
+  if (e.ctrlKey && k === 'c') return e.shiftKey ? 'copy' : 'copy-or-key'
+  if (e.ctrlKey && k === 'v') return 'paste'
+  if (k === 'insert' && e.ctrlKey !== e.shiftKey) return e.ctrlKey ? 'copy' : 'paste'
+}
+
 type Props = {
   session: string
   mode?: string // claude（默认）/ codex / grok / shell / attach
@@ -60,6 +81,7 @@ export function TerminalPane({ session, mode, project, resume, newId, dir, statu
   const [status, setStatusState] = useState<TermStatus>('connecting')
   const [nonce, setNonce] = useState(0)
   const touch = isTouch()
+  const pane = usePane()
   const look = useAppearance()
   const fontFamily = fontStack('mono', look)
   const fontSize = termFontSize(look, touch)
@@ -99,6 +121,7 @@ export function TerminalPane({ session, mode, project, resume, newId, dir, statu
       fontFamily: MONO_FALLBACK,
       scrollback: 5000,
       macOptionIsMeta: true,
+      macOptionClickForcesSelection: true, // 下面左键拖选要用：Mac 上按住 Option 才强制让 xterm 选字
       theme: termTheme(follow),
     })
     const fit = new FitAddon()
@@ -109,6 +132,52 @@ export function TerminalPane({ session, mode, project, resume, newId, dir, statu
     fitRef.current = fit
     firstRef.current = true
 
+    const mac = isMac()
+    term.attachCustomKeyEventHandler((e) => {
+      const act = clipboardKey(e, mac)
+      if (!act) return true
+      if (act === 'paste') return false // 交给浏览器自己粘：HTTP 下读不了剪贴板，只有原生的 paste 事件拿得到，xterm 和传文件都接它
+      if (act === 'copy-or-key' && !term.hasSelection()) return true
+      if (e.type === 'keydown') {
+        e.preventDefault() // Chrome 里 Ctrl+Shift+C 本来是开开发者工具
+        if (term.hasSelection()) {
+          copyText(term.getSelection()).catch(() => toast.error('没能复制：浏览器不让写剪贴板'))
+          if (!mac) term.clearSelection() // Windows Terminal 的习惯：复制完取消选中，再按 Ctrl+C 就是中断
+        }
+      }
+      return false
+    })
+
+    // tmux 开着鼠标（set -g mouse on）时 xterm 把鼠标事件全交给 tmux，拖选进的是 tmux 的复制模式，
+    // 浏览器这边没有选区，复制不了。所以左键改成 xterm 自己选字：换成「按住强制选字的修饰键」
+    // （Mac 是 Option，别的是 Shift）重发一遍。滚轮、右键照旧给 tmux，滚上去翻历史再拖选也行
+    const onMouseDown = (e: MouseEvent) => {
+      if (!e.isTrusted || e.button !== 0 || term.modes.mouseTrackingMode === 'none') return
+      if (mac ? e.altKey : e.shiftKey) return // 本来就是强制选字
+      e.preventDefault() // 原来这些 xterm 会做：不然浏览器把焦点从终端挪走
+      e.stopPropagation()
+      e.target?.dispatchEvent(
+        new MouseEvent('mousedown', {
+          bubbles: true,
+          cancelable: true,
+          view: window,
+          detail: e.detail, // 双击选词、三击选行
+          screenX: e.screenX,
+          screenY: e.screenY,
+          clientX: e.clientX,
+          clientY: e.clientY,
+          button: e.button,
+          buttons: e.buttons,
+          ctrlKey: e.ctrlKey,
+          metaKey: e.metaKey,
+          shiftKey: true,
+          altKey: mac || e.altKey, // 非 Mac 上 Alt 是竖着选（列选），按着就保留
+        }),
+      )
+    }
+    const box = boxRef.current!
+    if (!touch) box.addEventListener('mousedown', onMouseDown, true)
+
     const subs = [
       term.onData((d) => send(d)),
       term.onBinary((d) => send(Uint8Array.from(d, (c) => c.charCodeAt(0) & 0xff))),
@@ -118,9 +187,10 @@ export function TerminalPane({ session, mode, project, resume, newId, dir, statu
       }),
     ]
     const ro = new ResizeObserver(() => fit.fit())
-    ro.observe(boxRef.current!)
+    ro.observe(box)
     return () => {
       subs.forEach((s) => s.dispose())
+      box.removeEventListener('mousedown', onMouseDown, true)
       ro.disconnect()
       term.dispose()
       termRef.current = null
@@ -200,7 +270,8 @@ export function TerminalPane({ session, mode, project, resume, newId, dir, statu
       setStatus('open')
       ws.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }))
       presence()
-      if (!touch) term.focus()
+      // 分着栏（lib/panes.ts）时只有当前栏的终端拿焦点：旁边那一栏的终端断线重连，不该把正在打的字抢走
+      if (!touch && pane.active()) term.focus()
     }
     ws.onmessage = (e) => term.write(typeof e.data === 'string' ? e.data : new Uint8Array(e.data))
     ws.onclose = (e) => {
@@ -260,7 +331,7 @@ export function TerminalPane({ session, mode, project, resume, newId, dir, statu
               key={label}
               size="sm"
               variant="outline"
-              className="shrink-0 font-mono"
+              className="shrink-0 px-2.5 font-mono"
               onPointerDown={(e) => e.preventDefault()}
               onClick={() => send(seq)}
             >

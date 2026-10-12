@@ -1,10 +1,12 @@
-import { createContext, memo, useContext, useEffect, useMemo, useState, type CSSProperties } from 'react'
+import { createContext, memo, useContext, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { BrainIcon, CheckCheckIcon, CheckIcon, ChevronRightIcon, CircleDotIcon, CpuIcon, Loader2Icon, XIcon } from 'lucide-react'
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible'
 import { AskedQuestion } from '@/components/ask-question'
 import { AttachmentList } from '@/components/attachments'
 import { ChangeCard } from '@/components/change-card'
 import { Markdown } from '@/components/markdown'
+import { Pin, PinContext } from '@/components/pin'
+import { RewindButton } from '@/components/rewind'
 import { Spark } from '@/components/spark'
 import { SubagentLog } from '@/components/subagents'
 import { useSubagentSource } from '@/lib/subagent-source'
@@ -228,7 +230,7 @@ const ToolGroup = memo(function ToolGroup({
   const color = toolColor(lead)
   return (
     <Collapsible defaultOpen={defaultOpen}>
-      <CollapsibleTrigger className="group/tg flex max-w-full min-w-0 items-center gap-1.5 py-0.5 text-left text-sm text-muted-foreground transition-colors hover:text-foreground">
+      <CollapsibleTrigger className="group/tg flex max-w-full min-w-0 items-center gap-2 py-1 text-left text-sm text-muted-foreground transition-colors hover:text-foreground">
         {running ? <Spark state="tool" style={{ color }} /> : <span className="inline-flex" style={{ color }}>{toolIcon(lead)}</span>}
         <span className={cn('truncate', running && 'rc-shine')} style={running ? ({ '--p': color } as CSSProperties) : undefined}>
           {groupLabel(tools, cwd)}
@@ -244,7 +246,7 @@ const ToolGroup = memo(function ToolGroup({
         )}
         <ChevronRightIcon className="size-3.5 shrink-0 transition-transform group-data-[state=open]/tg:rotate-90" />
       </CollapsibleTrigger>
-      <CollapsibleContent className="mt-1.5 space-y-1.5 border-l-2 pl-3">
+      <CollapsibleContent className="mt-2 space-y-2 border-l-2 pl-3.5">
         {tools.map((t) => (
           <ToolCard
             key={t.key}
@@ -259,6 +261,39 @@ const ToolGroup = memo(function ToolGroup({
     </Collapsible>
   )
 })
+
+// ---- 分段：给吸顶用（components/pin.tsx） ----
+// 一段 = 你说的一句话（消息或者斜杠命令）带上它后面的东西，到下一句为止。每段一个盒子，吸顶的那句只在自己的盒子里停着
+
+type Item = Row | Group
+type Section = { key: string; items: Item[] }
+
+// 带附件的斜杠命令拆成了两行（命令、附件），算一句
+const said = (r: Item): r is Extract<Row, { kind: 'user' | 'command' }> => !('tools' in r) && (r.kind === 'user' || r.kind === 'command')
+const opens = (r: Item, prev?: Item) => said(r) && !(r.kind === 'user' && prev && said(prev) && prev.kind === 'command' && prev.ei === r.ei)
+
+function useSections(items: Item[]) {
+  // 往上加载更早的一页时，最上面那半段会并进新来的那一段：盒子的 key 跟着老成员走，已经画出来的行不用重建
+  const known = useRef(new Map<string, string>())
+  return useMemo(() => {
+    const out: Section[] = []
+    items.forEach((r, i) => {
+      if (!out.length || opens(r, items[i - 1])) out.push({ key: '', items: [] })
+      out[out.length - 1].items.push(r)
+    })
+    const next = new Map<string, string>()
+    const used = new Set<string>()
+    for (const s of out) {
+      let key = s.items.map((r) => known.current.get(r.key)).find((k) => k !== undefined && !used.has(k)) ?? s.items[0].key
+      while (used.has(key)) key += '+' // 回退以后下标会重用，保险起见别撞上
+      used.add(key)
+      s.key = key
+      for (const r of s.items) next.set(r.key, key)
+    }
+    known.current = next
+    return out
+  }, [items])
+}
 
 const ToolDetailsContext = createContext<ToolDetails | undefined>(undefined)
 
@@ -286,71 +321,93 @@ export const Transcript = memo(function Transcript({
     const t = toRows(entries, offset)
     return { rows: withChanges(t.rows, t.results, offset > 0 && t.rows[0]?.kind !== 'user'), results: t.results }
   }, [entries, offset])
-  const items = useMemo(() => (toolMode === 'expanded' ? rows : groupTools(rows)), [rows, toolMode])
+  const items = useMemo<Item[]>(() => (toolMode === 'expanded' ? rows : groupTools(rows)), [rows, toolMode])
+  const sections = useSections(items)
+  const pinned = !!useContext(PinContext)
+  // 新来的行淡入上浮
+  const enter = (r: Item) => cn(animateFrom !== undefined && r.ei >= animateFrom && 'animate-in duration-300 ease-out-expo fade-in slide-in-from-bottom-2')
   return (
     <ToolDetailsContext.Provider value={tools}>
-      {items.map((r) => (
-        <div key={r.key} className={cn(animateFrom !== undefined && r.ei >= animateFrom && 'animate-in duration-300 fade-in slide-in-from-bottom-2')}>
-          {'tools' in r ? (
-            // key 跟着档位变：切换开关时每一组回到统一状态（单独点开、收起过的也复原）
-            <ToolGroup key={toolMode} tools={r.tools} results={results} cwd={cwd} live={live} defaultOpen={toolMode === 'compact'} />
-          ) : r.kind === 'changes' ? (
-            <ChangeCard files={r.files} cwd={cwd} tools={tools} partial={r.partial} />
-          ) : r.kind === 'tool' && r.block.name === 'AskUserQuestion' ? (
-            <AskedQuestion
-              key={toolMode}
-              block={r.block}
-              result={results.get(r.block.id ?? '')}
-              live={live && !results.has(r.block.id ?? '')}
-              tools={tools}
-              defaultOpen={toolMode !== 'merged'}
-            />
-          ) : r.kind === 'tool' ? (
-            // key 跟着档位变：切换开关时每张卡片回到统一状态（单独点开过的也收回去）
-            <ToolCard
-              key={toolMode}
-              mode={toolMode}
-              block={r.block}
-              result={results.get(r.block.id ?? '')}
-              cwd={cwd}
-              live={live && !results.has(r.block.id ?? '')}
-            />
-          ) : (
-            <RowView row={r} thinkingOpen={thinkingOpen} />
-          )}
+      {sections.map((s, si) => (
+        // 最后一段不要盒子：它后面还有正在写的字、进度那一行（在 Transcript 外面），吸顶的那句要一直停到那些也滚过去。
+        // 没开吸顶的地方（子代理的过程）每段都不要盒子，和以前一样是平的一列
+        <div key={s.key} className={pinned && si < sections.length - 1 ? 'flex flex-col gap-[inherit]' : 'contents'}>
+          {s.items.map((r) => (
+            // 你说的那几行自己不成盒子：吸顶的那句得直接待在这一段里，入场动画交给它里面的几块各自做
+            <div key={r.key} className={said(r) ? 'group/msg contents' : enter(r)}>
+              {'tools' in r ? (
+                // key 跟着档位变：切换开关时每一组回到统一状态（单独点开、收起过的也复原）
+                <ToolGroup key={toolMode} tools={r.tools} results={results} cwd={cwd} live={live} defaultOpen={toolMode === 'compact'} />
+              ) : r.kind === 'changes' ? (
+                <ChangeCard files={r.files} cwd={cwd} tools={tools} partial={r.partial} />
+              ) : r.kind === 'tool' && r.block.name === 'AskUserQuestion' ? (
+                <AskedQuestion
+                  key={toolMode}
+                  block={r.block}
+                  result={results.get(r.block.id ?? '')}
+                  live={live && !results.has(r.block.id ?? '')}
+                  tools={tools}
+                  defaultOpen={toolMode !== 'merged'}
+                />
+              ) : r.kind === 'tool' ? (
+                // key 跟着档位变：切换开关时每张卡片回到统一状态（单独点开过的也收回去）
+                <ToolCard
+                  key={toolMode}
+                  mode={toolMode}
+                  block={r.block}
+                  result={results.get(r.block.id ?? '')}
+                  cwd={cwd}
+                  live={live && !results.has(r.block.id ?? '')}
+                />
+              ) : (
+                <RowView row={r} thinkingOpen={thinkingOpen} enter={said(r) ? enter(r) : undefined} />
+              )}
+            </div>
+          ))}
         </div>
       ))}
     </ToolDetailsContext.Provider>
   )
 })
 
-const RowView = memo(function RowView({ row, thinkingOpen }: { row: Row; thinkingOpen: boolean }) {
+// enter：入场动画的类。你说的那几行外面那层不成盒子（见 Transcript），由这里的每一块自己带
+const RowView = memo(function RowView({ row, thinkingOpen, enter }: { row: Row; thinkingOpen: boolean; enter?: string }) {
   switch (row.kind) {
     case 'user':
+      // 三块各占这一段里的一行：附件、气泡、下面一排。气泡会吸顶（components/pin.tsx），另外两块照常滚走；
+      // 这一列行距是 gap-3，附件和下面一排用负边距往气泡靠（附件留 8px：吸顶的那条往上多盖的就是这么多）
+      // 下面一排：中途送达的标记；网页对话里还有「回退」（RewindContext 给的，见 components/rewind.tsx）
       return (
-        <div className="flex flex-col items-end gap-1.5">
-          {row.files && row.files.length > 0 && <AttachmentList files={row.files} images={row.images} />}
-          {row.text && (
-            <div className="max-w-[85%] rounded-2xl rounded-br-md bg-muted px-3.5 py-2 text-sm whitespace-pre-wrap break-words text-foreground">
-              {row.text}
+        <>
+          {row.files && row.files.length > 0 && (
+            <div className={cn('flex justify-end', row.text && '-mb-1', enter)}>
+              <AttachmentList files={row.files} images={row.images} />
             </div>
           )}
-          {row.mid && (
-            <span
-              className="flex items-center gap-1 text-[11px] text-muted-foreground"
-              title="Claude 干活的时候发的，没等这一轮做完：插进了这一轮，它在下一次工具调用之后看到"
-            >
-              <CheckCheckIcon className="size-3 text-(--rc-done)" />
-              中途送达
-            </span>
+          {row.text && (
+            <Pin className="rounded-2xl rounded-br-md bg-muted px-4 py-2.5 text-sm whitespace-pre-wrap break-words text-foreground" enter={enter}>
+              {row.text}
+            </Pin>
           )}
-        </div>
+          <div className={cn('-mt-2.5 flex items-center justify-end gap-2 empty:hidden', enter)}>
+            {row.mid && (
+              <span
+                className="flex items-center gap-1 text-[11px] text-muted-foreground"
+                title="Claude 干活的时候发的，没等这一轮做完：插进了这一轮，它在下一次工具调用之后看到"
+              >
+                <CheckCheckIcon className="size-3 text-(--rc-done)" />
+                中途送达
+              </span>
+            )}
+            <RewindButton ei={row.ei} />
+          </div>
+        </>
       )
     case 'command':
       return (
-        <div className="flex justify-end">
-          <code className="rounded-md border bg-muted px-2 py-1 font-mono text-xs">{row.text}</code>
-        </div>
+        <Pin as="code" className="rounded-md border bg-muted px-2.5 py-1.5 font-mono text-xs break-words" enter={enter}>
+          {row.text}
+        </Pin>
       )
     case 'output':
       return <Pre clamp={12}>{row.text}</Pre>
@@ -394,13 +451,13 @@ const RowView = memo(function RowView({ row, thinkingOpen }: { row: Row; thinkin
 function Thinking({ text, open }: { text: string; open: boolean }) {
   return (
     <Collapsible defaultOpen={open}>
-      <CollapsibleTrigger className="group flex items-center gap-1.5 text-xs text-muted-foreground hover:text-foreground">
+      <CollapsibleTrigger className="group flex items-center gap-2 py-1 text-xs text-muted-foreground hover:text-foreground">
         <BrainIcon className="size-3.5" />
         思考过程
         <ChevronRightIcon className="size-3.5 transition-transform group-data-[state=open]:rotate-90" />
       </CollapsibleTrigger>
       <CollapsibleContent>
-        <Markdown text={text} className="mt-2 border-l-2 pl-3 text-xs text-muted-foreground" />
+        <Markdown text={text} className="mt-2 border-l-2 pl-3.5 text-xs text-muted-foreground" />
       </CollapsibleContent>
     </Collapsible>
   )
@@ -420,14 +477,11 @@ const ToolCard = memo(function ToolCard({
   mode: ToolMode
 }) {
   const name = block.name ?? '工具'
-  // 组里的卡片（合并、半开）先收着，只看一行摘要；出错的直接展开
-  const [open, setOpen] = useState(mode !== 'merged' || !!result?.isError)
-  useEffect(() => {
-    if (result?.isError) setOpen(true)
-  }, [result?.isError])
+  // 组里的卡片（合并、半开）先收着，只看一行摘要；出错的也收着，行尾一个红叉就够了，要看报错再点开
+  const [open, setOpen] = useState(mode !== 'merged')
   return (
     <Collapsible open={open} onOpenChange={setOpen} className="rounded-lg border bg-card">
-      <CollapsibleTrigger className="flex w-full min-w-0 items-center gap-2 px-3 py-1.5 text-left text-xs">
+      <CollapsibleTrigger className="flex w-full min-w-0 items-center gap-2.5 px-3.5 py-2.5 text-left text-xs">
         <span className="inline-flex" style={{ color: toolColor(name) }}>
           {toolIcon(name)}
         </span>
@@ -446,7 +500,7 @@ const ToolCard = memo(function ToolCard({
         )}
         <ChevronRightIcon className={cn('size-3.5 shrink-0 text-muted-foreground transition-transform', open && 'rotate-90')} />
       </CollapsibleTrigger>
-      <CollapsibleContent className="space-y-2 border-t px-3 py-2">
+      <CollapsibleContent className="space-y-2.5 border-t px-3.5 py-3">
         <ToolBody name={name} block={block} result={result} full={mode === 'expanded'} />
         {(name === 'Agent' || name === 'Task') && block.id && <AgentLogToggle toolUseId={block.id} cwd={cwd} live={live && !result} />}
       </CollapsibleContent>
@@ -461,11 +515,11 @@ function AgentLogToggle({ toolUseId, cwd, live }: { toolUseId: string; cwd?: str
   if (!source) return null
   return (
     <Collapsible open={open} onOpenChange={setOpen}>
-      <CollapsibleTrigger className="flex items-center gap-1 text-xs font-medium text-muted-foreground hover:text-foreground">
+      <CollapsibleTrigger className="flex items-center gap-1.5 py-0.5 text-xs font-medium text-muted-foreground hover:text-foreground">
         <ChevronRightIcon className={cn('size-3.5 transition-transform duration-150', open && 'rotate-90')} />
         子代理的过程{live && '（还在跑）'}
       </CollapsibleTrigger>
-      <CollapsibleContent className="mt-2 border-l pl-3">{open && <SubagentLog toolUseId={toolUseId} cwd={cwd} live={live} />}</CollapsibleContent>
+      <CollapsibleContent className="mt-2 border-l pl-3.5">{open && <SubagentLog toolUseId={toolUseId} cwd={cwd} live={live} />}</CollapsibleContent>
     </Collapsible>
   )
 }

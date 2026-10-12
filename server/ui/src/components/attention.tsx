@@ -1,40 +1,46 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useMemo, useRef } from 'react'
 import { useTheme } from 'next-themes'
 import { agentLabel, agentOf } from '@/lib/agents'
-import { api, isChat, type AgentStatus, type TmuxSession } from '@/lib/api'
+import { api, isChat, type AgentStatus, type Machine, type TmuxSession } from '@/lib/api'
 import { CLAUDE_MARK, LOGO_MARK_TRANSFORM } from '@/lib/claude-logo'
 import { showLocal, useNotifyMode, type NoticeKind, type NotifyInfo } from '@/lib/notify'
-import { href } from '@/lib/route'
+import { HOST } from '@/lib/host'
+import { hrefOn } from '@/lib/route'
 
 // 人不在这个页面上时也得知道「有会话等你回答」：标签页标题、favicon 右上角的点。
 // 状态是 tmux 里的 claude 用 hooks 报的（见 ../../../agent_status.go），跟着 tmux 列表一起拉下来。
 // 系统通知一般是服务端发的（Web Push / ntfy / Bark，见 ../../../notify.go）；这个浏览器订阅不了推送、
-// 退到「页面自己弹」时，才由这里按状态的变化弹。数据来自 DataProvider 的轮询，所以最多晚一个轮询周期
+// 退到「页面自己弹」时，才由这里按状态的变化弹。数据来自 DataProvider 的轮询，所以最多晚一个轮询周期。
+// 别的机器上的会话（machines，见 ../../../node.go）一起算：人在看这台，那台上有会话等着也得知道
 
 const TITLE = 'remote-claude'
 // 和 index.css 里的 --background 同色：手机浏览器顶栏跟着页面走
 const BAR = { light: '#faf9f5', dark: '#262624' }
 
-export function AttentionSignals({ tmux, loaded }: { tmux: TmuxSession[]; loaded: boolean }) {
-  const waiting = tmux.filter((t) => t.status === 'waiting')
+export function AttentionSignals({ tmux, machines, loaded }: { tmux: TmuxSession[]; machines: Machine[]; loaded: boolean }) {
+  // 现在看的这台上的 + 别的机器上的；where 是别的机器的名字
+  const all = useMemo(
+    () => [
+      ...tmux.map((t) => ({ t, host: HOST, where: '' })),
+      ...machines.filter((m) => m.host !== HOST).flatMap((m) => (m.sessions ?? []).map((t) => ({ t, host: m.host, where: m.name }))),
+    ],
+    [tmux, machines],
+  )
+  const waiting = all.filter((x) => x.t.status === 'waiting')
   const first = waiting[0]
+  const firstLabel = first && `${first.t.title || first.t.name}${first.where && `（${first.where}）`}`
 
   useEffect(() => {
-    document.title =
-      waiting.length === 0
-        ? TITLE
-        : waiting.length === 1
-          ? `● 等你回答 · ${first.title || first.name}`
-          : `● ${waiting.length} 个会话等你回答`
+    document.title = waiting.length === 0 ? TITLE : waiting.length === 1 ? `● 等你回答 · ${firstLabel}` : `● ${waiting.length} 个会话等你回答`
     setFavicon(waiting.length > 0)
-  }, [waiting.length, first?.title, first?.name])
+  }, [waiting.length, firstLabel])
 
   // 页面自己弹：状态变了才弹（变成等你回答 / 运行完了 / 出错），第一次拿到列表时已经是这样的不算（打开页面就能看见）
   const mode = useNotifyMode()
   const off = useRef<NoticeKind[]>([])
   useEffect(() => {
     if (mode === 'local')
-      api<NotifyInfo>('/api/notify')
+      api<NotifyInfo>('/api/notify', { hub: true })
         .then((i) => (off.current = i.config.off ?? []))
         .catch(() => {})
   }, [mode])
@@ -42,18 +48,21 @@ export function AttentionSignals({ tmux, loaded }: { tmux: TmuxSession[]; loaded
   useEffect(() => {
     if (!loaded) return
     const prev = last.current
-    const next = new Map(tmux.map((t) => [t.name, t.status]))
+    const id = (x: (typeof all)[number]) => `${x.host}:${x.t.name}`
+    const next = new Map(all.map((x) => [id(x), x.t.status]))
     last.current = next
     if (!prev || mode !== 'local' || (document.visibilityState === 'visible' && document.hasFocus())) return
-    for (const t of tmux) {
-      const kind = t.status && localNotice(prev.get(t.name), t.status)
+    for (const x of all) {
+      const { t } = x
+      const kind = t.status && localNotice(prev.get(id(x)), t.status)
       if (!kind || off.current.includes(kind)) continue
       const who = agentLabel[agentOf(t.agent)]
-      const title = { done: `${who} 做完了`, waiting: `${who} 等你回答`, error: `${who} 出错了` }[kind]
+      const title = { done: `${who} 做完了`, waiting: `${who} 等你回答`, error: `${who} 出错了` }[kind] + (x.where && ` · ${x.where}`)
       const body = [t.detail, t.title || t.name].filter(Boolean).join('\n')
-      void showLocal({ title, body, tag: `rcweb-${t.name}`, url: isChat(t) ? href.chat(t.name) : href.term(t.name, { mode: 'attach' }) })
+      const to = hrefOn(x.host)
+      void showLocal({ title, body, tag: `rcweb-${id(x)}`, url: isChat(t) ? to.chat(t.name) : to.term(t.name, { mode: 'attach' }) })
     }
-  }, [tmux, loaded, mode])
+  }, [all, loaded, mode])
 
   const { resolvedTheme } = useTheme()
   useEffect(() => {

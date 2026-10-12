@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
 import {
   ArrowUpIcon,
-  BotIcon,
   ChevronDownIcon,
   CpuIcon,
   GaugeIcon,
@@ -12,22 +11,26 @@ import {
   SquareIcon,
   TriangleAlertIcon,
 } from 'lucide-react'
+import { AgentMark } from '@/components/agent-mark'
 import { AttachmentTray, DropOverlay, useAttachments, useFileDrop } from '@/components/attachments'
+import { QuickBar } from '@/components/quick-commands'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import { Select, SelectContent, SelectItem, SelectSeparator, SelectTrigger, SelectValue } from '@/components/ui/select'
+import { Select, SelectContent, SelectItem, SelectSeparator, SelectTrigger } from '@/components/ui/select'
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle, SheetTrigger } from '@/components/ui/sheet'
 import { Textarea } from '@/components/ui/textarea'
 import { agentLabel, agentModes, dangerMode, modeHint, type Agent } from '@/lib/agents'
 import type { Catalog, CommandInfo, ModelInfo } from '@/lib/api'
+import { loadDraft, saveDraft } from '@/lib/drafts'
 import { isTouch } from '@/lib/format'
 import { modelName, optionName, sameModel } from '@/lib/models'
 import type { Settings } from '@/lib/prefs'
 import { modeColor } from '@/lib/palette'
+import { usePane } from '@/lib/panes'
 import { cn } from '@/lib/utils'
 
 // 输入框：打 / 弹出斜杠命令菜单（CLI 报的全部命令 + 网页自己的几个），
-// 下面一排是模型 / effort / 权限模式（新对话前面还有选哪个 CLI）。新对话、续会话、聊天中共用这一个。
+// 下面一排是模型 / effort / 权限模式（项目页上开新对话时，最前面还有选哪个 CLI）。新对话、续会话、聊天中共用这一个。
 // 文件和图片可以粘贴、拖进窗口、点回形针选，选中就开始传，发的时候等它们传完（见 attachments.tsx）。
 // 三样都显示具体的值：模型是 Opus 5.5 (1M) 而不是「Default」，effort 没选也写出实际用的那一档；
 // 对话里实际回复的模型和选的不一样（被降级）时，模型那一格标黄。
@@ -70,6 +73,9 @@ type Props = {
   autoFocus?: boolean
   suggestion?: string // CLI 预测的下一句：输入框空着时淡色显示，Tab 采纳
   history?: string[] // 以前发过的消息，最新的在前：↑ / ↓ 翻
+  draftKey?: string // 没发出去的字按它存（lib/drafts.ts）：切走再回来、刷新页面都还在
+  // 从外面放进输入框的字（回退以后退回来的那条消息）：seq 变了就放一次，原来打着的字接在后面
+  fill?: { text: string; seq: number }
 }
 
 export function Composer({
@@ -90,14 +96,18 @@ export function Composer({
   autoFocus,
   suggestion,
   history = [],
+  draftKey,
+  fill,
 }: Props) {
-  const [text, setText] = useState('')
+  const [text, setText] = useState(() => (draftKey ? loadDraft(draftKey) : ''))
   const [busy, setBusy] = useState(false)
   const [sel, setSel] = useState(0)
   const [dismissed, setDismissed] = useState(false)
   const ref = useRef<HTMLTextAreaElement>(null)
   const listRef = useRef<HTMLDivElement>(null)
   const touch = isTouch()
+  // 分着栏（lib/panes.ts）时一个页面里有好几个输入框：挂在整个页面上的 Esc、粘贴，还有自动聚焦，只有当前栏的那个管
+  const pane = usePane()
   // ↑ / ↓ 翻历史：-1 表示在编辑自己的草稿，翻走前先存下来
   const [sent, setSent] = useState<string[]>([])
   const [hIdx, setHIdx] = useState(-1)
@@ -109,6 +119,32 @@ export function Composer({
   const fileRef = useRef<HTMLInputElement>(null)
   const showSuggestion = !text && !!suggestion && !att.items.length
 
+  useEffect(() => {
+    if (draftKey) saveDraft(draftKey, text)
+  }, [draftKey, text])
+  // 带着草稿回来：光标放到最后，接着打
+  useEffect(() => {
+    const el = ref.current
+    if (el?.value) el.selectionStart = el.selectionEnd = el.value.length
+  }, [])
+
+  // 在跑的时候按 Esc = 点「中断」（和 TUI 一样）。弹窗、菜单、下拉、命令菜单开着时 Esc 先关它们（它们会 preventDefault），
+  // 别的输入框、终端里的 Esc 归它们自己。连按只算一下：TUI 里两下 Esc 挨着是清空输入框 / 打开回退列表
+  useEffect(() => {
+    if (!running || !onInterrupt) return
+    let last = 0
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.defaultPrevented || e.isComposing || Date.now() - last < 1500 || !pane.active()) return
+      const t = e.target as HTMLElement | null
+      if (t !== ref.current && t?.closest('input, textarea, select, [contenteditable]')) return
+      e.preventDefault()
+      last = Date.now()
+      onInterrupt()
+    }
+    document.addEventListener('keydown', onKey)
+    return () => document.removeEventListener('keydown', onKey)
+  }, [running, onInterrupt])
+
   const dragging = useFileDrop((files) => {
     attRef.current.add(files)
     if (!touch) ref.current?.focus()
@@ -118,7 +154,7 @@ export function Composer({
   useEffect(() => {
     const onPaste = (e: ClipboardEvent) => {
       const t = e.target as HTMLElement | null
-      if (t !== ref.current && t?.closest('input, textarea, select, [contenteditable]')) return
+      if (t !== ref.current && (t?.closest('input, textarea, select, [contenteditable]') || !pane.active())) return
       const cd = e.clipboardData
       if (!cd?.files.length) return
       // 从表格、网页、Word 里复制的一段：浏览器顺带给一张渲染出来的图，要的其实是文字
@@ -130,6 +166,12 @@ export function Composer({
     document.addEventListener('paste', onPaste)
     return () => document.removeEventListener('paste', onPaste)
   }, [touch])
+
+  useEffect(() => {
+    if (!fill) return
+    recall(text.trim() ? `${fill.text}\n\n${text}` : fill.text)
+    if (!touch) ref.current?.focus()
+  }, [fill?.seq])
 
   function recall(value: string) {
     setText(value)
@@ -162,14 +204,31 @@ export function Composer({
     listRef.current?.querySelector(`[data-index="${sel}"]`)?.scrollIntoView({ block: 'nearest' })
   }, [sel])
 
+  // 发出去了就清空。草稿当场删掉，不等下一次渲染：新对话发完马上跳到对话页，这个输入框等不到那一次
+  function clearText() {
+    setText('')
+    if (draftKey) saveDraft(draftKey, '')
+  }
+
+  // 网页自己处理的命令（/exit 这类）：是的话当场执行，不发给 CLI
+  function runWeb(t: string) {
+    const m = /^\/(\S+)\s*([\s\S]*)$/.exec(t)
+    const web = m && webCommands.find((w) => w.name === m[1])
+    web?.run(m![2].trim())
+    return !!web
+  }
+
+  // 快捷命令（输入框上面那一排，components/quick-commands.tsx）：点一下就发。输入框里打了一半的字、加好的附件都不动
+  async function runQuick(command: string) {
+    if (disabled || busy) return false
+    return runWeb(command) || onSend(command, [])
+  }
+
   async function submit(value = text) {
     const t = value.trim()
     if ((!t && !att.items.length) || disabled || busy) return
-    const m = /^\/(\S+)\s*([\s\S]*)$/.exec(t)
-    const web = m && webCommands.find((w) => w.name === m[1])
-    if (web) {
-      web.run(m[2].trim())
-      setText('')
+    if (runWeb(t)) {
+      clearText()
       return
     }
     setBusy(true)
@@ -177,7 +236,7 @@ export function Composer({
       const files = await att.settle() // 还在传的等它传完；有传失败的这条先不发
       if (!files) return
       if (await onSend(value, files.map((f) => f.id))) {
-        setText('')
+        clearText()
         att.clear()
         if (t) setSent((s) => [value, ...s])
         setHIdx(-1)
@@ -249,12 +308,12 @@ export function Composer({
   const pickerProps: PickerProps = { agent, agents: onAgent ? agents : [], onAgent, catalog, settings, onSettings, live, allowDefaultEffort }
 
   return (
-    <div className="shrink-0 border-t bg-background px-3 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))]">
+    <div className="shrink-0 border-t bg-background px-3 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] md:px-5 md:pt-4 md:pb-[max(1rem,env(safe-area-inset-bottom))]">
       <div className="relative mx-auto max-w-3xl">
         {menuOpen && (
           <div
             ref={listRef}
-            className="absolute right-0 bottom-full left-0 z-20 mb-2 max-h-72 overflow-y-auto rounded-xl border bg-popover p-1 text-popover-foreground shadow-lg"
+            className="absolute right-0 bottom-full left-0 z-20 mb-2 max-h-72 animate-in overflow-y-auto rounded-xl border bg-popover p-1.5 text-popover-foreground shadow-lg duration-150 ease-out-expo fade-in-0 slide-in-from-bottom-1"
           >
             {items.map((c, i) => (
               <button
@@ -263,7 +322,7 @@ export function Composer({
                 onMouseDown={(e) => e.preventDefault()} // 别抢走输入框的焦点
                 onMouseEnter={() => setSel(i)}
                 onClick={() => pick(c, true)}
-                className={cn('flex w-full items-baseline gap-2 rounded-lg px-2.5 py-1.5 text-left text-sm', i === sel && 'bg-muted')}
+                className={cn('flex w-full items-baseline gap-2.5 rounded-md px-3 py-2 text-left text-sm', i === sel && 'bg-muted')}
               >
                 <span className="shrink-0 font-mono font-medium">/{c.name}</span>
                 {c.argumentHint && <span className="shrink-0 font-mono text-xs text-muted-foreground">{c.argumentHint}</span>}
@@ -279,13 +338,14 @@ export function Composer({
         )}
 
         {dragging && <DropOverlay title="松开，加到消息里" hint={`文件传到服务器上，把路径告诉 ${agentLabel[agent]}；图片它会自己打开看`} />}
+        <QuickBar disabled={disabled || busy} onRun={runQuick} />
         {/* 输入框一进页面就聚焦，焦点态常驻，所以只换边框色，不加一圈光晕 */}
-        <div className="rounded-xl border bg-card shadow-xs transition-colors focus-within:border-ring/70">
+        <div className="rounded-2xl border bg-card shadow-xs transition-colors focus-within:border-ring/70">
           <AttachmentTray att={att} />
           <Textarea
             ref={ref}
             value={text}
-            autoFocus={autoFocus && !touch}
+            autoFocus={autoFocus && !touch && pane.focused}
             onChange={(e) => {
               setText(e.target.value)
               setDismissed(false)
@@ -300,9 +360,9 @@ export function Composer({
                   ? '说说要拿它们做什么，也可以直接发'
                   : (placeholder ?? (touch ? `给 ${agentLabel[agent]} 发消息，/ 看命令` : `给 ${agentLabel[agent]} 发消息（Enter 发送，Shift+Enter 换行，/ 看命令）`))
             }
-            className="max-h-[40dvh] min-h-11 resize-none border-0 bg-transparent px-3 pt-2.5 shadow-none focus-visible:ring-0 dark:bg-transparent"
+            className="max-h-[40dvh] min-h-12 resize-none border-0 bg-transparent px-4 pt-3.5 pb-2 shadow-none focus-visible:ring-0 dark:bg-transparent"
           />
-          <div className="flex items-center gap-1 px-1.5 pb-1.5">
+          <div className="flex items-center gap-1 px-2 pb-2 sm:px-2.5 sm:pb-2.5">
             <Button
               size="icon-sm"
               variant="ghost"
@@ -328,18 +388,18 @@ export function Composer({
               <Pickers {...pickerProps} />
             </div>
             <PickerSheet {...pickerProps} />
-            <div className="ml-auto flex shrink-0 items-center gap-1.5">
+            <div className="ml-auto flex shrink-0 items-center gap-2">
               {showSuggestion && (
                 <button
                   onMouseDown={(e) => e.preventDefault()}
                   onClick={() => recall(suggestion!)}
-                  className="flex items-center gap-1 rounded-md px-1.5 py-0.5 text-xs text-muted-foreground hover:bg-muted hover:text-foreground"
+                  className="flex items-center gap-1.5 rounded-md px-2 py-1 text-xs text-muted-foreground hover:bg-muted hover:text-foreground"
                 >
-                  <kbd className="rounded border bg-muted px-1 font-mono text-3xs">Tab</kbd> 采纳建议
+                  <kbd className="rounded border bg-muted px-1.5 font-mono text-3xs">Tab</kbd> 采纳建议
                 </button>
               )}
               {running && onInterrupt && (
-                <Button size="icon-sm" variant="outline" onClick={onInterrupt} aria-label="中断">
+                <Button size="icon-sm" variant="outline" onClick={onInterrupt} aria-label="中断" aria-keyshortcuts="Escape" title="中断（Esc）">
                   <SquareIcon />
                 </Button>
               )}
@@ -359,7 +419,8 @@ export function Composer({
   )
 }
 
-const triggerCls = 'h-7 gap-1 border-0 bg-transparent px-2 text-xs text-muted-foreground shadow-none hover:bg-muted hover:text-foreground dark:bg-transparent dark:hover:bg-muted'
+const triggerCls =
+  'h-8 gap-1.5 border-0 bg-transparent px-2.5 text-sm text-muted-foreground shadow-none hover:bg-muted hover:text-foreground dark:bg-transparent dark:hover:bg-muted'
 
 type PickerProps = {
   agent: Agent
@@ -417,7 +478,7 @@ function PickerSheet(props: PickerProps) {
           type="button"
           className={cn(
             triggerCls,
-            'flex min-w-0 items-center rounded-md sm:hidden',
+            'flex min-w-0 items-center gap-1 rounded-md px-1.5 text-xs pointer-coarse:h-9 sm:hidden',
             settings.mode === dangerMode[agent] ? 'text-destructive' : degraded && 'text-amber-600 dark:text-amber-400',
           )}
         >
@@ -431,7 +492,7 @@ function PickerSheet(props: PickerProps) {
           <SheetTitle>对话设置</SheetTitle>
           <SheetDescription>当场生效，下次打开还是这套</SheetDescription>
         </SheetHeader>
-        <div className="px-4">
+        <div className="px-5">
           <Pickers {...props} stacked />
         </div>
       </SheetContent>
@@ -453,10 +514,10 @@ function Pickers({
   const { models, current, family, efforts, model, degraded, degradedText, effortLabel } = pickerOptions(agent, catalog, settings, live)
   const set = (patch: Partial<Settings>) => onSettings({ ...settings, ...patch })
   // stacked：弹出面板里一项一行，前面带名字
-  const trigger = stacked ? 'w-full data-[size=sm]:h-10 [&>span]:flex-1 [&>span]:text-left' : triggerCls
+  const trigger = stacked ? 'w-full data-[size=sm]:h-11 [&>span]:flex-1 [&>span]:text-left' : triggerCls
   const field = (label: string, control: ReactNode) =>
     stacked ? (
-      <label className="grid gap-1.5">
+      <label className="grid gap-2">
         <span className="text-xs text-muted-foreground">{label}</span>
         {control}
       </label>
@@ -471,13 +532,14 @@ function Pickers({
         field(
           'CLI',
           <Select value={agent} onValueChange={(v) => onAgent(v as Agent)}>
-            <SelectTrigger size="sm" className={cn(trigger, 'font-medium text-foreground')} aria-label="CLI">
-              <BotIcon className="size-3.5" />
-              <SelectValue />
+            <SelectTrigger size="sm" className={cn(trigger, 'font-medium text-foreground')} aria-label={`用哪个 CLI：${agentLabel[agent]}`}>
+              <AgentMark agent={agent} className="size-4" />
+              <span className="truncate">{agentLabel[agent]}</span>
             </SelectTrigger>
             <SelectContent position="popper" side="top" align="start">
               {agents.map((a) => (
                 <SelectItem key={a} value={a}>
+                  <AgentMark agent={a} className="size-4" />
                   {agentLabel[a]}
                 </SelectItem>
               ))}
@@ -494,14 +556,14 @@ function Pickers({
             aria-label={degraded ? `模型：${degradedText}` : `模型：${model}`}
             title={degradedText || undefined}
           >
-            {degraded ? <TriangleAlertIcon className="size-3.5" /> : <CpuIcon className="size-3.5" />}
+            {degraded ? <TriangleAlertIcon className="size-4" /> : <CpuIcon className="size-4" />}
             {/* 下拉项里带了说明文字，触发器上只显示名字 */}
             <span className="truncate">{model}</span>
           </SelectTrigger>
           <SelectContent position="popper" side="top" align="start">
             {/* 手机上没有悬停提示，降级的说明放在下拉的最上面 */}
             {degraded && (
-              <div className="flex w-0 min-w-full items-start gap-1.5 px-2 py-1.5 text-xs text-amber-700 dark:text-amber-300">
+              <div className="flex w-0 min-w-full items-start gap-2 px-2.5 py-2 text-xs text-amber-700 dark:text-amber-300">
                 <TriangleAlertIcon className="mt-0.5 size-3 shrink-0" />
                 {degradedText}
               </div>
@@ -532,7 +594,7 @@ function Pickers({
           >
             <SelectTrigger size="sm" className={trigger} aria-label={`effort：${effortLabel}`}>
               {/* 大脑图标留给页头的「思考过程」开关 */}
-              <GaugeIcon className="size-3.5" />
+              <GaugeIcon className="size-4" />
               <span className="truncate">{effortLabel}</span>
             </SelectTrigger>
             <SelectContent position="popper" side="top" align="start">
@@ -553,7 +615,7 @@ function Pickers({
         '权限模式',
         <Select value={settings.mode} onValueChange={(v) => set({ mode: v })}>
           <SelectTrigger size="sm" className={trigger} style={{ color: modeColor[settings.mode] }} aria-label="权限模式">
-            {settings.mode === dangerMode[agent] ? <TriangleAlertIcon className="size-3.5" /> : <ShieldIcon className="size-3.5" />}
+            {settings.mode === dangerMode[agent] ? <TriangleAlertIcon className="size-4" /> : <ShieldIcon className="size-4" />}
             {/* 下拉项里带了说明，触发器上只显示名字（default 除外，见 modeText） */}
             <span className="truncate">{modeText(agent, settings.mode)}</span>
           </SelectTrigger>

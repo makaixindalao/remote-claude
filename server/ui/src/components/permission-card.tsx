@@ -10,6 +10,7 @@ import { ToolInput, toolIcon } from '@/components/tool-view'
 import { agentLabel, type Agent } from '@/lib/agents'
 import type { PermissionAnswer, PermissionReq } from '@/lib/api'
 import { cn } from '@/lib/utils'
+import { usePane } from '@/lib/panes'
 
 // CLI 要用工具、等你批准时弹这张卡：允许 / 总是允许 / 拒绝（claude 的 can_use_tool、codex 的 requestApproval、
 // grok 的 request_permission 都翻成同一种请求）。
@@ -45,11 +46,13 @@ function ToolPermissionCard({ req, onAnswer, agent = 'claude', autoFocus, skew =
 
   const root = useRef<HTMLDivElement>(null)
   // 出现时如果没在打字就把焦点拿过来，直接按数字选（和提问卡一样）
+  // 分着栏（lib/panes.ts）时只有当前栏里的卡片拿焦点，不是当前栏的等换过来再拿：不然旁边那一栏冒出一张卡片，这边正要打的字就按到它上面去了
+  const { focused } = usePane()
   useEffect(() => {
-    if (!autoFocus) return
+    if (!autoFocus || !focused) return
     const a = document.activeElement
     if (!a || a === document.body || (a instanceof HTMLTextAreaElement && !a.value)) root.current?.focus({ preventScroll: true })
-  }, [autoFocus])
+  }, [autoFocus, focused])
   function onKeyDown(e: KeyboardEvent<HTMLDivElement>) {
     if (busy || e.metaKey || e.ctrlKey || e.altKey) return
     if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return
@@ -83,7 +86,7 @@ function ToolPermissionCard({ req, onAnswer, agent = 'claude', autoFocus, skew =
       <CardContent className="max-h-[40vh] space-y-2 overflow-y-auto">
         {/* 越出工作目录是这张卡里最要紧的信息，放最上面 */}
         {req.blockedPath && (
-          <div role="alert" className="flex items-start gap-2 rounded-md bg-amber-500/12 px-2.5 py-2 text-xs text-amber-800 dark:text-amber-200">
+          <div role="alert" className="flex items-start gap-2.5 rounded-lg bg-amber-500/12 px-3.5 py-2.5 text-xs text-amber-800 dark:text-amber-200">
             <TriangleAlertIcon className="mt-px size-3.5 shrink-0" />
             <span>
               涉及工作目录之外的路径：<code className="font-mono break-all">{req.blockedPath}</code>
@@ -152,7 +155,7 @@ function ToolPermissionCard({ req, onAnswer, agent = 'claude', autoFocus, skew =
                 <Button
                   variant="link"
                   size="sm"
-                  className={cn('px-1 text-muted-foreground', btn)}
+                  className={cn('px-2 text-muted-foreground', btn)}
                   disabled={busy}
                   onClick={() => {
                     setWhy('')
@@ -182,7 +185,7 @@ function QuestionCard({ req, onAnswer, agent = 'claude' }: Props) {
   const questions = questionsOf(req.input)
   const [busy, setBusy] = useState(false)
   return (
-    <Card size="sm" className="gap-0 border-primary/30 py-3 ring-primary/15">
+    <Card size="sm" className="gap-0 border-primary/30 ring-primary/15">
       <CardContent>
         <QuestionForm
           questions={questions}

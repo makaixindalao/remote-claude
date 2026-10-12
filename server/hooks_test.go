@@ -285,7 +285,7 @@ func TestTmuxSessionsReal(t *testing.T) {
 	if _, err := exec.LookPath("tmux"); err != nil {
 		t.Skip("没有 tmux")
 	}
-	t.Setenv("TMUX_TMPDIR", t.TempDir()) // 自己的 tmux server，不碰机器上在跑的
+	tmuxTmp(t) // 自己的 tmux server，不碰机器上在跑的
 	s := &Server{cfg: &Config{TmuxBin: "tmux"}}
 	dir := filepath.Join(t.TempDir(), "a b")
 	if err := os.Mkdir(dir, 0o755); err != nil {

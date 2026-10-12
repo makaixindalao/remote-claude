@@ -69,10 +69,14 @@ type hookInput struct {
 	ErrorDetails json.RawMessage `json:"error_details"`
 	Source       string          `json:"source"`
 	Reason       string          `json:"reason"`
+	AgentID      string          `json:"agent_id"` // 子代理里触发的 hook 才有
 	// PermissionRequest：「总是允许」会写下的规则（PermissionUpdate 数组，见 permission_label.go）
 	Suggestions json.RawMessage `json:"permission_suggestions"`
 
 	background bool // Stop：后台还有活（handleHook 看窗格和会话文件算的）
+	// StopFailure，连接断了的那一类（见 auto_retry.go）：排上自动重试了，先不发「出错了」；试满了，note 写在出错原因前面
+	retrying bool
+	note     string
 }
 
 // 状态是 running 但终端这么久没有任何输出，就当它停了：Esc 打断这一轮不会触发任何 hook，
@@ -209,9 +213,9 @@ func (st *statusStore) event(name, agent string, in hookInput) {
 		}
 	case "StopFailure":
 		a.Pending, a.Activity = "", ""
-		a.Detail = oneLine(jsonText(in.Error)+" "+jsonText(in.ErrorDetails), 180)
+		a.Detail = oneLine(in.note+" "+jsonText(in.Error)+" "+jsonText(in.ErrorDetails), 180)
 		st.setLocked(a, "error")
-		if !watched {
+		if !watched && !in.retrying {
 			notice = &Notice{Kind: "error", Title: who + " 出错了"}
 		}
 	case "SessionEnd":
@@ -283,20 +287,36 @@ func (st *statusStore) get(name string) (agentState, bool) {
 	return *a, true
 }
 
-// chat：name 里是个能当网页对话用的 claude（codex / grok 扫出来的也记在这张表里，但只有状态，没有网页对话）
+// chat：name 里是个能当网页对话用的 claude / codex（grok 扫出来的也记在这张表里，但只有状态，没有网页对话）
 func (st *statusStore) chat(name string) (agentState, bool) {
 	a, ok := st.get(name)
-	return a, ok && normAgent(a.Agent) == agentClaude
+	return a, ok && chatAgent(a.Agent)
 }
 
-// chats：现在所有的 claude 对话（tmux 会话名 → 状态）
+// chats：现在所有的网页对话（tmux 会话名 → 状态）
 func (st *statusStore) chats() map[string]agentState {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	out := map[string]agentState{}
 	for name, a := range st.m {
-		if normAgent(a.Agent) == agentClaude {
+		if chatAgent(a.Agent) {
 			out[name] = *a
+		}
+	}
+	return out
+}
+
+// codexHeld：别的窗格里的 codex 现在认着的会话（会话 ID）。给 except 这个窗格认会话文件时不能抢它们的
+func (st *statusStore) codexHeld(except string) map[string]bool {
+	if st == nil {
+		return nil
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	out := map[string]bool{}
+	for name, a := range st.m {
+		if name != except && a.Agent == agentCodex && a.SessionID != "" {
+			out[a.SessionID] = true
 		}
 	}
 	return out

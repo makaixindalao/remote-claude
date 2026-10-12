@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { ChevronRightIcon, EyeIcon, Loader2Icon, TerminalIcon } from 'lucide-react'
+import { PinContext } from '@/components/pin'
 import { Spark } from '@/components/spark'
 import { Transcript } from '@/components/transcript'
 import { api, type Page, type Subagent } from '@/lib/api'
@@ -42,7 +43,7 @@ export function AgentsPanel({ agents, cwd }: { agents: Subagent[]; cwd?: string 
   const nShells = agents.length - nAgents
   return (
     <section aria-label="后台在跑的" className="overflow-hidden rounded-lg border bg-card text-sm">
-      <h3 className="flex flex-wrap items-center gap-x-1.5 border-b px-3 py-1.5 text-xs text-muted-foreground">
+      <h3 className="flex flex-wrap items-center gap-x-1.5 border-b px-3.5 py-2 text-xs text-muted-foreground">
         <span className="font-medium text-foreground">{nAgents && !nShells ? '子代理' : '后台'}</span>
         {[nAgents > 0 && `${nAgents} 个子代理`, nShells > 0 && `${nShells} 条命令`].filter(Boolean).join(' · ')}在跑
         {agents.every((a) => a.background) && <span>· 跑完 Claude 会接着处理</span>}
@@ -54,7 +55,7 @@ export function AgentsPanel({ agents, cwd }: { agents: Subagent[]; cwd?: string 
             // 监视：后台盯着一条命令的输出，有动静了叫 Claude 一声
             const Icon = a.type === 'monitor' ? EyeIcon : TerminalIcon
             return (
-              <li key={key} className="flex min-w-0 items-start gap-2.5 px-3 py-2">
+              <li key={key} className="flex min-w-0 items-start gap-2.5 px-3.5 py-2.5">
                 <Icon className="mt-0.5 size-3.5 shrink-0" style={{ color: shellTone }} />
                 <span className="min-w-0 flex-1">
                   <span className="block truncate font-medium">{a.description || (a.type === 'monitor' ? '监视' : '后台命令')}</span>
@@ -71,7 +72,7 @@ export function AgentsPanel({ agents, cwd }: { agents: Subagent[]; cwd?: string 
                 type="button"
                 aria-expanded={isOpen}
                 onClick={() => setOpen(isOpen ? undefined : key)}
-                className="flex w-full min-w-0 items-start gap-2.5 px-3 py-2 text-left transition-colors hover:bg-muted/50 focus-visible:bg-muted/50 focus-visible:outline-none"
+                className="flex w-full min-w-0 items-start gap-2.5 px-3.5 py-2.5 text-left transition-colors hover:bg-muted/50 focus-visible:bg-muted/50 focus-visible:outline-none"
               >
                 <Spark state="tool" className="mt-0.5 text-sm" style={{ color: agentTone }} />
                 <span className="min-w-0 flex-1">
@@ -85,7 +86,7 @@ export function AgentsPanel({ agents, cwd }: { agents: Subagent[]; cwd?: string 
                 <ChevronRightIcon className={cn('mt-0.5 size-3.5 shrink-0 text-muted-foreground transition-transform duration-150', isOpen && 'rotate-90')} />
               </button>
               {isOpen && (
-                <div className="border-t bg-background/60 px-3 py-2">
+                <div className="border-t bg-background/60 px-3.5 py-3">
                   <SubagentLog toolUseId={a.toolUseId} agentId={a.agentId} cwd={cwd} live />
                 </div>
               )}
@@ -149,14 +150,17 @@ export function SubagentLog({ toolUseId, agentId, cwd, live }: { toolUseId?: str
   return (
     <div className="flex max-h-[28rem] flex-col gap-2 overflow-y-auto overscroll-contain pr-1 text-[0.8125rem]">
       {page.more && (
-        <button type="button" onClick={loadOlder} disabled={older} className="flex items-center justify-center gap-1.5 py-0.5 text-xs text-muted-foreground hover:text-foreground">
+        <button type="button" onClick={loadOlder} disabled={older} className="flex items-center justify-center gap-1.5 py-1.5 text-xs text-muted-foreground hover:text-foreground">
           {older && <Loader2Icon className="size-3 animate-spin" />}更早的
         </button>
       )}
       {page.entries.length <= skip ? (
         <p className="text-xs text-muted-foreground">还没开始干活</p>
       ) : (
-        <Transcript entries={page.entries.slice(skip)} offset={page.start + skip} tools={tools} cwd={cwd} live={live} toolMode="merged" />
+        // 这里是嵌在对话里的小滚动区，里面的消息不吸顶
+        <PinContext.Provider value={null}>
+          <Transcript entries={page.entries.slice(skip)} offset={page.start + skip} tools={tools} cwd={cwd} live={live} toolMode="merged" />
+        </PinContext.Provider>
       )}
     </div>
   )

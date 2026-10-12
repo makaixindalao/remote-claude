@@ -33,12 +33,21 @@ type TUIDialog struct {
 	Hint     string         `json:"hint,omitempty"`
 	Approve  int            `json:"approve,omitempty"` // 是权限确认的话，「同意」是几号；0 = 不是
 	AutoAt   int64          `json:"autoAt,omitempty"`  // 到这个时刻（毫秒）还没人处理就自动同意；0 = 不会
+
+	// 回退（见 rewind.go）：rewind 是确认框，rewind-list 是回退列表；空的是普通的选择列表
+	Kind    string `json:"kind,omitempty"`
+	Quote   string `json:"quote,omitempty"`   // 要回退到的那条消息（终端里引用的第一行）
+	Ago     string `json:"ago,omitempty"`     // 它是多久以前发的（终端里的原话：48s ago）
+	Changes string `json:"changes,omitempty"` // 这条之后改过的代码（a.txt +1 -1、No code changes）
+	Busy    string `json:"busy,omitempty"`    // 选了压缩，正在做（Summarizing…）
+	Index   *int   `json:"index,omitempty"`   // 那条在会话里的下标；认不出是哪条时没有
 }
 
 type DialogOption struct {
 	N     int    `json:"n"`
 	Label string `json:"label"`
 	Desc  string `json:"desc,omitempty"` // 折到下一行的字、选项的说明
+	Kind  string `json:"kind,omitempty"` // 回退确认框里的选项：both | conversation | code | summarize-from | summarize-to | cancel
 }
 
 // 选项：「 ❯ 1. Yes」「   2. No」。光标（❯ 加一个空格）占掉两格缩进，所以数字都在同一列
@@ -258,14 +267,27 @@ func dialogBody(src []string) string {
 // readDialog 看一眼终端：弹着认得出来的选择列表就返回它。输入框在（没弹框）、认不出来都是 false
 func (s *Server) readDialog(name string) (TUIDialog, bool) {
 	pane, err := s.capturePane(name)
-	if err != nil || inputReady(pane) {
+	if err != nil {
 		return TUIDialog{}, false
 	}
-	return s.dialogOf(name)
+	if s.chats != nil && s.chats.agentOf(name) == agentCodex {
+		if _, d := codexScreen(pane); d != nil {
+			return *d, true
+		}
+		return TUIDialog{}, false
+	}
+	if inputReady(pane) {
+		return TUIDialog{}, false
+	}
+	return s.dialogOf(name, pane)
 }
 
-// dialogOf：已经知道输入框不在了。连滚动历史一起取，对话框比一屏高也能拿到标题和正文
-func (s *Server) dialogOf(name string) (TUIDialog, bool) {
+// dialogOf：已经知道输入框不在了，pane 是那时窗格里看得见的部分。回退界面（rewind.go）只看这部分；
+// 别的连滚动历史一起取，对话框比一屏高也能拿到标题和正文
+func (s *Server) dialogOf(name, pane string) (TUIDialog, bool) {
+	if d, ok := parseRewind(pane); ok {
+		return d, true
+	}
 	out, err := s.tmux("capture-pane", "-p", "-S", "-"+strconv.Itoa(dialogHistory), "-t", s.tmuxTarget(name)).Output()
 	if err != nil {
 		return TUIDialog{}, false
@@ -275,18 +297,29 @@ func (s *Server) dialogOf(name string) (TUIDialog, bool) {
 
 // ---- 在网页上选 ----
 
-// chooseDialog：把终端里的光标挪到第 n 项再回车。id 是页面上看到的那个对话框：终端里已经换了一个就不按
-func (h *chatHub) chooseDialog(name, id string, n int) error {
+// chooseDialog：把终端里的光标挪到第 n 项再回车。id 是页面上看到的那个对话框：终端里已经换了一个就不按。
+// 回退的确认框另有一套（rewind.go），恢复了对话的话返回退回来的那条消息
+func (h *chatHub) chooseDialog(name, id string, n int) (*rewound, error) {
 	rm := h.room(name)
 	rm.sendMu.Lock()
 	defer rm.sendMu.Unlock()
 	d, ok := h.s.readDialog(name)
 	if !ok {
-		return errors.New("终端里的对话框已经不在了")
+		return nil, errors.New("终端里的对话框已经不在了")
 	}
 	if d.ID != id {
-		return errors.New("终端里的对话框变了，看清楚新的再选")
+		return nil, errors.New("终端里的对话框变了，看清楚新的再选")
 	}
+	switch d.Kind {
+	case "rewind":
+		return h.rewindChoose(rm, name, d, n)
+	case "rewind-list":
+		return nil, errors.New("回退列表里选消息：在对话里那条消息下面点「回退」，或者到终端里选")
+	}
+	return nil, h.chooseOption(name, id, d, n)
+}
+
+func (h *chatHub) chooseOption(name, id string, d TUIDialog, n int) error {
 	idx := -1
 	for i, o := range d.Options {
 		if o.N == n {
@@ -332,9 +365,17 @@ func (h *chatHub) chooseDialog(name, id string, n int) error {
 
 const defaultAutoApproveSecs = 60
 
+// defaultAutoApprove：没设过时等多少秒。节点上默认不自动同意：那是自己的电脑，要开得在设置里明着开
+func (s *Server) defaultAutoApprove() int {
+	if s.cfg.Hub != "" {
+		return 0
+	}
+	return defaultAutoApproveSecs
+}
+
 // autoApprove：权限确认等多久没人处理就自动同意；0 = 不自动
 func (s *Server) autoApprove() time.Duration {
-	secs := defaultAutoApproveSecs
+	secs := s.defaultAutoApprove()
 	if v := s.settings.get().AutoApproveSecs; v != nil {
 		secs = *v
 	}
@@ -399,17 +440,41 @@ func (h *chatHub) hold(name, id string) {
 	h.changed(name)
 }
 
-// pendingCount：网页上挂着几张权限卡片（不为了问这个去建一间屋子）
-func (h *chatHub) pendingCount(name string) int {
+// 卡片答掉以后，终端里那个一样的框最多再等这么久：决定要经 hook 的 curl 送回去，claude 收到了才关。
+// 过了还在就是没送到（hook 超时了、curl 没了），照常显示出来让人处理
+const settleGrace = 3 * time.Second
+
+// onCard：终端里现在这个框（id 是它的指纹，认不出来的是空的）是不是网页上那张权限卡片的另一半 ——
+// 卡片还挂着（hook 在等），或者刚在卡片上答掉、终端里的还没来得及关。是的话页面上不提它，也不替它数自动同意：
+// 在卡片上答，它自己就关（不为了问这个去建一间屋子）
+func (h *chatHub) onCard(name, id string) bool {
 	h.mu.Lock()
 	rm := h.rooms[name]
 	h.mu.Unlock()
 	if rm == nil {
-		return 0
+		return false
 	}
 	rm.mu.Lock()
 	defer rm.mu.Unlock()
-	return len(rm.pending)
+	return rm.onCardLocked(id)
+}
+
+func (rm *room) onCardLocked(id string) bool {
+	if len(rm.pending) > 0 {
+		if id != "" {
+			rm.twin = id // 记下来：卡片答掉以后看到的还是它，就是还没关
+		}
+		return true
+	}
+	if rm.settled.IsZero() {
+		return false
+	}
+	// 刚答掉：还是那个框（卡片挂着时没来得及看的话，这一小段里的都算）。换了一个就是新弹的，不等
+	if time.Since(rm.settled) < settleGrace && (id == "" || rm.twin == "" || id == rm.twin) {
+		return true
+	}
+	rm.twin, rm.settled = "", time.Time{}
+	return false
 }
 
 // watchDialogs：没人开着对话页也得数着 —— 终端里等着的权限确认到点了替你选 Yes。
@@ -442,8 +507,8 @@ func (h *chatHub) watchDialogs() {
 
 func (h *chatHub) autoApproveDialog(name string) {
 	d, ok := h.s.readDialog(name)
-	// 网页上有卡片（hook 在等）：那条路自己数，这里不管，免得同一个请求按两次
-	if !ok || h.pendingCount(name) > 0 {
+	// 网页上有卡片（hook 在等）、或者刚在卡片上答掉：那条路自己数，这里不管，免得同一个请求按两次
+	if !ok || h.onCard(name, d.ID) {
 		h.trackDialog(name, nil)
 		return
 	}
@@ -452,11 +517,11 @@ func (h *chatHub) autoApproveDialog(name string) {
 		return
 	}
 	// 到点了。按之前再确认一遍 claude 自己也说在等（没挂 hooks 的重新读一次它记的状态）
-	h.s.rescanClaude(name)
+	h.s.rescan(name)
 	if a, ok := h.s.status.chat(name); !ok || a.Status != "waiting" {
 		return
 	}
-	if err := h.chooseDialog(name, d.ID, d.Approve); err != nil {
+	if _, err := h.chooseDialog(name, d.ID, d.Approve); err != nil {
 		log.Printf("超时自动同意 %s 没按成: %v", name, err)
 		return
 	}
@@ -484,7 +549,7 @@ func (h *chatHub) autoApproved(name, what, detail string) {
 
 // GET /api/chat/auto-approve：等多少秒自动同意（0 = 不自动）
 func (s *Server) handleAutoApprove(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, map[string]int{"secs": int(s.autoApprove() / time.Second), "defaultSecs": defaultAutoApproveSecs})
+	writeJSON(w, map[string]int{"secs": int(s.autoApprove() / time.Second), "defaultSecs": s.defaultAutoApprove()})
 }
 
 func (s *Server) handleAutoApproveSave(w http.ResponseWriter, r *http.Request) {

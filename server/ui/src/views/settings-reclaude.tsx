@@ -147,7 +147,7 @@ function Loaded<T>({
 
 function Problem({ children, className }: { children: ReactNode; className?: string }) {
   return (
-    <div className={cn('flex items-start gap-2 rounded-lg border border-destructive/30 bg-destructive/5 px-3 py-2.5 text-xs text-destructive', className)}>
+    <div className={cn('flex items-start gap-2 rounded-xl border border-destructive/30 bg-destructive/5 px-4 py-3.5 text-xs text-destructive', className)}>
       <TriangleAlertIcon className="mt-px size-3.5 shrink-0" />
       <div className="min-w-0 break-words whitespace-pre-wrap">{children}</div>
     </div>
@@ -173,7 +173,7 @@ function EnableSwitch({ info, onChange }: { info: ReclaudeInfo; onChange: (enabl
 
   return (
     <div className="space-y-3">
-      <div className="flex items-start gap-4 rounded-lg border px-3 py-3">
+      <div className="flex items-start gap-4 rounded-xl border px-4 py-4">
         <div className="min-w-0 flex-1 space-y-1">
           <div className="flex flex-wrap items-center gap-2">
             <label htmlFor={id} className="cursor-pointer text-sm font-medium">
@@ -202,7 +202,7 @@ function EnableSwitch({ info, onChange }: { info: ReclaudeInfo; onChange: (enabl
       </div>
       {!info.installed && (
         <Problem>
-          VPS 上没找到 reclaude（按 RCWEB_RECLAUDE_BIN、PATH、~/.local/bin 的顺序找）。在 VPS 上装好后执行一次 <code>reclaude setup</code>，再回来刷新。
+          这台机器上没找到 reclaude（按 RCWEB_RECLAUDE_BIN、PATH、~/.local/bin 的顺序找）。在它上面装好后执行一次 <code>reclaude setup</code>，再回来刷新。
           {info.enabled && '\n开关还开着：现在新开的终端起不来 claude，关掉就换回 claude。'}
         </Problem>
       )}
@@ -216,7 +216,7 @@ function Dot({ ok }: { ok: boolean | undefined }) {
 
 function Row({ label, children }: { label: string; children: ReactNode }) {
   return (
-    <div className="flex items-baseline gap-3 px-3 py-2">
+    <div className="flex items-baseline gap-3 px-4 py-3">
       <div className="w-16 shrink-0 text-xs text-muted-foreground">{label}</div>
       <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1 text-sm">{children}</div>
     </div>
@@ -228,7 +228,7 @@ function StatusCard({ status: st }: { status: KV[] }) {
   const reachable = get(st, 'daemon_reachable')
   const healthy = get(st, 'gateway_healthy')
   return (
-    <div className="rounded-lg border">
+    <div className="rounded-xl border">
       <div className="divide-y">
         <Row label="daemon">
           <Dot ok={running === undefined ? undefined : running === 'true' && reachable !== 'false'} />
@@ -247,11 +247,11 @@ function StatusCard({ status: st }: { status: KV[] }) {
       </div>
       {st.length > 0 && (
         <Collapsible className="group/raw border-t">
-          <CollapsibleTrigger className="flex w-full items-center gap-1 px-3 py-2 text-xs text-muted-foreground hover:text-foreground">
+          <CollapsibleTrigger className="flex w-full items-center gap-1 px-4 py-3 text-xs text-muted-foreground hover:text-foreground">
             <ChevronRightIcon className="size-3.5 transition-transform group-data-[state=open]/raw:rotate-90" /> 全部输出
           </CollapsibleTrigger>
           <CollapsibleContent>
-            <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 px-3 pb-3 font-mono text-2xs">
+            <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 px-4 pb-4 font-mono text-2xs">
               {st.map((x) => (
                 <div key={x.key} className="contents">
                   <dt className="text-muted-foreground">{x.key}</dt>
@@ -283,12 +283,12 @@ function OrgsError({ error }: { error: string }) {
 function Orgs({ orgs, onChanged }: { orgs: ReclaudeOrg[]; onChanged: () => void }) {
   const [switching, setSwitching] = useState('')
 
+  // 点「切换」就是要换，换错了再点回去就行，不另外问；后果写在提示条上
   async function use(o: ReclaudeOrg) {
-    if (!confirm(`切换到组织「${o.name}」（${o.id}）？\n\n之后新起的 reclaude 用这个组织的账号和额度。`)) return
     setSwitching(o.id)
     try {
       const r = await api<{ output: string }>('/api/reclaude/org', { method: 'POST', body: { id: o.id } })
-      toast.success(r.output || `已切换到「${o.name}」`)
+      toast.success(r.output || `已切换到「${o.name}」`, { description: '之后新起的 reclaude 用这个组织的账号和额度' })
       onChanged()
     } catch (e) {
       toast.error((e as Error).message)
@@ -299,9 +299,9 @@ function Orgs({ orgs, onChanged }: { orgs: ReclaudeOrg[]; onChanged: () => void 
 
   if (orgs.length === 0) return <p className="text-xs text-muted-foreground">reclaude 没列出任何组织。</p>
   return (
-    <div className="divide-y rounded-lg border">
+    <div className="divide-y rounded-xl border">
       {orgs.map((o) => (
-        <div key={o.id} className={cn('flex items-center gap-3 px-3 py-2.5', o.current && 'bg-primary/5')}>
+        <div key={o.id} className={cn('flex items-center gap-3 px-4 py-3.5', o.current && 'bg-primary/5')}>
           <div className="min-w-0 flex-1">
             <div className="flex min-w-0 items-center gap-2">
               <span className="truncate text-sm">{o.name}</span>
@@ -373,11 +373,12 @@ function Gateway({ load, live, onChanged }: { load: Load<{ gateway: KV[] }>; liv
   }
 
   async function reset() {
-    if (!confirm('网关恢复成 reclaude 的默认选择？')) return
+    // 原来是手动指定的：恢复默认后能一键设回去
+    const prev = mode === 'manual' ? current : undefined
     setBusy('reset')
     try {
       const r = await api<{ output: string }>('/api/reclaude/gateway/reset', { method: 'POST' })
-      toast.success(r.output || '网关已恢复默认')
+      toast.success(r.output || '网关已恢复默认', { action: prev ? { label: '撤销', onClick: () => void use(prev) } : undefined })
       onChanged()
     } catch (e) {
       toast.error((e as Error).message)
@@ -393,14 +394,14 @@ function Gateway({ load, live, onChanged }: { load: Load<{ gateway: KV[] }>; liv
     <div className="space-y-3">
       <Loaded load={load} skeleton="h-10" hint={slowHint}>
         {() => (
-          <div className="rounded-lg border">
+          <div className="rounded-xl border">
             <Row label="当前">
               <span className="min-w-0 truncate font-mono text-xs">{current ?? '—'}</span>
               {mode && <Badge variant="secondary">{modeLabel[mode] ?? mode}</Badge>}
               {source && <span className="text-xs text-muted-foreground">来自 {source}</span>}
             </Row>
             {live && current && live !== current && (
-              <p className="border-t px-3 py-2 text-xs text-amber-600 dark:text-amber-400">
+              <p className="border-t px-4 py-3 text-xs text-amber-600 dark:text-amber-400">
                 正在跑的 daemon 还在用 <code>{live}</code>，reclaude 说它可能要重启后才换过去。
               </p>
             )}
@@ -419,10 +420,10 @@ function Gateway({ load, live, onChanged }: { load: Load<{ gateway: KV[] }>; liv
 
       {busy === 'test' && !results && <p className="text-xs text-muted-foreground">挨个连一遍，要几秒钟…</p>}
       {results && (
-        <div className="divide-y rounded-lg border">
-          {results.length === 0 && <p className="px-3 py-2.5 text-xs text-muted-foreground">没测出结果。</p>}
+        <div className="divide-y rounded-xl border">
+          {results.length === 0 && <p className="px-4 py-3.5 text-xs text-muted-foreground">没测出结果。</p>}
           {results.map((g, i) => (
-            <div key={g.url} className="flex items-center gap-3 px-3 py-2">
+            <div key={g.url} className="flex items-center gap-3 px-4 py-3">
               <Dot ok={g.ok} />
               <div className="min-w-0 flex-1">
                 <div className="truncate font-mono text-xs">{g.url}</div>

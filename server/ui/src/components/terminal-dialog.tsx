@@ -6,6 +6,7 @@ import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle }
 import { agentLabel, type Agent } from '@/lib/agents'
 import type { TuiDialog } from '@/lib/api'
 import { cn } from '@/lib/utils'
+import { usePane } from '@/lib/panes'
 
 // 终端里弹着的选择列表（没挂 hooks 的 claude 要批准工具、终端里的提问、/model 这类列表），从窗格里认出来的
 // （见 ../../../tui_dialog.go）。点哪一项 = 在终端里把光标挪过去回车；字是终端里的原话，不翻译。
@@ -40,10 +41,13 @@ export function TerminalDialogCard({ dialog: d, skew, agent = 'claude', onChoose
     if (body.current) body.current.scrollTop = body.current.scrollHeight
   }, [d.id])
   // 出现时没在打字就把焦点拿过来，直接按数字选（和权限卡片一样）
+  // 分着栏（lib/panes.ts）时只有当前栏里的卡片拿焦点，不是当前栏的等换过来再拿：不然旁边那一栏冒出一张卡片，这边正要打的字就按到它上面去了
+  const { focused } = usePane()
   useEffect(() => {
+    if (!focused) return
     const a = document.activeElement
     if (!a || a === document.body || (a instanceof HTMLTextAreaElement && !a.value)) root.current?.focus({ preventScroll: true })
-  }, [d.id])
+  }, [d.id, focused])
   function onKeyDown(e: KeyboardEvent<HTMLDivElement>) {
     if (busy || e.metaKey || e.ctrlKey || e.altKey) return
     const o = d.options.find((o) => String(o.n) === e.key)
@@ -64,12 +68,12 @@ export function TerminalDialogCard({ dialog: d, skew, agent = 'claude', onChoose
       </CardHeader>
       <CardContent className="space-y-2.5">
         {d.body && (
-          <pre ref={body} className="max-h-[30dvh] overflow-y-auto rounded-md bg-muted/60 p-2.5 font-mono text-xs break-words whitespace-pre-wrap">
+          <pre ref={body} className="max-h-[30dvh] overflow-y-auto rounded-lg bg-muted/60 p-3 font-mono text-xs break-words whitespace-pre-wrap">
             {d.body}
           </pre>
         )}
         {d.question && <p className="text-sm font-medium">{d.question}</p>}
-        <div className="flex flex-col gap-1.5">
+        <div className="flex flex-col gap-2">
           {d.options.map((o, i) => (
             <Button
               key={o.n}
@@ -78,7 +82,7 @@ export function TerminalDialogCard({ dialog: d, skew, agent = 'claude', onChoose
               size="sm"
               disabled={!!busy}
               onClick={() => choose(o.n)}
-              className={cn('h-auto min-h-8 justify-start gap-2 py-1.5 text-left whitespace-normal pointer-coarse:min-h-10', !d.approve && i === d.cursor && 'border-primary/60')}
+              className={cn('h-auto min-h-9 justify-start gap-2.5 py-2 text-left whitespace-normal pointer-coarse:h-auto pointer-coarse:min-h-11', !d.approve && i === d.cursor && 'border-primary/60')}
             >
               {busy === o.n ? (
                 <Loader2Icon className="size-3.5 shrink-0 animate-spin" />
@@ -103,7 +107,7 @@ export function TerminalDialogCard({ dialog: d, skew, agent = 'claude', onChoose
             root.current?.focus({ preventScroll: true }) // 那个按钮点完就没了，焦点留在卡片上，接着能按数字选
           }}
         />
-        <Button variant="link" size="sm" className="ml-auto h-auto px-1 py-0 text-xs text-muted-foreground" onClick={onTerminal}>
+        <Button variant="link" size="sm" className="ml-auto h-auto px-1 py-0 text-xs text-muted-foreground pointer-coarse:h-auto pointer-coarse:py-1.5" onClick={onTerminal}>
           <SquareTerminalIcon className="size-3.5" /> 去终端处理
         </Button>
       </CardFooter>

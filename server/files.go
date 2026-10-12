@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,12 +17,12 @@ import (
 
 const maxFileBytes = 1 << 20
 
-func (s *Server) handleFile(w http.ResponseWriter, r *http.Request) {
-	q := r.URL.Query()
+// resolveFile 把页面给的 path 找到磁盘上的文件：解开符号链接后的真实路径，外加（同样解开了的）根目录。
+// 找不到 / 不让看时 code 是该回的状态码
+func (s *Server) resolveFile(q url.Values) (real, root string, code int, msg string) {
 	p := strings.TrimSpace(q.Get("path"))
 	if p == "" {
-		writeErr(w, http.StatusBadRequest, "缺少 path")
-		return
+		return "", "", http.StatusBadRequest, "缺少 path"
 	}
 	if rest, ok := strings.CutPrefix(p, "~/"); ok {
 		home, _ := os.UserHomeDir()
@@ -44,28 +45,36 @@ func (s *Server) handleFile(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		root = s.cfg.Root
 	}
-	var real string
 	forbidden := false
 	for _, c := range cands {
 		rp, err := filepath.EvalSymlinks(c)
 		if err != nil {
 			continue
 		}
-		if rel, err := filepath.Rel(root, rp); err != nil || rel == ".." || strings.HasPrefix(rel, "../") {
+		if !within(root, rp) {
 			forbidden = true
 			continue
 		}
 		if fi, err := os.Stat(rp); err == nil && !fi.IsDir() {
-			real = rp
-			break
+			return rp, root, 0, ""
 		}
 	}
-	if real == "" {
-		if forbidden {
-			writeErr(w, http.StatusForbidden, "只能看项目根目录（"+s.cfg.Root+"）下的文件")
-		} else {
-			writeErr(w, http.StatusNotFound, "找不到文件: "+q.Get("path"))
-		}
+	if forbidden {
+		return "", root, http.StatusForbidden, "只能看项目根目录（" + s.cfg.Root + "）下的文件"
+	}
+	return "", root, http.StatusNotFound, "找不到文件: " + q.Get("path")
+}
+
+// within：p 是 dir 自己或者在它下面。两边都得是解开符号链接后的路径
+func within(dir, p string) bool {
+	rel, err := filepath.Rel(dir, p)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, "../")
+}
+
+func (s *Server) handleFile(w http.ResponseWriter, r *http.Request) {
+	real, root, code, msg := s.resolveFile(r.URL.Query())
+	if code != 0 {
+		writeErr(w, code, msg)
 		return
 	}
 

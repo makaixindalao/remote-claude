@@ -27,7 +27,7 @@ export function TitleInput({ value, onSave, onClose, className }: { value: strin
       placeholder="留空用自动起的名称"
       aria-label="对话名称"
       enterKeyHint="done"
-      className={cn('w-full min-w-0 rounded-sm bg-background px-1 text-foreground ring-1 ring-ring outline-none placeholder:font-normal placeholder:text-muted-foreground', className)}
+      className={cn('w-full min-w-0 rounded-md bg-background px-1.5 text-foreground ring-1 ring-ring outline-none placeholder:font-normal placeholder:text-muted-foreground', className)}
       // 外面可能是个链接（侧栏）：在输入框里点、选字都不算点链接
       onClick={(e) => e.preventDefault()}
       onDoubleClick={(e) => e.stopPropagation()}
