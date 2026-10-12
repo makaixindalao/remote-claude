@@ -46,7 +46,7 @@ rcsync up|down|status|flush|conflicts|resolve|doctor   同步（代码 / skills 
 sshv   [add|ls|rm|-c] [名字]                           mosh+tmux 会话管理
 scc    [claude 的任意参数]                              在远端当前项目目录里跑 claude
 ccv    [claude 的任意参数]                              在本地跑 claude，但用远端那套账号
-rcweb  deploy|status|logs|tunnel|dev                   浏览器里用 VPS 上的 Claude（见 docs/06-web.md）
+rcweb  deploy|status|logs|tunnel|dev|node              浏览器里用 VPS 上的 Claude；node 把这台机器的 tmux 也接进去（见 docs/06-web.md）
 ```
 
 每个都有 `--help`（scc 是 `--scc-help`，因为 `-h` 要留给 claude）。
