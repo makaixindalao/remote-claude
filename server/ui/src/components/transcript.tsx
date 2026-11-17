@@ -1,9 +1,10 @@
-import { createContext, memo, useContext, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
+import { createContext, memo, useContext, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import { BrainIcon, CheckCheckIcon, CheckIcon, ChevronRightIcon, CircleDotIcon, CpuIcon, Loader2Icon, XIcon } from 'lucide-react'
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible'
 import { AskedQuestion } from '@/components/ask-question'
 import { AttachmentList } from '@/components/attachments'
 import { ChangeCard } from '@/components/change-card'
+import { CopyButton } from '@/components/copy-button'
 import { Markdown } from '@/components/markdown'
 import { Pin, PinContext } from '@/components/pin'
 import { RewindButton } from '@/components/rewind'
@@ -11,7 +12,7 @@ import { Spark } from '@/components/spark'
 import { SubagentLog } from '@/components/subagents'
 import { useSubagentSource } from '@/lib/subagent-source'
 import { hasHunks, Pre, ToolInput, ToolResult, toolIcon, toolSummary } from '@/components/tool-view'
-import type { Block, Entry, ToolDetail } from '@/lib/api'
+import type { Block, Entry, Lead, ToolDetail } from '@/lib/api'
 import { splitAttachments, type AttachmentRef } from '@/lib/attachments'
 import type { TurnChange } from '@/lib/file-panel'
 import { modelName, sameModel } from '@/lib/models'
@@ -38,6 +39,7 @@ type RowBody =
   | { kind: 'note'; key: string; text: string }
   | { kind: 'model'; key: string; from: string; to: string }
   | { kind: 'changes'; key: string; files: TurnChange[]; partial?: boolean }
+  | { kind: 'gap'; key: string } // 单独带来的那句话（Transcript 的 lead）和后面接着的之间：中间还有没加载的
 
 // 用户消息里有不少 CLI 自己包的标签（斜杠命令、! 命令、本地命令输出、系统提醒），分别处理
 function userRow(key: string, text: string): RowBody | null {
@@ -64,6 +66,16 @@ function userRow(key: string, text: string): RowBody | null {
   }
   return { kind: 'user', key, text }
 }
+
+// saysSomething：这条会画成你说的话（气泡、斜杠命令），开一段、吸顶。服务端挑 Page.lead 用的是同一套（../../session_page.go）
+export const saysSomething = (e: Entry) =>
+  e.role === 'user' &&
+  e.blocks.some((b) => {
+    if (b.t !== 'text') return false
+    if (splitAttachments(b.text ?? '')) return true
+    const k = userRow('', b.text ?? '')?.kind
+    return k === 'user' || k === 'command'
+  })
 
 function toRows(entries: Entry[], offset: number) {
   const rows: Row[] = []
@@ -301,6 +313,8 @@ const ToolDetailsContext = createContext<ToolDetails | undefined>(undefined)
 export const Transcript = memo(function Transcript({
   entries,
   offset = 0,
+  lead,
+  gap,
   tools,
   cwd,
   live,
@@ -310,6 +324,10 @@ export const Transcript = memo(function Transcript({
 }: {
   entries: Entry[]
   offset?: number
+  // entries 从一轮回复的中间开始时，引出这一轮的那句话（Page.lead）：摆在最上面，照样吸顶。
+  // gap 摆在它和后面接着的之间（加载中间那些记录的按钮）
+  lead?: Lead | null
+  gap?: ReactNode
   tools?: ToolDetails // 精简过的工具卡片从这里取全文
   cwd?: string
   live?: boolean
@@ -319,11 +337,26 @@ export const Transcript = memo(function Transcript({
 }) {
   const { rows, results } = useMemo(() => {
     const t = toRows(entries, offset)
-    return { rows: withChanges(t.rows, t.results, offset > 0 && t.rows[0]?.kind !== 'user'), results: t.results }
-  }, [entries, offset])
+    const rows = withChanges(t.rows, t.results, offset > 0 && t.rows[0]?.kind !== 'user')
+    const head = lead && lead.index < offset ? toRows([lead.entry], lead.index).rows : []
+    if (!head.some(said)) return { rows, results: t.results }
+    return { rows: [...head, { kind: 'gap', key: `${lead!.index}-gap`, ei: lead!.index } as Row, ...rows], results: t.results }
+  }, [entries, offset, lead])
   const items = useMemo<Item[]>(() => (toolMode === 'expanded' ? rows : groupTools(rows)), [rows, toolMode])
   const sections = useSections(items)
   const pinned = !!useContext(PinContext)
+  // 「复制」只在会话的正文里有（开了吸顶的地方），子代理的过程里不挂。Claude 的回复每轮只给最后一段挂（components/copy-button.tsx）；
+  // 正在跑的那一轮还没说完，先不挂
+  const replies = useMemo(() => {
+    const out = new Set<string>()
+    if (!pinned) return out
+    sections.forEach((s, si) => {
+      if (live && si === sections.length - 1) return
+      const last = [...s.items].reverse().find((r) => !('tools' in r) && r.kind === 'text')
+      if (last) out.add(last.key)
+    })
+    return out
+  }, [sections, pinned, live])
   // 新来的行淡入上浮
   const enter = (r: Item) => cn(animateFrom !== undefined && r.ei >= animateFrom && 'animate-in duration-300 ease-out-expo fade-in slide-in-from-bottom-2')
   return (
@@ -334,10 +367,12 @@ export const Transcript = memo(function Transcript({
         <div key={s.key} className={pinned && si < sections.length - 1 ? 'flex flex-col gap-[inherit]' : 'contents'}>
           {s.items.map((r) => (
             // 你说的那几行自己不成盒子：吸顶的那句得直接待在这一段里，入场动画交给它里面的几块各自做
-            <div key={r.key} className={said(r) ? 'group/msg contents' : enter(r)}>
+            <div key={r.key} className={said(r) ? 'group/msg contents' : cn(enter(r), replies.has(r.key) && 'group/msg')}>
               {'tools' in r ? (
                 // key 跟着档位变：切换开关时每一组回到统一状态（单独点开、收起过的也复原）
                 <ToolGroup key={toolMode} tools={r.tools} results={results} cwd={cwd} live={live} defaultOpen={toolMode === 'compact'} />
+              ) : r.kind === 'gap' ? (
+                gap
               ) : r.kind === 'changes' ? (
                 <ChangeCard files={r.files} cwd={cwd} tools={tools} partial={r.partial} />
               ) : r.kind === 'tool' && r.block.name === 'AskUserQuestion' ? (
@@ -360,7 +395,7 @@ export const Transcript = memo(function Transcript({
                   live={live && !results.has(r.block.id ?? '')}
                 />
               ) : (
-                <RowView row={r} thinkingOpen={thinkingOpen} enter={said(r) ? enter(r) : undefined} />
+                <RowView row={r} thinkingOpen={thinkingOpen} enter={said(r) ? enter(r) : undefined} copy={pinned && (said(r) || replies.has(r.key))} />
               )}
             </div>
           ))}
@@ -370,13 +405,13 @@ export const Transcript = memo(function Transcript({
   )
 })
 
-// enter：入场动画的类。你说的那几行外面那层不成盒子（见 Transcript），由这里的每一块自己带
-const RowView = memo(function RowView({ row, thinkingOpen, enter }: { row: Row; thinkingOpen: boolean; enter?: string }) {
+// enter：入场动画的类。你说的那几行外面那层不成盒子（见 Transcript），由这里的每一块自己带。copy：下面挂「复制」
+const RowView = memo(function RowView({ row, thinkingOpen, enter, copy }: { row: Row; thinkingOpen: boolean; enter?: string; copy?: boolean }) {
   switch (row.kind) {
     case 'user':
       // 三块各占这一段里的一行：附件、气泡、下面一排。气泡会吸顶（components/pin.tsx），另外两块照常滚走；
       // 这一列行距是 gap-3，附件和下面一排用负边距往气泡靠（附件留 8px：吸顶的那条往上多盖的就是这么多）
-      // 下面一排：中途送达的标记；网页对话里还有「回退」（RewindContext 给的，见 components/rewind.tsx）
+      // 下面一排：中途送达的标记、「复制」；网页对话里还有「回退」（RewindContext 给的，见 components/rewind.tsx）
       return (
         <>
           {row.files && row.files.length > 0 && (
@@ -399,6 +434,7 @@ const RowView = memo(function RowView({ row, thinkingOpen, enter }: { row: Row; 
                 中途送达
               </span>
             )}
+            {copy && row.text && <CopyButton text={row.text} pinned />}
             <RewindButton ei={row.ei} />
           </div>
         </>
@@ -412,7 +448,16 @@ const RowView = memo(function RowView({ row, thinkingOpen, enter }: { row: Row; 
     case 'output':
       return <Pre clamp={12}>{row.text}</Pre>
     case 'text':
-      return <Markdown text={row.text} className="text-sm leading-relaxed" />
+      if (!copy) return <Markdown text={row.text} className="text-sm leading-relaxed" />
+      // 按钮往左挪到和字对齐
+      return (
+        <>
+          <Markdown text={row.text} className="text-sm leading-relaxed" />
+          <div className="mt-1.5 -ml-2 flex">
+            <CopyButton text={row.text} pinned />
+          </div>
+        </>
+      )
     case 'thinking':
       return <Thinking key={String(thinkingOpen)} text={row.text} open={thinkingOpen} />
     case 'result':

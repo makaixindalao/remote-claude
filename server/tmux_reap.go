@@ -61,9 +61,16 @@ func reapable(t TmuxSession) bool {
 	return t.Idle && t.Name != rcSession && t.Attached == 0 && t.Windows == 1 && t.panes == 1
 }
 
-// reapTerminals：到时间（now，毫秒）的闲置终端关掉
+// reapTerminals：到时间（now，毫秒）的闲置终端关掉，顺带把到时间的没人用的对话归档（chat_archive.go）、
+// 休眠（chat_sleep.go）。先归档：到了归档时间的直接归档，不用先睡一下
 func (s *Server) reapTerminals(now int64) {
-	for _, t := range s.tmuxSessions() {
+	list := s.tmuxSessions()
+	defer func() {
+		s.archiveUnused(list, now)
+		s.archiveSleeping(list, now)
+		s.sleepUnused(list, now)
+	}()
+	for _, t := range list {
 		if t.ExpiresAt == 0 || t.ExpiresAt > now {
 			continue
 		}
@@ -76,7 +83,7 @@ func (s *Server) reapTerminals(now int64) {
 	}
 }
 
-// watchTmux：没有页面开着时也隔一会儿扫一遍（扫出来的状态变了要发通知），每分钟顺带收一次闲置终端
+// watchTmux：没有页面开着时也隔一会儿扫一遍（扫出来的状态变了要发通知），每分钟顺带收一次闲置终端、归档 / 休眠没人用的对话
 func (s *Server) watchTmux() {
 	tick := time.NewTicker(15 * time.Second)
 	defer tick.Stop()
@@ -93,6 +100,12 @@ func (s *Server) watchTmux() {
 // DELETE /api/tmux/{name}：关掉一个 tmux 会话
 func (s *Server) handleTmuxKill(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
+	// 休眠着的对话没有 tmux 会话：关掉就是不要这个对话了
+	if validTmuxName(name) && s.status.dropAsleep(name) {
+		s.open.forget(name)
+		writeJSON(w, map[string]bool{"ok": true})
+		return
+	}
 	if !validTmuxName(name) || !s.tmuxHas(name) {
 		writeErr(w, http.StatusNotFound, "没有这个 tmux 会话")
 		return
@@ -101,10 +114,11 @@ func (s *Server) handleTmuxKill(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusConflict, "这是 Remote Control 的会话，到 设置 → Remote Control 里关")
 		return
 	}
-	if out, err := s.tmux("kill-session", "-t", "="+name).CombinedOutput(); err != nil {
-		writeErr(w, http.StatusInternalServerError, strings.TrimSpace(string(out)))
+	if err := s.killSession(name); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.open.forget(name)
 	s.tmuxSessions() // 里面要是 claude，顺手把状态清掉
 	writeJSON(w, map[string]bool{"ok": true})
 }

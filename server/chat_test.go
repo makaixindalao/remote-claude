@@ -155,6 +155,19 @@ func TestPaneParsing(t *testing.T) {
 	if got := promptText(typed); got != "What files did we create?" {
 		t.Fatalf("打了的字: %q", got)
 	}
+	// 排着队时的提示，光标反白压在第一个字上（claude 2.1.300 抓的）；光标在打了的字中间、末尾
+	queued := border + "\x1b[38;5;246m❯\u00a0\x1b[7m\x1b[39mP\x1b[0;2mress up to edit queued messages\x1b[0m\n" + border
+	mid := border + "\x1b[38;5;246m❯\u00a0\x1b[39mhel\x1b[7ml\x1b[27mo\x1b[39m\n" + border
+	end := border + "\x1b[38;5;246m❯\u00a0\x1b[39mhello\x1b[7m \x1b[0m\n" + border
+	if got := promptText(queued); got != "" {
+		t.Fatalf("排队的提示不算: %q", got)
+	}
+	if got := promptSuggestion(queued); got != "" {
+		t.Fatalf("排队的提示不是建议: %q", got)
+	}
+	if got, got2 := promptText(mid), promptText(end); got != "hello" || got2 != "hello" {
+		t.Fatalf("光标在字中间 / 末尾: %q %q", got, got2)
+	}
 	if paneMode(paneFooter(paneIdle+"\n\n")) != "bypassPermissions" || paneMode(paneFooter("plan mode on\n"+paneManual)) != "default" {
 		t.Fatal("paneFooter")
 	}
@@ -221,6 +234,108 @@ func TestChatCommand(t *testing.T) {
 	}
 	if v, _ := flag(args, "--resume"); v != "aaaa-bbbb" {
 		t.Errorf("--resume: %q", args)
+	}
+	settings := func(args []string) map[string]any {
+		t.Helper()
+		v, _ := flag(args, "--settings")
+		var m map[string]any
+		if err := json.Unmarshal([]byte(v), &m); err != nil {
+			t.Fatalf("--settings %q: %v", v, err)
+		}
+		return m
+	}
+	if m := settings(args); m["ultracode"] != nil || m["hooks"] == nil {
+		t.Errorf("没开 ultracode 就不提它: %v", m)
+	}
+	// ultracode 和 hooks 在同一份 --settings 里；effort 照样用选的那档（--effort ultracode 会顶掉它）
+	args = run(ChatStart{Effort: "high", Ultracode: true, PermissionMode: "default"}, "", "0123abcd-4567-4890-abcd-0123456789ab")
+	if m := settings(args); m["ultracode"] != true || m["hooks"] == nil || m["statusLine"] == nil {
+		t.Errorf("ultracode 和 hooks 合在一起: %v", m)
+	}
+	if v, _ := flag(args, "--effort"); v != "high" || strings.Count(strings.Join(args, " "), "--settings") != 1 {
+		t.Errorf("effort 不变、只有一份 --settings: %q", args)
+	}
+	// 挂不了 hooks 时只带 ultracode
+	s.hookToken = ""
+	if m := settings(run(ChatStart{Ultracode: true, PermissionMode: "default"}, "", "")); len(m) != 1 || m["ultracode"] != true {
+		t.Errorf("没有 hooks: %v", m)
+	}
+	if _, ok := flag(run(ChatStart{PermissionMode: "default"}, "", ""), "--settings"); ok {
+		t.Error("什么都没有就不带 --settings")
+	}
+}
+
+func TestUltracode(t *testing.T) {
+	for in, want := range map[string]string{
+		"<local-command-stdout>Ultracode on (this session only): dynamic workflows on every task. Effort stays high.</local-command-stdout>":           "on",
+		"<local-command-stdout>Ultracode off. Effort stays high.</local-command-stdout>":                                                               "off",
+		"<local-command-stdout>Ultracode needs dynamic workflows enabled (see /config). Valid options are: low, high</local-command-stdout>":           "off",
+		"<local-command-stdout>Ultracode isn't available on claude-haiku-4-5. Valid options are: low, high, auto</local-command-stdout>":               "off",
+		"<local-command-stdout>Current effort level: high (Comprehensive implementation with extensive testing) · Ultracode on</local-command-stdout>": "on",
+		"<local-command-stdout>Effort level set to auto · Ultracode off</local-command-stdout>":                                                        "off",
+		"<local-command-stdout>Set effort level to high (this session only): Comprehensive implementation</local-command-stdout>":                      "",
+		"Ultracode on 的时候会怎样？": "",
+	} {
+		if got := ultracodeEcho(json.RawMessage(mustString(in))); got != want {
+			t.Errorf("%q → %q, want %q", in, got, want)
+		}
+	}
+
+	// 会话文件里：网页上开了（回显）→ 说话（ultra_effort_enter）→ 终端里关了 → 再说话（ultra_effort_exit）
+	path := filepath.Join(t.TempDir(), "s.jsonl")
+	write := func(lines ...string) {
+		os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600)
+	}
+	on := `{"type":"user","timestamp":"2026-11-14T04:36:26Z","message":{"role":"user","content":"<local-command-stdout>Ultracode on (this session only): dynamic workflows on every task. Effort stays high.</local-command-stdout>"}}`
+	enter := `{"type":"attachment","timestamp":"2026-11-14T04:37:00Z","attachment":{"type":"ultra_effort_enter","reminderType":"full"}}`
+	off := `{"type":"user","timestamp":"2026-11-14T04:38:00Z","message":{"role":"user","content":"<local-command-stdout>Ultracode off. Effort stays high.</local-command-stdout>"}}`
+	exit := `{"type":"attachment","timestamp":"2026-11-14T04:39:00Z","attachment":{"type":"ultra_effort_exit"}}`
+	side := `{"type":"attachment","isSidechain":true,"timestamp":"2026-11-14T04:40:00Z","attachment":{"type":"ultra_effort_enter","reminderType":"full"}}`
+	rm := &room{}
+	write(on)
+	rm.syncLocked(path)
+	if rm.ultracode.v != "on" {
+		t.Fatalf("回显开了: %+v", rm.ultracode)
+	}
+	write(on, enter, off)
+	rm.syncLocked(path)
+	if rm.ultracode.v != "off" {
+		t.Fatalf("回显关了: %+v", rm.ultracode)
+	}
+	write(on, enter, off, exit, side)
+	rm.syncLocked(path)
+	if rm.ultracode.v != "off" || rm.ultracode.t != stampedAt("", "2026-11-14T04:39:00Z").t {
+		t.Fatalf("子代理的不算: %+v", rm.ultracode)
+	}
+	rm2 := &room{}
+	write(enter)
+	rm2.syncLocked(path)
+	if rm2.ultracode.v != "on" {
+		t.Fatalf("没有回显（起的时候带的、终端里按快捷键开的），看 ultra_effort_enter: %+v", rm2.ultracode)
+	}
+
+	// 页面上看到的：网页上 / 起的时候定的和会话文件里的比谁新
+	s := &Server{cfg: &Config{Root: "/nope"}}
+	h := &chatHub{s: s}
+	rm.name = "x"
+	before, after := rm.ultracode.t-1000, rm.ultracode.t+1000
+	if c := h.infoLocked(rm, agentState{Agent: agentClaude, Ultracode: "on", UltracodeAt: before}); c.Ultracode {
+		t.Error("会话文件里后来关了")
+	}
+	if c := h.infoLocked(rm, agentState{Agent: agentClaude, Ultracode: "on", UltracodeAt: after}); !c.Ultracode {
+		t.Error("网页上刚开的")
+	}
+	if c := h.infoLocked(rm2, agentState{Agent: agentClaude, Ultracode: "off", UltracodeAt: after}); c.Ultracode {
+		t.Error("续的会话以前开过，新起的进程没带")
+	}
+	if c := h.infoLocked(rm2, agentState{Agent: agentClaude}); !c.Ultracode {
+		t.Error("扫出来的 claude：只看会话文件")
+	}
+	if c := h.infoLocked(&room{name: "x"}, agentState{Agent: agentCodex, Ultracode: "on", UltracodeAt: after}); c.Ultracode {
+		t.Error("codex 没有 ultracode")
+	}
+	if err := (&ChatStart{Agent: agentCodex, Ultracode: true}).validate(); err == nil {
+		t.Error("codex 新对话不能带 ultracode")
 	}
 }
 
@@ -465,6 +580,10 @@ func TestMain(m *testing.M) {
 		fakeTUI(out)
 		return
 	}
+	// 别连这台机器上真开着的 Orca：新建对话会开到它里面去（见 orca.go）。要测 Orca 的自己设 RCWEB_ORCA_DIR
+	if os.Getenv("RCWEB_ORCA_DIR") == "" {
+		os.Setenv("RCWEB_ORCA_DIR", "off")
+	}
 	os.Exit(m.Run())
 }
 
@@ -476,12 +595,30 @@ func fakeTUI(out string) {
 	// RC_FAKE_REWIND：照真 TUI 的样子演回退列表和确认框（见 fakeRewind），发出去的消息马上算回完了
 	full := os.Getenv("RC_FAKE_REWIND") != ""
 	rw := &fakeRewind{out: out}
+	// RC_FAKE_QUEUE：在跑的时候回车是排进队（照 claude 2.1.300 抓的样子，见 queue.go 开头）：
+	// 排着队时 Esc 打断并把排着的当新的一轮发出去，Ctrl+X Ctrl+S 立即发送。收到的记在 out 里，前面标 [interrupted] / [sendnow]
+	queueing := os.Getenv("RC_FAKE_QUEUE") != ""
+	var queue []string
+	record := func(lines ...string) {
+		f, _ := os.OpenFile(out, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+		for _, l := range lines {
+			fmt.Fprintln(f, l)
+		}
+		f.Close()
+	}
+	flush := func(mark string) {
+		record(append([]string{mark}, queue...)...)
+		queue = nil
+	}
 	var lastEsc time.Time
 	esc := func() {
 		// 真 TUI 的连按不到一秒（见 escPair）；正好一秒的话和服务端隔开的那一秒压线比，测试时好时坏
 		pair := time.Since(lastEsc) < escPair-200*time.Millisecond
 		lastEsc = time.Now()
 		switch {
+		case running && len(queue) > 0:
+			flush("[interrupted]")
+			lastEsc = time.Time{}
 		case rw.mode != "":
 			rw.esc()
 			lastEsc = time.Time{}
@@ -507,7 +644,18 @@ func fakeTUI(out string) {
 			fmt.Print("\x1b[H\x1b[2J Rewind\r\n Esc to cancel\r\n")
 			return
 		}
-		fmt.Printf("\x1b[H\x1b[2J────────────────────\r\n❯ %s\r\n────────────────────\r\n", strings.ReplaceAll(input, "\n", "\r\n  "))
+		fmt.Print("\x1b[H\x1b[2J")
+		for _, q := range queue {
+			fmt.Printf("❯ %s\r\n", q)
+		}
+		shown := strings.ReplaceAll(input, "\n", "\r\n  ")
+		if len(queue) > 0 {
+			fmt.Print("  ctrl+x ctrl+s to send now\r\n")
+			if input == "" { // 光标反白压在淡色提示的第一个字上
+				shown = "\x1b[7mP\x1b[0;2mress up to edit queued messages\x1b[0m"
+			}
+		}
+		fmt.Printf("────────────────────\r\n❯ %s\r\n────────────────────\r\n", shown)
 	}
 	fmt.Print("\x1b[?2004h") // 要括号粘贴（真 TUI 也要）：不然 tmux 把粘贴里的换行当回车
 	draw()
@@ -542,6 +690,20 @@ func fakeTUI(out string) {
 			case pending[0] == 0x1b:
 				pending = pending[1:]
 				esc()
+			case queueing && pending == "\x18":
+				break parse // Ctrl+X 后面那个键还没到
+			case queueing && strings.HasPrefix(pending, "\x18\x13"):
+				pending = pending[2:]
+				switch {
+				case input != "" && running:
+					queue, input = append(queue, input), ""
+				case input != "":
+					record(input)
+					last, input, running = input, "", true
+				}
+				if running && len(queue) > 0 {
+					flush("[sendnow]")
+				}
 			case rw.mode != "":
 				c := pending[0]
 				pending = pending[1:]
@@ -550,6 +712,10 @@ func fakeTUI(out string) {
 				}
 			case pending[0] == '\r':
 				pending = pending[1:]
+				if queueing && running && input != "" {
+					queue, input = append(queue, input), ""
+					break
+				}
 				if input != "" && !rewind {
 					f, _ := os.OpenFile(out, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 					fmt.Fprintln(f, input)
@@ -570,7 +736,7 @@ func fakeTUI(out string) {
 	}
 }
 
-// fakeRewind：假 TUI 里的回退，样子照 claude 2.1.296 抓下来的写（见 rewind.go 开头）。以 edit 开头的消息算改过代码
+// fakeRewind：假 TUI 里的回退，样子照 claude 2.1.302 抓下来的写（见 rewind.go 开头）。以 edit 开头的消息算改过代码
 type fakeRewind struct {
 	out         string
 	msgs        []string
@@ -660,6 +826,19 @@ func (r *fakeRewind) shown(m string) string {
 	return first
 }
 
+// quote：确认框里引的全文，按 40 格折行，最多四行，不加「…」
+func (r *fakeRewind) quote(m string) []string {
+	var out []string
+	for _, l := range strings.Split(m, "\n") {
+		rs := []rune(l)
+		for len(rs) > 40 {
+			out, rs = append(out, string(rs[:40])), rs[40:]
+		}
+		out = append(out, string(rs))
+	}
+	return out[:min(len(out), 4)]
+}
+
 func (r *fakeRewind) draw() string {
 	var b strings.Builder
 	b.WriteString("▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔\n   Rewind\n")
@@ -690,7 +869,11 @@ func (r *fakeRewind) draw() string {
 		b.WriteString("   Enter to continue · Esc to cancel\n")
 		return b.String()
 	}
-	fmt.Fprintf(&b, "   Confirm you want to restore to the point before you sent this message:\n   │ %s\n   │ (5s ago)\n", r.shown(r.msgs[r.cur]))
+	b.WriteString("   Confirm you want to restore to the point before you sent this message:\n")
+	for _, l := range r.quote(r.msgs[r.cur]) {
+		fmt.Fprintf(&b, "   │ %s\n", l)
+	}
+	b.WriteString("   │ (5s ago)\n")
 	if r.mode == "busy" {
 		b.WriteString("   ✳  Summarizing…\n")
 		return b.String()
@@ -754,7 +937,7 @@ func startFakeTUIEnv(t *testing.T, name, env string) (*Server, string) {
 func TestInterruptClearsRestored(t *testing.T) {
 	s, out := startFakeTUI(t, "rc-int")
 	must(t, s.chats.submit("rc-int", "上一条消息"))
-	must(t, s.chats.interrupt("rc-int"))
+	interruptT(t, s, "rc-int")
 	must(t, s.chats.submit("rc-int", "/clear"))
 	deadline := time.Now().Add(3 * time.Second)
 	for {
@@ -768,7 +951,7 @@ func TestInterruptClearsRestored(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 	}
 	// 紧接着又点了一次中断（这时输入框空着）：不能弄出回退列表（没了输入框，下一条就发不进去）
-	must(t, s.chats.interrupt("rc-int"))
+	interruptT(t, s, "rc-int")
 	time.Sleep(300 * time.Millisecond)
 	if pane, _ := s.capturePane("rc-int"); !inputReady(pane) {
 		t.Fatalf("连着中断两次以后没有输入框了:\n%s", pane)
@@ -781,14 +964,84 @@ func TestInterruptKeepsTyped(t *testing.T) {
 	s, _ := startFakeTUI(t, "rc-typed")
 	must(t, s.paste("rc-typed", "终端里打了一半"))
 	time.Sleep(200 * time.Millisecond)
-	must(t, s.chats.interrupt("rc-typed"))
-	must(t, s.chats.interrupt("rc-typed"))
+	interruptT(t, s, "rc-typed")
+	interruptT(t, s, "rc-typed")
 	time.Sleep(300 * time.Millisecond)
 	styled, _, err := s.captureStyled("rc-typed")
 	must(t, err)
 	if got := promptText(styled); got != "终端里打了一半" {
 		t.Fatalf("输入框里: %q", got)
 	}
+}
+
+// waitOut：等假 TUI 收到的正好是 want
+func waitOut(t *testing.T, out, want string) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		b, _ := os.ReadFile(out)
+		if string(b) == want {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("TUI 收到的: %q，要的是 %q", b, want)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// 排着队时输入框里那句提示（光标反白压在第一个字上）不算打了字：
+// 当成有字的话每排一条都要等两秒、多按一次回车，最后还报「回车没被收下」
+func TestQueuedSubmit(t *testing.T) {
+	s, out := startFakeTUIEnv(t, "rc-q", "RC_FAKE_QUEUE=1")
+	must(t, s.chats.submit("rc-q", "第一条"))
+	start := time.Now()
+	must(t, s.chats.submit("rc-q", "排队一"))
+	must(t, s.chats.submit("rc-q", "排队二"))
+	if d := time.Since(start); d > 1500*time.Millisecond {
+		t.Fatalf("排两条用了 %v", d)
+	}
+	styled, plain, err := s.captureStyled("rc-q")
+	must(t, err)
+	if got := promptText(styled); got != "" || !sendNowHintRe.MatchString(plain) {
+		t.Fatalf("输入框 %q，屏幕:\n%s", got, plain)
+	}
+	if got := promptSuggestion(styled); got != "" {
+		t.Fatalf("排队的提示当成了建议: %q", got)
+	}
+	waitOut(t, out, "第一条\n")
+}
+
+// 排着队时点中断：和 TUI 一样，这一轮打断，排着的马上一起发出去，Claude 接着干活（状态不改成空闲）
+func TestInterruptSendsQueued(t *testing.T) {
+	s, out := startFakeTUIEnv(t, "rc-iq", "RC_FAKE_QUEUE=1")
+	must(t, s.chats.submit("rc-iq", "第一条"))
+	must(t, s.chats.submit("rc-iq", "排队一"))
+	must(t, s.chats.submit("rc-iq", "排队二"))
+	s.status.update("rc-iq", true, func(a *agentState) { a.Status = "running" })
+	interruptT(t, s, "rc-iq")
+	waitOut(t, out, "第一条\n[interrupted]\n排队一\n排队二\n")
+	if a, _ := s.status.get("rc-iq"); a.Status != "running" {
+		t.Fatalf("状态: %s", a.Status)
+	}
+	styled, plain, err := s.captureStyled("rc-iq")
+	must(t, err)
+	if !inputReady(plain) || promptText(styled) != "" {
+		t.Fatalf("输入框:\n%s", plain)
+	}
+}
+
+// 立即发送：输入框空着就是把排着的送过去；带着字就是先排进队再一起送；闲着的时候和回车一样
+func TestSendNow(t *testing.T) {
+	s, out := startFakeTUIEnv(t, "rc-now", "RC_FAKE_QUEUE=1")
+	must(t, s.chats.sendNow("rc-now")) // 闲着、没排着：什么都不做
+	must(t, s.chats.send("rc-now", "第一条", nil, true))
+	must(t, s.chats.submit("rc-now", "排队一"))
+	must(t, s.chats.sendNow("rc-now"))
+	waitOut(t, out, "第一条\n[sendnow]\n排队一\n")
+	must(t, s.chats.submit("rc-now", "排队二"))
+	must(t, s.chats.send("rc-now", "现在就要", nil, true))
+	waitOut(t, out, "第一条\n[sendnow]\n排队一\n[sendnow]\n排队二\n现在就要\n")
 }
 
 // 监视（Monitor 工具）算后台命令：中途报事件不算完，到点了 / 命令退出了 / 被停掉才算
@@ -1006,8 +1259,9 @@ func TestBackgroundWork(t *testing.T) {
 	if a := agents["b1"]; a == nil || a.Kind != "shell" || a.AgentID != "bx1" || a.done || a.Step != "go test ./..." {
 		t.Fatalf("后台命令: %+v", a)
 	}
-	if !agents["b2"].done || agents["b3"] != nil {
-		t.Fatal("没真跑起来的算完；前台命令不记")
+	if !agents["b2"].done || agents["b3"] == nil || !agents["b3"].done {
+		// 前台的先记下来、但不算在跑：claude 等不动了会把它挪到后台，那时候才认得出是哪条
+		t.Fatal("没真跑起来的算完；前台命令记下来但不算在跑")
 	}
 	rm := &room{agents: agents, shells: 1}
 	if got := rm.runningTasksLocked(); len(got) != 1 || got[0].ToolUseID != "b1" {

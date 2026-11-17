@@ -109,3 +109,60 @@ func TestFindTools(t *testing.T) {
 		t.Errorf("t2 还没结果、nope 不存在：%+v", got)
 	}
 }
+
+func TestPageLead(t *testing.T) {
+	say := func(s string) Entry { return Entry{Role: "user", Blocks: []Block{{T: "text", Text: s}}} }
+	// 一句话，后面一轮很长（每次工具调用前说一段，行数多到对不齐开头），中间还夹着一条后台任务通知
+	all := []Entry{say("第一句"), {Role: "assistant", Blocks: []Block{{T: "text", Text: "好"}}}, say("第二句")}
+	for i := 0; i < 200; i++ {
+		id := "t" + string(rune('a'+i%26)) + string(rune('a'+i/26))
+		all = append(all,
+			Entry{Role: "assistant", Blocks: []Block{{T: "text", Text: "说明"}}},
+			Entry{Role: "assistant", Blocks: []Block{{T: "tool_use", ID: id, Name: "Bash", Input: json.RawMessage(`{"command":"ls"}`)}}},
+			Entry{Role: "user", Blocks: []Block{{T: "tool_result", ID: id, Text: "输出"}}})
+		if i == 150 {
+			all = append(all, say("<task-notification>\n<status>completed</status>\n</task-notification>"))
+		}
+	}
+	p := pageOf(all, 0, 0, pageSize)
+	if p.Start <= 2 || p.Lead == nil || p.Lead.Index != 2 || p.Lead.Entry.Blocks[0].Text != "第二句" {
+		t.Fatalf("开头那句没带上：start=%d lead=%+v", p.Start, p.Lead)
+	}
+	// 往上翻到包含它的那一页：不再单独带
+	if q := pageOf(all, 0, 40, pageSize); q.Start > 2 || q.Lead != nil {
+		t.Fatalf("包含开头的那一页：start=%d lead=%+v", q.Start, q.Lead)
+	}
+	// 从一句话开始的页不带；只留了后面一截（base）时下标照样按整个会话算
+	if q := pageOf(all, 0, 3, pageSize); q.Lead != nil {
+		t.Fatalf("不用带：%+v", q.Lead)
+	}
+	if q := pageOf(all[2:], 2, 0, pageSize); q.Lead == nil || q.Lead.Index != 2 {
+		t.Fatalf("base：%+v", q.Lead)
+	}
+	if q := pageOf(all[3:], 3, 0, pageSize); q.Lead != nil {
+		t.Fatalf("开头那句已经不在了：%+v", q.Lead)
+	}
+
+	cases := map[string]bool{
+		"帮我看看":   true,
+		"/clear": true,
+		"<command-name>/model</command-name>\n<command-args>opus</command-args>": true,
+		"<bash-input>ls</bash-input>":                                            true,
+		"看图\n\n<attachments>\n- /x/a.png (image)\n</attachments>":                true,
+		"<attachments>\n- /x/a.png (image)\n</attachments>":                      true,
+		"<system-reminder>x</system-reminder> 然后呢":                               true,
+		"<b>没配对":                        true,
+		"[Request interrupted by user]": false,
+		"<system-reminder>x</system-reminder>\n<task-notification>y</task-notification>": false,
+		"<local-command-stdout>ok</local-command-stdout>":                                false,
+		"  ": false,
+	}
+	for s, want := range cases {
+		if got := saysSomething(say(s)); got != want {
+			t.Errorf("saysSomething(%q) = %v，应该是 %v", s, got, want)
+		}
+	}
+	if saysSomething(Entry{Role: "assistant", Blocks: []Block{{T: "text", Text: "回答"}}}) {
+		t.Error("助手的话不算")
+	}
+}

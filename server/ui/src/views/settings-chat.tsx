@@ -3,6 +3,7 @@ import { TriangleAlertIcon } from 'lucide-react'
 import { toast } from 'sonner'
 import { Select, SelectContent, SelectItem, SelectSeparator, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { effectiveEffort, modeText, optionHint } from '@/components/composer'
+import { MoreModelsItem, useModelSelect } from '@/components/model-options'
 import { SettingsSection as Section } from '@/components/settings-section'
 import { useCatalog } from '@/hooks/use-catalog'
 import { useData } from '@/hooks/use-data'
@@ -11,13 +12,17 @@ import { api, type Catalog, type ChatChoice, type ChatPrefs } from '@/lib/api'
 import { modelName, optionName, sameModel } from '@/lib/models'
 import { EFFORT_BY_MODEL, newChatSettings, saveDefaults, useChatPrefs, type Settings } from '@/lib/prefs'
 import { cn } from '@/lib/utils'
+import { ArchiveUnusedSetting } from '@/views/settings-archive'
 import { Field } from '@/views/settings-rc'
 
 // 设置页的「对话」一页：新对话一开始用什么模型 / effort / 权限模式，claude 和 codex 各一份（装了 codex 才有它那份；grok 只开终端）。
 // 每一项都可以选「和上次一致」—— 跟着上次在输入框里选的走。都存在 VPS 上（见 ../../prefs.go），手机和电脑共用。
-// 下面还有一项：权限确认等多久没人处理就自动同意（见 ../../tui_dialog.go）
+// 下面还有两项：权限确认等多久没人处理就自动同意（见 ../../tui_dialog.go），停着的对话多久没人用就自动归档（views/settings-archive.tsx）
 
 const LAST = '__last__' // Select 的选项值不能是空串，「和上次一致」用它代替
+// 触发器上显示的不是选中项的原文（「和上次一致 · Opus 5.5」这种），自己写一段；但还得套在 SelectValue 里 ——
+// 下拉面板默认按选中项对齐触发器（components/ui/select.tsx 的 item-aligned），Radix 要量 SelectValue 的位置才摆得出来，
+// 少了它整个面板会飘到页面外面，点开像没反应（composer.tsx 那些用的是 popper，不用量）
 const CLAUDE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max']
 
 export function ChatSettings() {
@@ -31,6 +36,7 @@ export function ChatSettings() {
       <AgentDefaults agent="claude" prefs={prefs?.claude} loaded={!!prefs} />
       {agents.includes('codex') && <AgentDefaults agent="codex" prefs={prefs?.codex} loaded={!!prefs} />}
       <AutoApproveSetting />
+      <ArchiveUnusedSetting />
     </>
   )
 }
@@ -113,6 +119,8 @@ function AgentDefaults({ agent, prefs, loaded }: { agent: Agent; prefs?: ChatPre
     }
   }
 
+  // 模型下拉：常用的几个直接列，其余收在「更多」里（components/model-options.tsx）
+  const picker = useModelSelect(agent, models, d.model ?? '', (v) => void save({ model: v === LAST ? '' : v }))
   // 「跟着模型」具体是哪一档：按新对话会用的模型算
   const def = effortOf(catalog, { ...next, effort: '' })
   const byModelNow = `跟着模型${def ? `（${def}）` : ''}`
@@ -125,18 +133,22 @@ function AgentDefaults({ agent, prefs, loaded }: { agent: Agent; prefs?: ChatPre
     <Section title={agentLabel[agent]} desc={<>新对话会用：{summary(agent, catalog, next)}</>}>
       <div className="divide-y rounded-xl border">
         <Field label="模型">
-          <Select disabled={!loaded} value={d.model || LAST} onValueChange={(v) => save({ model: v === LAST ? '' : v })}>
+          <Select disabled={!loaded} value={d.model || LAST} {...picker.select}>
             <SelectTrigger className="w-full">
-              <span className="truncate">{d.model ? modelLabel(catalog, d.model) : lastLabel(modelLabel(catalog, last.model))}</span>
+              <SelectValue>
+                <span className="truncate">{d.model ? modelLabel(catalog, d.model) : lastLabel(modelLabel(catalog, last.model))}</span>
+              </SelectValue>
             </SelectTrigger>
             <SelectContent>
               <Option value={LAST} title="和上次一致" hint={`上次：${modelLabel(catalog, last.model)}`} />
               <SelectSeparator />
-              {models.map((m) => (
+              {picker.main.map((m) => (
                 <Option key={m.value} value={m.value} title={optionName(m)} hint={optionHint(agent, m)} />
               ))}
               {!catalog && <div className="px-2.5 py-2 text-xs text-muted-foreground">正在问 {agentLabel[agent]} 有哪些模型…</div>}
               {d.model && catalog && !models.some((m) => m.value === d.model) && <Option value={d.model} title={d.model} hint="这台机器上的 CLI 没报这个模型" />}
+              <MoreModelsItem count={picker.more.length} expanded={picker.expanded} />
+              {picker.expanded && picker.more.map((m) => <Option key={m.value} value={m.value} title={optionName(m)} hint={optionHint(agent, m)} />)}
             </SelectContent>
           </Select>
         </Field>
@@ -144,7 +156,9 @@ function AgentDefaults({ agent, prefs, loaded }: { agent: Agent; prefs?: ChatPre
           <Field label="思考" hint="effort">
             <Select disabled={!loaded} value={d.effort || LAST} onValueChange={(v) => save({ effort: v === LAST ? '' : v })}>
               <SelectTrigger className="w-full">
-                <span className="truncate">{d.effort === EFFORT_BY_MODEL ? byModelNow : d.effort || lastLabel(last.effort || byModelNow)}</span>
+                <SelectValue>
+                  <span className="truncate">{d.effort === EFFORT_BY_MODEL ? byModelNow : d.effort || lastLabel(last.effort || byModelNow)}</span>
+                </SelectValue>
               </SelectTrigger>
               <SelectContent>
                 <Option value={LAST} title="和上次一致" hint={`上次：${last.effort || '跟着模型'}`} />
@@ -160,7 +174,9 @@ function AgentDefaults({ agent, prefs, loaded }: { agent: Agent; prefs?: ChatPre
         <Field label="权限模式">
           <Select disabled={!loaded} value={d.mode || LAST} onValueChange={(v) => save({ mode: v === LAST ? '' : v })}>
             <SelectTrigger className={cn('w-full', d.mode === dangerMode[agent] && 'text-destructive')}>
-              <span className="truncate">{d.mode ? modeText(agent, d.mode) : lastLabel(modeText(agent, last.mode))}</span>
+              <SelectValue>
+                <span className="truncate">{d.mode ? modeText(agent, d.mode) : lastLabel(modeText(agent, last.mode))}</span>
+              </SelectValue>
             </SelectTrigger>
             <SelectContent>
               <Option value={LAST} title="和上次一致" hint={`上次：${modeText(agent, last.mode)}`} />

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -15,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -42,6 +44,8 @@ type nodeUplink struct {
 	ctx     context.Context // 这一次连接的
 	token   string          // 顺着 SSH 读来的，记着；主机不认了就重读
 	lastErr string
+
+	upgrading atomic.Bool // 正在换新版本（node_upgrade.go）
 }
 
 func newNodeUplink(s *Server) *nodeUplink {
@@ -141,12 +145,21 @@ func (u *nodeUplink) connect(parent context.Context) error {
 	if err != nil {
 		return err
 	}
-	token, err := u.loadToken(ctx)
-	if err != nil {
-		return err
+	// 有自己的钥匙：签名连（node_auth.go），钥匙不上线；没有：旧方式，共用 token
+	key := u.s.cfg.NodeKey
+	var auth string
+	var sig nodeSig
+	if key != "" {
+		auth, sig = signNode(key, u.s.cfg.Name, "link", time.Now())
+	} else {
+		token, err := u.loadToken(ctx)
+		if err != nil {
+			return err
+		}
+		auth = "Bearer " + token
 	}
-	opts := &websocket.DialOptions{HTTPClient: u.client, HTTPHeader: http.Header{"Authorization": {"Bearer " + token}}}
-	q := url.Values{"name": {u.s.cfg.Name}, "inst": {u.inst}, "os": {runtime.GOOS}}
+	opts := &websocket.DialOptions{HTTPClient: u.client, HTTPHeader: http.Header{"Authorization": {auth}}}
+	q := url.Values{"name": {u.s.cfg.Name}, "inst": {u.inst}, "os": {runtime.GOOS}, "arch": {runtime.GOARCH}, "build": {buildID}}
 	dctx, dcancel := context.WithTimeout(ctx, 30*time.Second)
 	ctl, resp, err := websocket.Dial(dctx, base+"/ws/node/link?"+q.Encode(), opts)
 	dcancel()
@@ -154,6 +167,9 @@ func (u *nodeUplink) connect(parent context.Context) error {
 		if resp != nil {
 			switch resp.StatusCode {
 			case http.StatusUnauthorized:
+				if key != "" {
+					return fmt.Errorf("主机不收: %s", hubErr(resp))
+				}
 				u.mu.Lock()
 				u.token = ""
 				u.mu.Unlock()
@@ -169,6 +185,15 @@ func (u *nodeUplink) connect(parent context.Context) error {
 	}
 	defer ctl.CloseNow()
 	ctl.SetReadLimit(1 << 20)
+	connAuth := func(id string) string { return auth }
+	if key != "" {
+		// 对面得证明自己知道这把钥匙：连到了冒充主机的地方（明文 http 上有人在中间）就不往下走
+		if !macEqual(resp.Header.Get(hubProofHeader), hubProof(key, sig)) {
+			return errors.New("对面没能证明自己是主机（钥匙对不上）：地址填错了，或者路上有人冒充，不连")
+		}
+		sess := linkSessionKey(key, sig)
+		connAuth = func(id string) string { return signConn(sess, u.s.cfg.Name, id) }
+	}
 	u.mu.Lock()
 	u.ctl, u.ctx, u.lastErr = ctl, ctx, ""
 	u.mu.Unlock()
@@ -178,6 +203,8 @@ func (u *nodeUplink) connect(parent context.Context) error {
 		u.mu.Unlock()
 	}()
 	log.Printf("已连上主机 %s，这台机器在那边叫 %s", u.s.hubLabel(), u.s.cfg.Name)
+	confirmUpgrade()
+	u.maybeUpgrade(base, resp.Header.Get(releaseHeader))
 
 	go func() {
 		t := time.NewTicker(nodePing)
@@ -209,7 +236,8 @@ func (u *nodeUplink) connect(parent context.Context) error {
 		go func() {
 			q := url.Values{"name": {u.s.cfg.Name}, "id": {m.ID}}
 			dctx, dcancel := context.WithTimeout(ctx, 20*time.Second)
-			c, _, err := websocket.Dial(dctx, base+"/ws/node/conn?"+q.Encode(), opts)
+			copts := &websocket.DialOptions{HTTPClient: u.client, HTTPHeader: http.Header{"Authorization": {connAuth(m.ID)}}}
+			c, _, err := websocket.Dial(dctx, base+"/ws/node/conn?"+q.Encode(), copts)
 			dcancel()
 			if err != nil {
 				if ctx.Err() == nil {
@@ -314,6 +342,34 @@ func freePort() (int, error) {
 	}
 	defer l.Close()
 	return l.Addr().(*net.TCPAddr).Port, nil
+}
+
+// authHeader：别的请求（下载新版本）带的 Authorization
+func (u *nodeUplink) authHeader(ctx context.Context, what string) (string, error) {
+	if u.s.cfg.NodeKey != "" {
+		h, _ := signNode(u.s.cfg.NodeKey, u.s.cfg.Name, what, time.Now())
+		return h, nil
+	}
+	tok, err := u.loadToken(ctx)
+	if err != nil {
+		return "", err
+	}
+	return "Bearer " + tok, nil
+}
+
+// hubErr：主机应答里的那句错误（{"error": …}）
+func hubErr(resp *http.Response) string {
+	if resp.Body == nil {
+		return resp.Status
+	}
+	data, _ := io.ReadAll(io.LimitReader(resp.Body, 2000))
+	var v struct {
+		Error string `json:"error"`
+	}
+	if json.Unmarshal(data, &v) == nil && v.Error != "" {
+		return v.Error
+	}
+	return resp.Status
 }
 
 // loadToken：主机认节点的 token。RCWEB_NODE_TOKEN 给了就用它；经 SSH 连的顺着 SSH 去主机上读那个文件

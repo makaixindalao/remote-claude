@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"log"
@@ -23,6 +24,11 @@ import (
 // 都只记在内存里，rcweb 重启就没了；重启的那一两秒里 hook 也报不进来 —— 而重启本身就可能把流掐断（代理进程跟着
 // rcweb 一起被重启的时候）。所以刚起来时补查一遍（retryCatchUp）：会话文件最后一条是刚出的那句提示，就当成刚收到
 // StopFailure，从第 1 次数起。没挂 hooks 的 claude（扫出来的，见 tmux_scan.go）没有 StopFailure，不管。
+//
+// codex 也一样续接（codexRetry）：它这一轮因为「Selected model is at capacity. Please try a different model.」这类错停下时，
+// 会话文件里那一轮的 task_complete 带着 error（见 tmux_agents.go 的 codexFailure）。codex 没有 hooks，是扫的时候看出来的
+// （没开着页面也每 15 秒扫一遍），所以「你自己发了话」「接上了」也都按扫出来的状态算，见 codexRetry。重启后不用补查：
+// 起来后第一遍扫就看得见，同样只认 retryFresh 以内出的错。
 
 const (
 	retryBase = time.Second
@@ -33,29 +39,76 @@ const (
 	retryEcho = 10 * time.Second
 	// rcweb 刚起来时补查：出错的那句是这么久以内的才算数，更早的是你早就看见、放着没管的
 	retryFresh = 2 * time.Minute
+	// codex：模型满载往往要过一阵才好，codex 报出来之前自己也已经重试过几次了，所以起步晚一点、每次最多等 10 分钟：
+	// 10、20、40 … 320 秒，之后都是 10 分钟，十次一共五十分钟上下
+	codexRetryBase  = 10 * time.Second
+	codexRetryLimit = 10 * time.Minute
 )
+
+// retryPlan：一类错怎么重试
+type retryPlan struct {
+	what  string        // 页面上、通知里怎么说这次停下：连接断了 / 模型满载
+	text  string        // 替你说的那句
+	base  time.Duration // 第 n 次之前等 base × 2^(n-1)
+	limit time.Duration // 一次最多等这么久；0 = 不封顶
+}
+
+var claudeLost = retryPlan{what: "连接断了", text: retryText, base: retryBase}
+
+func codexRetryPlan(what, why string) retryPlan {
+	return retryPlan{what: what, text: "刚才" + why + "，这一轮中途停了，请接着停下的地方继续。（自动重试）", base: codexRetryBase, limit: codexRetryLimit}
+}
+
+// codex 的哪几类错替你续接（codex_error_info，0.166 的 CodexErrorInfo）：一会儿就可能好的 —— 模型满载、服务端出错、
+// 连不上 / 流断了（codex 自己重试过几次才报出来的）。限额用完（usage_limit_exceeded，要等几个小时）、内容被拦（cyber_policy……）、
+// 上下文满了、登录失效、请求有问题这些等多久也没用，不管；http_connection_failed 也不管：带的状态码可能是 4xx
+var codexPlans = map[string]retryPlan{
+	"server_overloaded":                 codexRetryPlan("模型满载", "模型满载"),
+	"internal_server_error":             codexRetryPlan("服务端出错", "服务端出错"),
+	"response_stream_disconnected":      codexRetryPlan("连接断了", "连接中断"),
+	"response_stream_connection_failed": codexRetryPlan("连接断了", "连接中断"),
+	"response_too_many_failed_attempts": codexRetryPlan("连接断了", "连接中断"),
+}
+
+// codexPlan：codex 的这次错要不要续接、怎么续。老版本没有 codex_error_info 的，认那句话
+func codexPlan(kind, msg string) (retryPlan, bool) {
+	if p, ok := codexPlans[kind]; ok {
+		return p, true
+	}
+	if kind == "" && strings.Contains(msg, "Selected model is at capacity") {
+		return codexPlans["server_overloaded"], true
+	}
+	return retryPlan{}, false
+}
 
 // RetryInfo：对话页上那一条「N 秒后自动重试」
 type RetryInfo struct {
-	Attempt int   `json:"attempt"`      // 这是第几次重试（从 1 数）
-	Max     int   `json:"max"`          // 最多几次
-	At      int64 `json:"at,omitempty"` // 到这个时刻（服务器的毫秒）发；没有 = 正在发
+	Attempt int    `json:"attempt"`      // 这是第几次重试（从 1 数）
+	Max     int    `json:"max"`          // 最多几次
+	At      int64  `json:"at,omitempty"` // 到这个时刻（服务器的毫秒）发；没有 = 正在发
+	What    string `json:"what"`         // 为什么停的：连接断了 / 模型满载 / 服务端出错
 }
 
 type retryState struct {
+	plan  retryPlan
 	n     int         // 这一串断线里排过几次重试了
 	seq   int         // 每排一次加一：定时器到点时对不上，就是被取消或者顶掉了
 	timer *time.Timer // 等着发的那一次
 	at    time.Time   // 它什么时候发；零值 = 没在等
 	sent  time.Time   // 什么时候发出去的，还没见着它的 UserPromptSubmit；零值 = 没在等这个
+
+	// codex：正在续接的是哪个会话里、哪一刻出的错（毫秒）
+	session string
+	failAt  int64
 }
 
 // retrier：各个对话的自动重试数到哪了（tmux 会话名 →）
 type retrier struct {
 	mu   sync.Mutex
 	m    map[string]*retryState
-	base time.Duration                                // 0 = retryBase，测试里改短
-	send func(name string, current func() bool) error // nil = chatHub.retrySend，测试里换掉
+	seen map[string]int64                                   // codex：各个对话处理过的最近一次错是哪一刻出的。同一次错每遍扫都看得见，只认一次
+	base time.Duration                                      // 0 = 各类错自己的（retryPlan.base），测试里改短
+	send func(name, text string, current func() bool) error // nil = chatHub.retrySend，测试里换掉
 }
 
 // retryable：这句出错提示是不是「流在中途断了」那一类。claude 2.1.296 里一共这些（前面都带 API Error）：
@@ -74,6 +127,34 @@ func (r *retrier) dropLocked(name string) {
 		}
 		delete(r.m, name)
 	}
+}
+
+// startLocked：这个对话开始一串新的重试
+func (r *retrier) startLocked(name string, plan retryPlan) *retryState {
+	st := &retryState{plan: plan}
+	if r.m == nil {
+		r.m = map[string]*retryState{}
+	}
+	r.m[name] = st
+	return st
+}
+
+// scheduleLocked：排上下一次（st.n 加一），返回要等多久。到点调 retryFire
+func (h *chatHub) scheduleLocked(name string, st *retryState) time.Duration {
+	if st.timer != nil {
+		st.timer.Stop()
+	}
+	st.n++
+	st.seq++
+	base := cmp.Or(h.retries.base, st.plan.base, retryBase)
+	wait := base << (st.n - 1)
+	if st.plan.limit > 0 && wait > st.plan.limit {
+		wait = st.plan.limit
+	}
+	seq := st.seq
+	st.at, st.sent = time.Now().Add(wait), time.Time{}
+	st.timer = time.AfterFunc(wait, func() { h.retryFire(name, seq) })
+	return wait
 }
 
 // retryHook：claude 的每个 hook 事件在记状态之前先过一遍这里（见 hooks.go 的 handleHook）。
@@ -99,32 +180,16 @@ func (h *chatHub) retryHook(name string, in *hookInput) {
 			return
 		}
 		if st == nil {
-			st = &retryState{}
-			if r.m == nil {
-				r.m = map[string]*retryState{}
-			}
-			r.m[name] = st
+			st = r.startLocked(name, claudeLost)
 		}
-		if st.timer != nil {
-			st.timer.Stop()
-		}
-		st.n++
-		st.seq++
-		base := r.base
-		if base <= 0 {
-			base = retryBase
-		}
-		wait := base << (st.n - 1)
-		seq := st.seq
-		st.at, st.sent = time.Now().Add(wait), time.Time{}
-		st.timer = time.AfterFunc(wait, func() { h.retryFire(name, seq) })
+		wait := h.scheduleLocked(name, st)
 		in.retrying = true
 		log.Printf("连接断了，%s %v 后自动重试（第 %d / %d 次）：%s", name, wait, st.n, retryMax, oneLine(in.LastMessage, 120))
 	case "UserPromptSubmit":
 		if st == nil {
 			return
 		}
-		if !st.sent.IsZero() && strings.TrimSpace(unwrapPasted(in.Prompt)) == retryText {
+		if !st.sent.IsZero() && strings.TrimSpace(unwrapPasted(in.Prompt)) == st.plan.text {
 			st.sent = time.Time{} // 是替你发的那句：这一串还没完，再断了接着数
 			return
 		}
@@ -178,9 +243,9 @@ func (h *chatHub) retryInfo(name string) *RetryInfo {
 	case st == nil:
 		return nil
 	case !st.at.IsZero():
-		return &RetryInfo{Attempt: st.n, Max: retryMax, At: st.at.UnixMilli()}
+		return &RetryInfo{Attempt: st.n, Max: retryMax, At: st.at.UnixMilli(), What: st.plan.what}
 	case !st.sent.IsZero() && time.Since(st.sent) < retryEcho:
-		return &RetryInfo{Attempt: st.n, Max: retryMax}
+		return &RetryInfo{Attempt: st.n, Max: retryMax, What: st.plan.what}
 	}
 	return nil
 }
@@ -203,7 +268,7 @@ func (h *chatHub) retryFire(name string, seq int) {
 	if st.timer != nil {
 		st.timer.Stop()
 	}
-	n := st.n
+	n, plan := st.n, st.plan
 	st.timer, st.at, st.sent = nil, time.Time{}, time.Now()
 	send := r.send
 	r.mu.Unlock()
@@ -211,9 +276,9 @@ func (h *chatHub) retryFire(name string, seq int) {
 		send = h.retrySend
 	}
 	h.changed(name) // 页面上从倒计时换成「正在重试」
-	err := send(name, current)
+	err := send(name, plan.text, current)
 	if err == nil {
-		log.Printf("连接断了，替 %s 发了「继续」（第 %d / %d 次）", name, n, retryMax)
+		log.Printf("%s，替 %s 发了「继续」（第 %d / %d 次）", plan.what, name, n, retryMax)
 		return
 	}
 	r.mu.Lock()
@@ -226,18 +291,18 @@ func (h *chatHub) retryFire(name string, seq int) {
 		return // 用不着发了，不是没发成
 	}
 	// 没发成就不再试：多半是有人正在终端里（打了一半的字、开着对话框）。排上重试时没发「出错了」，这里补上
-	log.Printf("连接断了，替 %s 自动重试（第 %d 次）没发出去: %v", name, n, err)
+	log.Printf("%s，替 %s 自动重试（第 %d 次）没发出去: %v", plan.what, name, n, err)
 	h.mu.Lock()
 	rm := h.rooms[name]
 	h.mu.Unlock()
 	if rm != nil {
 		rm.mu.Lock()
-		rm.broadcastLocked(map[string]string{"type": "notice", "message": "连接断了，自动重试没发出去：" + err.Error()})
+		rm.broadcastLocked(map[string]string{"type": "notice", "message": plan.what + "，自动重试没发出去：" + err.Error()})
 		rm.mu.Unlock()
 	}
 	if h.s.status != nil {
 		a, _ := h.s.status.get(name)
-		h.s.status.note(name, Notice{Kind: "error", Title: agentName(a.Agent) + " 出错了", Body: "连接断了，自动重试没发出去：" + err.Error()})
+		h.s.status.note(name, Notice{Kind: "error", Title: agentName(a.Agent) + " 出错了", Body: plan.what + "，自动重试没发出去：" + err.Error()})
 	}
 }
 
@@ -269,14 +334,16 @@ var (
 	errRetryTyping = errors.New("终端的输入框里有没发出去的字")
 )
 
-// retrySend：往 TUI 里敲 retryText 再回车。和 submit 不一样的两处：输入框里有字就不发（有人在终端里打了一半，
-// 接在后面一回车就把他那半句也发出去了）；字是敲进去的，不是粘贴 —— 粘贴的会被包成 <pasted_content>，
-// 模型不一定把它当成你说的话。current 说这一次还作不作数
-func (h *chatHub) retrySend(name string, current func() bool) error {
+// retrySend：往 TUI 里打 text 再回车。和 submit 不一样的两处：输入框里有字就不发（有人在终端里打了一半，
+// 接在后面一回车就把他那半句也发出去了）；claude 的字是敲进去的，不是粘贴 —— 粘贴的会被包成 <pasted_content>，
+// 模型不一定把它当成你说的话。codex 照常粘贴（它不包；一个个敲进去反倒会被它当成粘贴，回车成了换行）。
+// current 说这一次还作不作数
+func (h *chatHub) retrySend(name, text string, current func() bool) error {
 	a, ok := h.s.status.chat(name)
-	if !ok || normAgent(a.Agent) != agentClaude {
+	if !ok {
 		return errRetryMoot
 	}
+	agent := normAgent(a.Agent)
 	rm := h.room(name)
 	rm.sendMu.Lock()
 	defer rm.sendMu.Unlock()
@@ -299,13 +366,18 @@ func (h *chatHub) retrySend(name string, current func() bool) error {
 	if err != nil {
 		return errors.New("tmux 会话不在了")
 	}
-	if !inputReady(plain) {
+	if !inputReadyFor(agent, plain) {
 		return errDialog
 	}
-	if promptText(styled) != "" {
+	if promptTextFor(agent, styled) != "" {
 		return errRetryTyping
 	}
-	if err := h.s.keys(name, "-l", retryText); err != nil {
+	if agent == agentCodex {
+		err = h.s.paste(name, text)
+	} else {
+		err = h.s.keys(name, "-l", text)
+	}
+	if err != nil {
 		return err
 	}
 	time.Sleep(150 * time.Millisecond)
@@ -316,7 +388,7 @@ func (h *chatHub) retrySend(name string, current func() bool) error {
 	for i := 0; i < 20; i++ {
 		time.Sleep(200 * time.Millisecond)
 		styled, plain, err := h.s.captureStyled(name)
-		if err != nil || !inputReady(plain) || promptText(styled) == "" {
+		if err != nil || !inputReadyFor(agent, plain) || promptTextFor(agent, styled) == "" {
 			return nil
 		}
 		if i == 9 {
@@ -324,4 +396,91 @@ func (h *chatHub) retrySend(name string, current func() bool) error {
 		}
 	}
 	return errNotSent
+}
+
+// codexRetry：扫到一个 codex 的样子、记进状态之前过一遍这里（tmux_scan.go 的 codexScanned），codex 的 retryHook。
+// 返回 true = 正在替它续接，这次「出错了」先不通知；试满了写进 p.Detail。按扫出来的状态：
+//
+//	出错了    是新出的错（同一次错每遍扫都看得见，只认一次）、能续接的那几类（codexPlans）就排上下一次；
+//	          出错的这一轮里跑完过工具、说完过话的算接上过，从第 1 次数。起来以后才看见的、早就出了的错不管（retryFresh）
+//	在跑      还在倒计时的：你自己发了话（网页上、终端里都算），或者对话自己往下走了，不替你发了；
+//	          刚替你发出去的：那句话开始跑了，接着等它的结果
+//	别的      做完了、你按 Esc 打断了：这一串到此为止
+//
+// 同一个对话可能有好几遍扫同时在跑，晚到的一份可能是更早的样子：比正在续接的那次错还早的不算数
+func (h *chatHub) codexRetry(name string, p *agentProbe) bool {
+	r := &h.retries
+	r.mu.Lock()
+	st := r.m[name]
+	f := p.fail
+	if p.Status != "error" {
+		f = nil
+	}
+	retrying, poke, gaveUp := false, false, ""
+	switch {
+	case f != nil:
+		if f.at <= r.seen[name] {
+			retrying = st != nil // 这次错已经处理过了
+			break
+		}
+		if r.seen == nil {
+			r.seen = map[string]int64{}
+		}
+		r.seen[name] = f.at
+		plan, ok := codexPlan(f.kind, f.msg)
+		if !ok {
+			r.dropLocked(name) // 别的错：等多久也没用
+			break
+		}
+		if st != nil && st.session != p.SessionID {
+			r.dropLocked(name)
+			st = nil
+		}
+		if st == nil && time.Since(time.UnixMilli(f.at)) > retryFresh {
+			break // 早就出的错：rcweb 刚起来才看见的，或者放着没管的
+		}
+		if st == nil {
+			st = r.startLocked(name, plan)
+		}
+		st.plan, st.session, st.failAt = plan, p.SessionID, f.at
+		if f.worked {
+			st.n = 0 // 上次续上以后跑完过工具、说完过话：接上过了，这是新的一串
+		}
+		if st.n >= retryMax {
+			gaveUp = fmt.Sprintf("自动重试了 %d 次还是%s", st.n, plan.what)
+			p.Detail = oneLine(gaveUp+"："+f.msg, 180)
+			r.dropLocked(name)
+			break
+		}
+		wait := h.scheduleLocked(name, st)
+		retrying, poke = true, true
+		log.Printf("%s，%s %v 后自动续接（第 %d / %d 次）：%s", plan.what, name, wait, st.n, retryMax, oneLine(f.msg, 120))
+	case st == nil:
+	case st.session != p.SessionID:
+		r.dropLocked(name) // 换了个会话（/new、/resume）
+	case p.turnAt < st.failAt:
+		// 比正在续接的那次错还早的样子（晚到的一遍扫）：不算数
+	case p.Status == "busy" || p.Status == "waiting":
+		if !st.at.IsZero() {
+			r.dropLocked(name)
+			log.Printf("%s 自己又开始跑了，不替它续接了", name)
+		} else {
+			st.sent = time.Time{} // 替你发的那句开始跑了：这一串还没完，再出错接着数
+		}
+	default:
+		p.resumed = p.Status == "idle" && st.at.IsZero() // 替你发的那句跑完了
+		r.dropLocked(name)                               // 做完了 / 打断了
+	}
+	r.mu.Unlock()
+	if gaveUp != "" {
+		log.Printf("%s，不再试了", gaveUp)
+		// 替你发的那句一下子又出错了，扫的时候没见着它在跑：状态一直是「出错了」，记状态时不会再通知，这里补上
+		if a, _ := h.s.status.get(name); a.Status == "error" {
+			h.s.status.note(name, Notice{Kind: "error", Title: agentName(a.Agent) + " 出错了", Body: p.Detail})
+		}
+	}
+	if poke {
+		h.changed(name) // 状态一直是「出错了」时记状态那边没变化，页面上的倒计时得叫一声
+	}
+	return retrying
 }

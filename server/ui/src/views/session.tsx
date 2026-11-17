@@ -80,9 +80,11 @@ export function SessionView({ project, id, agent: agentParam }: { project: strin
   const older = useLoadOlder(scrollRef, data?.start, !!data?.more, async (before) => {
     const d = await api<Data>(`/api/session?${query}&before=${before}`)
     setData((old) =>
-      old && old.start === before ? { ...old, entries: [...d.entries, ...old.entries], start: d.start, more: d.more } : old,
+      old && old.start === before ? { ...old, entries: [...d.entries, ...old.entries], start: d.start, more: d.more, lead: d.lead } : old,
     )
   })
+  // 引出最后这一轮的那句话单独带来的（data.lead）：按钮摆在那句话下面
+  const gap = useMemo(() => <LoadOlder more={!!data?.more} loading={older.loading} between onLoad={older.trigger} />, [data?.more, older.loading, older.trigger])
 
   // 会话记录一般是来接着干的，打开就落在最底下（只在刚打开时；往上翻加载的那几页不动）。
   // 先摆的是缓存：服务器的换上来时人还在底下，就再贴一次底
@@ -212,7 +214,7 @@ export function SessionView({ project, id, agent: agentParam }: { project: strin
             >
               <div className="mx-auto flex max-w-3xl flex-col gap-3 px-4 py-6">
                 {!data && [0, 1, 2].map((i) => <Skeleton key={i} className="h-16 rounded-lg" />)}
-                {data && <LoadOlder more={data.more} loading={older.loading} truncated={data.truncated} onLoad={older.trigger} />}
+                {data && !data.lead && <LoadOlder more={data.more} loading={older.loading} truncated={data.truncated} onLoad={older.trigger} />}
                 {data && (
                   // 子代理的过程只有 claude 的会话有（subagents/agent-*.jsonl）
                   <SubagentSource.Provider value={agent === 'claude' ? `/api/session/agent?${query}&` : undefined}>
@@ -220,6 +222,8 @@ export function SessionView({ project, id, agent: agentParam }: { project: strin
                       <Transcript
                         entries={data.entries}
                         offset={data.start}
+                        lead={data.lead}
+                        gap={gap}
                         tools={tools}
                         cwd={s?.cwd}
                         thinkingOpen={view.thinking}

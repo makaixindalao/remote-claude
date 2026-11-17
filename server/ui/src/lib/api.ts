@@ -33,10 +33,13 @@ export type DiffSummary = { root?: string; branch?: string; files: FileChange[];
 
 // model：assistant 这条实际是哪个模型回的（只有 claude 有）
 // mid：Claude 忙的时候发的，插进了那一轮（下一次工具调用回来时它看到的），不是新起一轮（../../queue.go）
-export type Entry = { role: 'user' | 'assistant' | 'note'; blocks: Block[]; ts?: string; model?: string; mid?: boolean }
+// keep：「上下文已压缩」是「压缩到这里为止」的话，原样留着的从第几条起（整个会话的下标，见 ../../rewind.go）
+export type Entry = { role: 'user' | 'assistant' | 'note'; blocks: Block[]; ts?: string; model?: string; mid?: boolean; keep?: number }
 
-// 会话记录的一页（见 ../../session_page.go）。start 是这一页第一条在整个会话里的下标，往上翻就带 before=start
-export type Page = { entries: Entry[]; start: number; total: number; more: boolean }
+// 会话记录的一页（见 ../../session_page.go）。start 是这一页第一条在整个会话里的下标，往上翻就带 before=start。
+// lead：这一页从一轮回复的中间开始时，引出这一轮的那句话（在更早的页里），摆在最上面吸顶用
+export type Page = { entries: Entry[]; start: number; total: number; more: boolean; lead?: Lead | null }
+export type Lead = { index: number; entry: Entry }
 
 export type ToolDetail = { input?: Record<string, unknown>; result?: { text: string; isError?: boolean }; files?: FileChange[] }
 
@@ -76,6 +79,10 @@ export type TmuxSession = {
   lastActive?: number // 上面两个里新的那个：多久没动静了
   idle?: boolean // 里面什么都没在跑（空 shell、程序已经退了的空壳），关掉不用确认
   expiresAt?: number // 闲着的终端到这个时间自动关掉（../../tmux_reap.go）
+  used?: number // 认出了 CLI 的：最后一次用它（有人操作、状态变了、有页面开着它）。不算输出，claude 的状态栏一直在刷新
+  archiveAt?: number // 停着没人用的对话到这个时间自动归档（../../chat_archive.go）
+  sleepAt?: number // 停着没人用的对话到这个时间休眠（../../chat_sleep.go）
+  asleep?: number // 休眠着的对话：什么时候睡下的。这时没有 tmux 会话（进程结束了），发消息、开终端时自动接上
   chat?: boolean // 能当网页对话打开：claude / codex，rcweb 知道它的会话
   doing?: string // 在干什么，一句话：运行 sleep 8 / 思考中 / 正在回复（认出了会话的 CLI 才有）
   health?: AgentHealth // codex / grok 的健康状况
@@ -113,11 +120,12 @@ export const isChat = (t: Pick<TmuxSession, 'chat'>) => !!t.chat
 // 列进「对话」的：网页对话，加上认出来在跑 grok 的终端（点进去是终端）；其余的是普通终端
 export const isAgent = (t: Pick<TmuxSession, 'chat' | 'agent'>) => !!t.chat || !!t.agent
 
-// 回复到一半连接断了，正等着自动重试（见 ../../auto_retry.go）
+// 这一轮半路停了（Claude 回复到一半连接断了、Codex 模型满载……），正等着自动重试（见 ../../auto_retry.go）
 export type RetryInfo = {
   attempt: number // 这是第几次重试（从 1 数）
   max: number // 最多几次
   at?: number // 到这个时刻（服务器的毫秒）发；没有 = 正在发
+  what?: string // 为什么停的：连接断了 / 模型满载 / 服务端出错（老版本的服务器不带 = 连接断了）
 }
 
 // 网页对话（见 ../../chat.go、../../chat_codex.go）：tmux 里跑着的 claude / codex，id 就是 tmux 会话名
@@ -137,9 +145,13 @@ export type ChatInfo = {
   resolvedModel: string // 全名（从目录里查的）
   actualModel?: string // 最近一条回复实际是哪个模型，和 resolvedModel 不一样就是被降级 / 换了
   effort: string // 没选时也是具体的一档（模型自己的那档）
+  ultracode?: boolean // 只有 claude 有：每件事都编排成 workflow 去做（../../chat.go setUltracode）
   pending: number
   dialog?: boolean // TUI 里弹着对话框（没有输入框）。认得出来的显示成卡片（TuiDialog），认不出来的得去终端
-  retry?: RetryInfo // status 是 error 时：连接断了，正等着自动重试
+  retry?: RetryInfo // status 是 error 时：这一轮半路停了，正等着自动重试
+  asleep?: number // 休眠着（../../chat_sleep.go）：什么时候睡下的；发消息、切模型时自动接上
+  waking?: boolean // 正在接上
+  via?: 'orca-chat' // Orca 自己的对话（../../orca_chat.go）：没有终端，回退、立即发送也没有，要你处理的在 Orca 里
 }
 
 // 还没进记录的消息（../../queue.go）：sending = rcweb 还在往终端里打字；queued = 终端收下了，排着等 Claude 做完手上这一步
@@ -232,9 +244,60 @@ export async function api<T>(path: string, init?: { method?: string; body?: unkn
 
 export const wsURL = (path: string) => `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}${hostPath(path)}`
 
+// 置顶的对话（../../pins.go）：一条 = 哪台机器上的哪个 tmux 会话（host 空着 = 主机自己）。
+// 名单只存在主机上（所有浏览器、所有机器共用一份），顺序就是侧栏里摆出来的顺序
+export type PinnedChat = { host: string; name: string }
+
 // 能选的一台机器（../../node.go 的 Machine）。host 是地址里用的：'' = 打开的这台服务器自己，别的是连在它上面的节点。
 // sessions 没有 = 没取（就是页面现在看的这台）、掉线了、没问出来
-export type Machine = { host: string; name: string; online: boolean; os?: string; since?: number; sessions?: TmuxSession[] | null }
+export type Machine = { host: string; name: string; online: boolean; os?: string; build?: string; since?: number; sessions?: TmuxSession[] | null }
+
+// 「设置 → 机器」（../../node_registry.go）：登记了的和连着的机器
+export type NodeInfo = {
+  name: string
+  registered: boolean // false = 旧方式（经 SSH、共用 node-token）连上来的
+  online: boolean
+  since?: number // 在线：连上的时间；不在线：断开的时间
+  seen?: number // 登记了的：最近一次连上
+  os?: string
+  arch?: string
+  build?: string
+  addr?: string
+}
+export type NodesInfo = {
+  nodes: NodeInfo[]
+  hub: { name: string; build?: string; url: string; hubOnly: boolean }
+  release: { build?: string; files: string[] } // 主机上放着给节点升级的版本
+}
+// 加一台 / 换钥匙的应答：钥匙只在这时候给一次
+export type NodeKey = { name: string; key: string; command: string }
+
+// 项目的 git 状态（../../projects_git.go）
+export type GitStatus = {
+  repo: boolean
+  branch?: string
+  upstream?: string
+  ahead: number
+  behind: number
+  dirty: number
+  remote?: string
+  head?: string
+  subject?: string
+  headTime?: number
+  fetchError?: string
+  fetched?: number
+}
+export type CloneJob = {
+  id: string
+  url: string
+  project: string
+  state: 'running' | 'done' | 'failed'
+  log: string[] | null
+  error?: string
+  existed?: boolean
+  started: number
+  ended?: number
+}
 
 // claude 对 initialize 的应答（../../catalog.go 里裁剪过）：可选模型、斜杠命令、agents
 export type ModelInfo = {
@@ -251,15 +314,20 @@ export type CommandInfo = { name: string; description?: string; argumentHint?: s
 export type Catalog = { models?: ModelInfo[]; commands?: CommandInfo[] }
 
 // 新对话的默认模型 / effort / 权限模式（见 ../../prefs.go）。
-// defaults 里空着的一项 = 和上次一致（用 last 的）；defaults.effort 是 'model' = 跟着模型走（不指定）
-export type ChatChoice = { model?: string; effort?: string; mode?: string }
+// defaults 里空着的一项 = 和上次一致（用 last 的）；defaults.effort 是 'model' = 跟着模型走（不指定）。
+// ultracode 只记在 last 里（设置页没有这一项）
+export type ChatChoice = { model?: string; effort?: string; mode?: string; ultracode?: boolean }
 export type ChatPrefs = { defaults: ChatChoice; last?: ChatChoice }
 
 // 设置页的 reclaude 一页（见 ../../reclaude.go）。/api/reclaude 只答装没装、开没开、版本；
 // 状态、网关、组织各自一个接口。status / gateway 是它 `key: value` 输出原样拆开的，保持顺序
 export type KV = { key: string; value: string }
 
-export type ReclaudeOrg = { id: string; name: string; type?: string; email?: string; current: boolean }
+// bound：在这台机器上绑定了没有（reclaude v1.5 起只能切到绑定了的）；没有这一项 = 老版本，不分
+export type ReclaudeOrg = { id: string; name: string; type?: string; email?: string; current: boolean; bound?: boolean }
+
+// 正在绑定的组织（reclaude org bind 在后台等人去浏览器里授权）。output：绑完它说的话，失败了是原因
+export type ReclaudeBind = { id: string; state: 'waiting' | 'done' | 'failed'; url?: string; output?: string }
 
 export type ReclaudeInfo = { installed: boolean; path?: string; enabled: boolean; version?: string }
 

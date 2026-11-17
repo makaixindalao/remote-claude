@@ -40,19 +40,21 @@ func TestRetryable(t *testing.T) {
 
 // retryRig：一个对话中心，发「继续」换成只记一笔
 type retryRig struct {
-	h    *chatHub
-	mu   sync.Mutex
-	sent int
-	err  error // 下一次发的结果
+	h     *chatHub
+	mu    sync.Mutex
+	sent  int
+	texts []string // 发了哪几句
+	err   error    // 下一次发的结果
 }
 
 func newRetryRig(t *testing.T, base time.Duration) *retryRig {
 	g := &retryRig{h: newChatHub(&Server{status: newStatusStore(t.TempDir())})}
 	g.h.retries.base = base
-	g.h.retries.send = func(string, func() bool) error {
+	g.h.retries.send = func(_, text string, _ func() bool) error {
 		g.mu.Lock()
 		defer g.mu.Unlock()
 		g.sent++
+		g.texts = append(g.texts, text)
 		return g.err
 	}
 	return g
@@ -261,6 +263,259 @@ func TestAutoRetryRecover(t *testing.T) {
 		}
 		if c.want && info.Attempt != 1 {
 			t.Errorf("%s：该从第 1 次数起: %+v", c.what, info)
+		}
+	}
+}
+
+// ---- codex ----
+
+const atCapacity = "Selected model is at capacity. Please try a different model."
+
+// codexRig：一份 rollout，往里追加几行、扫一遍，和 scanAgents 走的是同一条路（probeCodexFile → codexScanned）
+type codexRig struct {
+	*retryRig
+	t       *testing.T
+	path    string
+	session string
+	notices []Notice
+}
+
+func newCodexRig(t *testing.T) *codexRig {
+	g := &codexRig{retryRig: newRetryRig(t, time.Minute), t: t, path: filepath.Join(t.TempDir(), "rollout.jsonl"), session: "s1"}
+	g.h.s.chats = g.h
+	g.h.s.cfg = &Config{TmuxBin: "false"} // 窗格一律看不到（真 tmux 不碰）
+	g.h.s.status.onNotice = func(n Notice) { g.notices = append(g.notices, n) }
+	return g
+}
+
+func (g *codexRig) add(lines ...string) {
+	g.t.Helper()
+	f, err := os.OpenFile(g.path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		g.t.Fatal(err)
+	}
+	defer f.Close()
+	for _, l := range lines {
+		fmt.Fprintln(f, l)
+	}
+}
+
+func codexEv(at time.Time, payload string) string {
+	return fmt.Sprintf(`{"timestamp":%q,"type":"event_msg","payload":%s}`, at.UTC().Format(time.RFC3339Nano), payload)
+}
+
+func (g *codexRig) started(at time.Time, prompt string) {
+	g.add(codexEv(at, `{"type":"task_started","turn_id":"t"}`),
+		fmt.Sprintf(`{"timestamp":%q,"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":%q}]}}`, at.UTC().Format(time.RFC3339Nano), prompt))
+}
+
+func (g *codexRig) tool(at time.Time) {
+	ts := at.UTC().Format(time.RFC3339Nano)
+	g.add(fmt.Sprintf(`{"timestamp":%q,"type":"response_item","payload":{"type":"function_call","call_id":"c1","name":"shell","arguments":"{}"}}`, ts),
+		fmt.Sprintf(`{"timestamp":%q,"type":"response_item","payload":{"type":"function_call_output","call_id":"c1","output":"ok"}}`, ts))
+}
+
+func (g *codexRig) failed(at time.Time, kind string) {
+	g.add(codexEv(at, fmt.Sprintf(`{"type":"task_complete","turn_id":"t","last_agent_message":null,"error":{"message":%q,"codex_error_info":%s}}`, atCapacity, kind)))
+}
+
+func (g *codexRig) scan() agentState {
+	g.t.Helper()
+	p := g.h.s.probeCodexFile(codexFile{path: g.path, id: g.session, cwd: "/w/app"}, 7, &TmuxSession{Name: "cx-app"})
+	g.h.s.codexScanned("cx-app", &p)
+	a, _ := g.h.s.status.get("cx-app")
+	return a
+}
+
+func (g *codexRig) attempt(what string, want int) *RetryInfo {
+	g.t.Helper()
+	info := g.h.retryInfo("cx-app")
+	if want == 0 {
+		if info != nil {
+			g.t.Fatalf("%s：不该在等重试: %+v", what, info)
+		}
+		return nil
+	}
+	if info == nil || info.Attempt != want || info.At == 0 {
+		g.t.Fatalf("%s：该在等第 %d 次，是 %+v", what, want, info)
+	}
+	return info
+}
+
+// 模型满载：认出来、排上、发出去、接着数、接上了从头数、等着的时候你自己说了话、取消、别的错、试满了
+func TestCodexAutoRetry(t *testing.T) {
+	g := newCodexRig(t)
+	now := time.Now()
+	at := func(sec int) time.Time { return now.Add(time.Duration(sec) * time.Millisecond * 10) }
+
+	g.started(at(0), "修一下解析器")
+	g.tool(at(1))
+	if a := g.scan(); a.Status != "running" {
+		t.Fatalf("%+v", a)
+	}
+	g.attempt("在跑", 0)
+
+	// 跑了一阵以后模型满载停了
+	g.failed(at(2), `"server_overloaded"`)
+	before := time.Now()
+	a := g.scan()
+	info := g.attempt("满载了", 1)
+	if a.Status != "error" || !strings.Contains(a.Detail, "at capacity") || info.What != "模型满载" {
+		t.Fatalf("%+v %+v", a, info)
+	}
+	if wait := time.UnixMilli(info.At).Sub(before); wait < time.Minute-time.Second || wait > time.Minute+time.Second {
+		t.Fatalf("第 1 次该等 1 分钟，排的是 %v", wait)
+	}
+	g.scan() // 同一次错又扫到一遍：不重复数
+	g.attempt("又扫了一遍", 1)
+	if len(g.notices) != 0 {
+		t.Fatalf("排上续接了不该发「出错了」: %+v", g.notices)
+	}
+
+	g.h.retryNow("cx-app")
+	if g.sends() != 1 || !strings.Contains(g.texts[0], "模型满载") || !strings.Contains(g.texts[0], "继续") {
+		t.Fatalf("发的: %d %q", g.sends(), g.texts)
+	}
+	if info := g.h.retryInfo("cx-app"); info == nil || info.At != 0 {
+		t.Fatalf("刚发出去该显示正在重试: %+v", info)
+	}
+	// 发的那句开始跑了，又满载
+	g.started(at(3), g.texts[0])
+	if a := g.scan(); a.Status != "running" {
+		t.Fatalf("%+v", a)
+	}
+	g.attempt("续上的那一轮在跑", 0)
+	g.failed(at(4), `"server_overloaded"`)
+	g.scan()
+	g.attempt("又满载", 2)
+
+	// 一下子又失败了，两遍扫之间没见着它在跑：照样接着数
+	g.h.retryNow("cx-app")
+	g.started(at(5), g.texts[1])
+	g.failed(at(6), `"server_overloaded"`)
+	g.scan()
+	g.attempt("没见着在跑就又满载", 3)
+
+	// 晚到的一遍扫（续接之前在跑的样子）不算数
+	stale := agentProbe{scanInfo: scanInfo{Agent: agentCodex, SessionID: "s1", Status: "busy"}, turnAt: at(5).UnixMilli()}
+	g.h.codexRetry("cx-app", &stale)
+	g.attempt("晚到的扫", 3)
+
+	// 续上以后跑完过工具：接上过了，再满载从头数
+	g.h.retryNow("cx-app")
+	g.started(at(7), g.texts[2])
+	g.tool(at(8))
+	g.failed(at(9), `"server_overloaded"`)
+	g.scan()
+	g.attempt("接上过", 1)
+
+	// 替你发的那句两遍扫之间就做完了：上一遍记的还是「出错了」，照样报「做完了」
+	g.h.retryNow("cx-app")
+	g.started(at(9), g.texts[3])
+	g.add(codexEv(at(9).Add(time.Millisecond), `{"type":"task_complete","turn_id":"t","last_agent_message":"接上了"}`))
+	if a := g.scan(); a.Status != "done" || len(g.notices) != 1 || g.notices[0].Title != "Codex 做完了" {
+		t.Fatalf("%+v %+v", a, g.notices)
+	}
+	g.attempt("续上了", 0)
+	g.started(at(9).Add(2*time.Millisecond), "再改改")
+	g.failed(at(9).Add(3*time.Millisecond), `"server_overloaded"`)
+	g.scan()
+	g.attempt("又满载", 1)
+
+	// 页面上点了取消：这次错不再管，再扫也不排
+	g.h.retryCancel("cx-app")
+	g.scan()
+	g.attempt("取消了", 0)
+
+	// 等着的时候你自己发了话
+	g.started(at(10), "换个做法")
+	g.failed(at(11), `{"response_stream_disconnected":{"http_status_code":null}}`)
+	g.scan()
+	if info := g.attempt("流断了", 1); info.What != "连接断了" {
+		t.Fatalf("%+v", info)
+	}
+	g.started(at(12), "算了，我自己看")
+	g.scan()
+	g.attempt("自己发话了", 0)
+	sent := g.sends()
+	g.h.retryNow("cx-app")
+	// 正常做完
+	g.add(codexEv(at(13), `{"type":"task_complete","turn_id":"t","last_agent_message":"好了"}`))
+	if a := g.scan(); a.Status == "error" || g.sends() != sent {
+		t.Fatalf("%+v，发了 %d → %d", a, sent, g.sends())
+	}
+
+	// 限额用完：等多久也没用，照常报出错
+	g.started(at(14), "再来")
+	g.scan()
+	n0 := len(g.notices)
+	g.failed(at(15), `"usage_limit_exceeded"`)
+	if a := g.scan(); a.Status != "error" || len(g.notices) != n0+1 || g.notices[n0].Title != "Codex 出错了" {
+		t.Fatalf("%+v %+v", a, g.notices)
+	}
+	g.attempt("限额用完", 0)
+
+	// 一直满载：试满 10 次（每次最多等 10 分钟），第 11 次照常报出错
+	g.started(at(16), "接着来")
+	g.scan()
+	n0 = len(g.notices)
+	for n := 1; n <= retryMax; n++ {
+		g.failed(at(16+2*n), `"server_overloaded"`)
+		before := time.Now()
+		g.scan()
+		info := g.attempt(fmt.Sprintf("一直满载第 %d 次", n), n)
+		want := min(time.Minute<<(n-1), codexRetryLimit)
+		if wait := time.UnixMilli(info.At).Sub(before); wait < want-time.Second || wait > want+time.Second {
+			t.Fatalf("第 %d 次该等 %v，排的是 %v", n, want, wait)
+		}
+		g.h.retryNow("cx-app")
+		g.started(at(17+2*n), "x")
+	}
+	g.failed(at(40), `"server_overloaded"`)
+	a = g.scan()
+	g.attempt("试满了", 0)
+	if !strings.HasPrefix(a.Detail, "自动重试了 10 次还是模型满载") || len(g.notices) != n0+1 || g.notices[n0].Kind != "error" {
+		t.Fatalf("%+v %+v", a, g.notices[n0:])
+	}
+}
+
+// rcweb 刚起来（或者刚装上这个功能）才看见的错：两分钟以内的接着续，更早的不管
+func TestCodexAutoRetryFresh(t *testing.T) {
+	g := newCodexRig(t)
+	g.started(time.Now().Add(-time.Hour), "x")
+	g.failed(time.Now().Add(-30*time.Minute), `"server_overloaded"`)
+	g.scan()
+	g.attempt("半小时前的", 0)
+
+	g = newCodexRig(t)
+	g.started(time.Now().Add(-time.Hour), "x")
+	g.failed(time.Now().Add(-time.Minute), `"server_overloaded"`)
+	g.scan()
+	g.attempt("一分钟前的", 1)
+	// 换了个会话：不接着替原来那个发
+	g.session = "s2"
+	os.Remove(g.path)
+	g.started(time.Now(), "新的")
+	g.scan()
+	g.attempt("换了会话", 0)
+}
+
+func TestCodexPlan(t *testing.T) {
+	for _, c := range []struct {
+		kind, msg string
+		ok        bool
+	}{
+		{"server_overloaded", atCapacity, true},
+		{"", atCapacity, true}, // 老版本没有 codex_error_info
+		{"response_stream_disconnected", "stream disconnected before completion", true},
+		{"internal_server_error", "500", true},
+		{"usage_limit_exceeded", "You’ve hit your usage limit.", false},
+		{"cyber_policy", "This content was flagged", false},
+		{"http_connection_failed", "unexpected status 400", false},
+		{"other", "workspace routing discovery failed", false},
+	} {
+		if _, ok := codexPlan(c.kind, c.msg); ok != c.ok {
+			t.Errorf("%s %q：该 %v", c.kind, c.msg, c.ok)
 		}
 	}
 }

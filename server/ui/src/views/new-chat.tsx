@@ -85,13 +85,13 @@ export function NewChatView({ project: initial }: { project?: string }) {
                   {agents.length > 1 && <AgentSwitch agents={agents} value={agent} onChange={setAgent} className="w-full shrink-0 @2xl:w-80" />}
                   {hasChat(agent) ? (
                     <p className="max-w-[34rem] text-sm text-pretty text-muted-foreground">
-                      发出第一条消息就在 {where} 上新开一个 tmux 会话跑 {who}。页面关了、rcweb 重启了它都照跑，右上角随时能切到同一个 TUI 的终端。
+                      发出第一条消息就在 {where} 上新开一个终端跑 {who}（那台开着 Orca 就开在 Orca 里，不然开在 tmux 里）。页面关了、rcweb 重启了它都照跑，右上角随时能切到同一个 TUI 的终端。
                       {agent === 'codex' && '它要你批准的命令会变成卡片，在这里点就行。'}
                     </p>
                   ) : (
                     <div className="flex flex-wrap items-center gap-x-4 gap-y-3">
                       <p className="max-w-[26rem] text-sm text-pretty text-muted-foreground">
-                        {who} 没有网页对话。在 {where} 上新开一个 tmux 会话跑它，直接进终端用。
+                        {who} 没有网页对话。在 {where} 上新开一个终端跑它（开着 Orca 就开在 Orca 里），直接进终端用。
                       </p>
                       <Button disabled={!path} onClick={startTerminal}>
                         <SquareTerminalIcon /> 进终端跑 {who}

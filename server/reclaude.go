@@ -39,10 +39,18 @@ type Settings struct {
 	HiddenProjects []string `json:"hiddenProjects,omitempty"`
 	// 闲置多少小时的终端自动关掉（见 tmux_reap.go）。nil = 没设过，用 defaultTermIdleHours；0 = 不自动关
 	TermIdleHours *int `json:"termIdleHours,omitempty"`
+	// 停着的对话多少天没人用就自动归档（见 chat_archive.go）。nil = 没设过，用 defaultChatArchiveDays；0 = 不自动归档
+	ChatArchiveDays *int `json:"chatArchiveDays,omitempty"`
+	// 停着的对话多少小时没人用就休眠（见 chat_sleep.go）。nil = 没设过，用 defaultChatSleepHours；0 = 不休眠
+	ChatSleepHours *int `json:"chatSleepHours,omitempty"`
 	// 权限确认等多少秒没人处理就自动同意（见 tui_dialog.go）。nil = 没设过，用 defaultAutoApproveSecs；0 = 不自动
 	AutoApproveSecs *int `json:"autoApproveSecs,omitempty"`
 	// 输入框上方那一排快捷命令（见 quick_commands.go）。nil = 没设过，用 defaultQuickCommands；空数组 = 删光了
 	QuickCommands *[]QuickCommand `json:"quickCommands,omitempty"`
+	// 置顶的对话：侧栏最上面那一组，照这个顺序摆（见 pins.go）
+	PinnedChats []PinnedChat `json:"pinnedChats,omitempty"`
+	// 在页面上从 git 地址克隆到这台机器上的项目（相对 Root，见 projects_git.go），和 RCWEB_PROJECTS 一样列出来
+	ExtraProjects []string `json:"extraProjects,omitempty"`
 }
 
 type settingsStore struct {
@@ -127,7 +135,7 @@ const (
 func (s *Server) runReclaude(timeout time.Duration, args ...string) (stdout, stderr string, err error) {
 	bin, ok := s.reclaudePath()
 	if !ok {
-		return "", "", errors.New("VPS 上找不到 reclaude")
+		return "", "", errors.New("这台机器上找不到 reclaude")
 	}
 	if args[0] == "config" || (args[0] == "org" && len(args) > 1) {
 		s.reclaudeMu.Lock()
@@ -150,15 +158,26 @@ func (s *Server) runReclaude(timeout time.Duration, args ...string) (stdout, std
 	case errors.Is(ctx.Err(), context.DeadlineExceeded):
 		err = fmt.Errorf("reclaude %s 超过 %s 没返回", strings.Join(args, " "), timeout)
 	case stderr != "":
-		err = errors.New(stderr)
+		err = errors.New(reclaudeHint(stderr))
 	case stdout != "":
-		err = errors.New(stdout)
+		err = errors.New(reclaudeHint(stdout))
 	}
 	return stdout, stderr, err
 }
 
-// 每次都可能打的进度提示，不算错误信息
-var reclaudeNoise = regexp.MustCompile(`(?m)^Syncing config…\s*$\n?`)
+// 每次都可能打的提示，不算错误信息：进度；还有 claude 没退出时，每条命令都先说一句「多账号目录迁移推迟了」
+var reclaudeNoise = regexp.MustCompile(`(?m)^(Syncing config…\s*|reclaude: Claude Code or the Claude desktop app is still running .*)$\n?`)
+
+// reclaudeHint：几种常见的失败换成知道下一步该做什么的话，别的原样
+func reclaudeHint(msg string) string {
+	switch {
+	case strings.Contains(msg, "is not bound on this machine yet"):
+		return "这个组织还没在这台机器上绑定，先点「绑定」"
+	case strings.Contains(msg, "multi-account layout migration has not finished"):
+		return "reclaude 升级后要整理一次目录，要等这台机器上的 claude 全部退出才会做。先结束这台机器上的所有对话，再试一次"
+	}
+	return msg
+}
 
 type reclaudeOrg struct {
 	ID      string `json:"id"`
@@ -166,15 +185,17 @@ type reclaudeOrg struct {
 	Type    string `json:"type,omitempty"`
 	Email   string `json:"email,omitempty"`
 	Current bool   `json:"current"`
+	// 在这台机器上绑定了没有（v1.5 起一台机器可以绑好几个组织，只能切到绑定了的）。nil = 老版本，没有这一列
+	Bound *bool `json:"bound,omitempty"`
 }
 
 var orgLineRe = regexp.MustCompile(`^([* ]) (\S+)\t(.*)$`)
 
-// parseOrgs 解析 `reclaude org`：
+// parseOrgs 解析 `reclaude org`，v1.5 起多了最后一列 bound / not bound：
 //
 //	Available organizations:
-//	* 4216	name	personal	me@example.com
-//	  1694	Team X	team	boss@example.com
+//	* 4216	name	personal	me@example.com	bound
+//	  1694	Team X	team	boss@example.com	not bound
 func parseOrgs(out string) []reclaudeOrg {
 	orgs := []reclaudeOrg{}
 	for _, line := range strings.Split(out, "\n") {
@@ -189,6 +210,10 @@ func parseOrgs(out string) []reclaudeOrg {
 		}
 		if len(f) > 2 {
 			o.Email = f[2]
+		}
+		if len(f) > 3 {
+			bound := f[3] == "bound"
+			o.Bound = &bound
 		}
 		orgs = append(orgs, o)
 	}
@@ -295,7 +320,7 @@ func (s *Server) handleReclaudeEnabled(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if _, ok := s.reclaudePath(); body.Enabled && !ok {
-		writeErr(w, http.StatusBadRequest, "VPS 上找不到 reclaude，先装上再打开")
+		writeErr(w, http.StatusBadRequest, "这台机器上找不到 reclaude，先装上再打开")
 		return
 	}
 	if err := s.settings.update(func(v *Settings) { v.UseReclaude = body.Enabled }); err != nil {
@@ -316,6 +341,7 @@ func (s *Server) handleReclaudeOrg(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.reclaudeAction(w, reclaudeTimeout, "org", "use", body.ID)
+	go s.shareReclaudeData() // 一般绑定时就接好了；reclaude 要是把链接换回了真目录，再接一次
 }
 
 // 网关地址：只收 http(s)，不带空白（exec 不过 shell，挡的是被 reclaude 当成别的参数）
@@ -390,4 +416,193 @@ func (s *Server) reclaudeAction(w http.ResponseWriter, timeout time.Duration, ar
 		stdout = stderr
 	}
 	writeJSON(w, map[string]string{"output": stdout})
+}
+
+// 绑定组织（reclaude org bind）：它先打出一个授权链接，然后一直等，直到有人在浏览器里点了授权。
+// 所以放到后台跑：POST 等到链接出来就交给页面，页面隔几秒 GET 一次看绑完没有。同一时间只绑一个，
+// 再点别的组织就把前一个停掉。不拿 reclaudeMu：等授权可能要好几分钟，别把切组织、网关那些堵住
+type orgBind struct {
+	ID     string `json:"id"`
+	State  string `json:"state"` // waiting / done / failed
+	URL    string `json:"url,omitempty"`
+	Output string `json:"output,omitempty"` // 绑完它说的话；失败了是原因
+	cancel context.CancelFunc
+	ready  chan struct{} // 链接出来了，或者已经退出了
+}
+
+const reclaudeBindTimeout = 15 * time.Minute
+
+var (
+	bindMu    sync.Mutex
+	bindCur   *orgBind
+	bindURLRe = regexp.MustCompile(`https?://\S+`)
+)
+
+func (s *Server) handleReclaudeOrgBind(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ID string `json:"id"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body); err != nil || !orgIDRe.MatchString(body.ID) {
+		writeErr(w, http.StatusBadRequest, "组织 ID 不合法")
+		return
+	}
+	bin, ok := s.reclaudePath()
+	if !ok {
+		writeErr(w, http.StatusBadRequest, "这台机器上找不到 reclaude")
+		return
+	}
+	bindMu.Lock()
+	b := bindCur
+	if b == nil || b.ID != body.ID || b.State != "waiting" {
+		if b != nil && b.State == "waiting" {
+			b.cancel()
+		}
+		b = s.startOrgBind(bin, body.ID)
+		bindCur = b
+	}
+	bindMu.Unlock()
+
+	select {
+	case <-b.ready:
+	case <-time.After(30 * time.Second):
+	case <-r.Context().Done():
+		return
+	}
+	bindMu.Lock()
+	defer bindMu.Unlock()
+	if b.State == "failed" {
+		writeErr(w, http.StatusInternalServerError, b.Output)
+		return
+	}
+	if b.State == "waiting" && b.URL == "" {
+		writeErr(w, http.StatusGatewayTimeout, "reclaude 30 秒内没给出授权链接")
+		return
+	}
+	writeJSON(w, b)
+}
+
+// GET：现在绑到哪一步了；没在绑也没绑过就是 null
+func (s *Server) handleReclaudeOrgBindState(w http.ResponseWriter, r *http.Request) {
+	bindMu.Lock()
+	defer bindMu.Unlock()
+	writeJSON(w, map[string]*orgBind{"bind": bindCur})
+}
+
+func (s *Server) startOrgBind(bin, id string) *orgBind {
+	ctx, cancel := context.WithTimeout(context.Background(), reclaudeBindTimeout)
+	b := &orgBind{ID: id, State: "waiting", cancel: cancel, ready: make(chan struct{})}
+	cmd := exec.CommandContext(ctx, bin, "org", "bind", id)
+	cmd.Dir = s.cfg.Root
+	cmd.Env = childEnv()
+	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+	cmd.WaitDelay = 10 * time.Second
+	pr, pw, err := os.Pipe()
+	if err == nil {
+		cmd.Stdout, cmd.Stderr = pw, pw
+		err = cmd.Start()
+		pw.Close()
+	}
+	if err != nil {
+		cancel()
+		b.State, b.Output = "failed", err.Error()
+		close(b.ready)
+		return b
+	}
+	go func() {
+		defer cancel()
+		var out bytes.Buffer
+		buf := make([]byte, 4096)
+		readyOnce := sync.OnceFunc(func() { close(b.ready) })
+		for {
+			n, rerr := pr.Read(buf)
+			out.Write(buf[:n])
+			if u := bindURLRe.FindString(out.String()); u != "" {
+				bindMu.Lock()
+				if b.URL == "" {
+					b.URL = u
+				}
+				bindMu.Unlock()
+				readyOnce()
+			}
+			if rerr != nil {
+				break
+			}
+		}
+		pr.Close()
+		werr := cmd.Wait()
+		text := strings.TrimSpace(reclaudeNoise.ReplaceAllString(out.String(), ""))
+		if loc := bindURLRe.FindStringIndex(text); loc != nil {
+			text = text[loc[1]:] // 授权链接和它前面的引导语，页面早就显示过了
+		}
+		if werr == nil {
+			s.shareReclaudeData() // 新绑定的组织是空目录：接到共用数据上，页面看到「绑好了」时已经接好
+		}
+		bindMu.Lock()
+		switch {
+		case werr == nil:
+			b.State, b.Output = "done", lastNonEmpty(text, 3)
+		case errors.Is(ctx.Err(), context.DeadlineExceeded):
+			b.State, b.Output = "failed", fmt.Sprintf("等了 %s 还没授权，这次绑定作废了，再点一次「绑定」", reclaudeBindTimeout)
+		case errors.Is(ctx.Err(), context.Canceled):
+			b.State, b.Output = "failed", "绑定被取消了"
+		default:
+			b.State, b.Output = "failed", reclaudeHint(lastNonEmpty(text, 3))
+		}
+		bindMu.Unlock()
+		readyOnce()
+	}()
+	return b
+}
+
+// lastNonEmpty：最后几行非空的，reclaude 的结论都在最后
+func lastNonEmpty(text string, n int) string {
+	var keep []string
+	for _, l := range strings.Split(text, "\n") {
+		if l = strings.TrimSpace(l); l != "" {
+			keep = append(keep, l)
+		}
+	}
+	if len(keep) > n {
+		keep = keep[len(keep)-n:]
+	}
+	return strings.Join(keep, "\n")
+}
+
+// claudeDir：claude 的数据目录（会话记录、sessions/<pid>.json、history.jsonl、settings.json）。
+// 平常就是 RCWEB_CLAUDE_DIR（默认 ~/.claude）。reclaude v1.5 起改成一台机器绑多个组织，第一次整理目录时把
+// ~/.claude 整个搬到 ~/.rec/claude/accounts/<绑定>/config，它起的 claude 之后只读写那里（原地留下的 ~/.claude
+// 给不经 reclaude 的 claude 用）。所以开着 reclaude、目录又没另外指定时，跟着它当前的绑定走
+func (s *Server) claudeDir() string {
+	if d, ok := s.reclaudeConfigDir(); ok {
+		return d
+	}
+	return s.cfg.ClaudeDir
+}
+
+// claudeJSONPath：Claude Code 的全局配置。指定了配置目录（reclaude 的绑定就是）时在目录里面，否则在它旁边
+func (s *Server) claudeJSONPath() string {
+	if d, ok := s.reclaudeConfigDir(); ok {
+		return filepath.Join(d, ".claude.json")
+	}
+	return filepath.Join(filepath.Dir(s.cfg.ClaudeDir), ".claude.json")
+}
+
+var bindingIDRe = regexp.MustCompile(`^[0-9]+$`)
+
+func (s *Server) reclaudeConfigDir() (string, bool) {
+	home, err := os.UserHomeDir()
+	if err != nil || s.cfg.ClaudeDir != filepath.Join(home, ".claude") || !s.settings.get().UseReclaude {
+		return "", false
+	}
+	root := filepath.Join(home, ".rec", "claude")
+	cur, err := os.ReadFile(filepath.Join(root, "current"))
+	id := strings.TrimSpace(string(cur))
+	if err != nil || !bindingIDRe.MatchString(id) {
+		return "", false
+	}
+	dir := filepath.Join(root, "accounts", id, "config")
+	if fi, err := os.Stat(dir); err != nil || !fi.IsDir() {
+		return "", false
+	}
+	return dir, true
 }

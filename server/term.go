@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"maps"
 	"net/http"
 	"os"
 	"os/exec"
@@ -34,13 +36,20 @@ type TmuxSession struct {
 	Created  int64  `json:"created"`
 	Activity int64  `json:"activity"` // 最后一次有人操作（按键、接进来）
 	Path     string `json:"path"`
-	Command  string `json:"command"` // 活动窗格里在跑的程序
+	Command  string `json:"command"`       // 活动窗格里在跑的程序
+	Via      string `json:"via,omitempty"` // 在哪儿跑："orca" 是 Orca 里的终端（见 orca.go），空着是 tmux
 
 	Output     int64 `json:"output"`              // 最后一次有输出
 	LastActive int64 `json:"lastActive"`          // 上面两个里新的那个：多久没动静了
 	Idle       bool  `json:"idle,omitempty"`      // 里面什么都没在跑：空 shell，或者程序已经退了的空壳（关掉不用确认）
 	ExpiresAt  int64 `json:"expiresAt,omitempty"` // 闲着的终端到这个时间自动关掉（见 tmux_reap.go）
 	Chat       bool  `json:"chat,omitempty"`      // 能当网页对话打开：claude / codex，rcweb 知道它的会话（hooks 报的或扫出来的）
+
+	// 认出了 CLI 的：最后一次用它（有人操作、状态变了、有页面开着它）。不算输出 —— claude 的状态栏一直在刷新
+	Used      int64 `json:"used,omitempty"`
+	ArchiveAt int64 `json:"archiveAt,omitempty"` // 停着没人用的对话到这个时间自动归档（见 chat_archive.go）
+	SleepAt   int64 `json:"sleepAt,omitempty"`   // 停着没人用的对话到这个时间休眠（见 chat_sleep.go）
+	Asleep    int64 `json:"asleep,omitempty"`    // 休眠着的对话：什么时候睡下的。这时没有 tmux 会话，发消息、开终端时接上
 
 	// 认出了会话的 CLI（三种都有）：现在在干什么，一句给人看的话；codex / grok 另有健康状况（见 tmux_agents.go）
 	Doing  string       `json:"doing,omitempty"`
@@ -101,14 +110,12 @@ func (s *Server) tmuxSessions() []TmuxSession {
 		"#{pane_pid}", "#{pane_dead}", "#{window_panes}", "#{pane_title}", "#{session_path}"}, sep)
 	out, err := s.tmux("list-sessions", "-F", format).Output()
 	if err != nil {
-		// 没有 tmux server 在跑 = 确实一个会话都没有；别的错（tmux 出毛病了）不能拿空列表去清状态
+		// 没有 tmux server 在跑 = 确实一个 tmux 会话都没有（Orca 里的照样列）；别的错（tmux 出毛病了）不能拿空列表去清状态
 		var ee *exec.ExitError
-		if errors.As(err, &ee) && (strings.Contains(string(ee.Stderr), "no server running") || strings.Contains(string(ee.Stderr), "error connecting")) {
-			if s.status != nil {
-				s.status.sync(nil, nil, nil)
-			}
+		if !errors.As(err, &ee) || !(strings.Contains(string(ee.Stderr), "no server running") || strings.Contains(string(ee.Stderr), "error connecting")) {
+			return []TmuxSession{}
 		}
-		return []TmuxSession{}
+		out = nil
 	}
 	list := []TmuxSession{}
 	output := map[string]int64{} // 窗口最后一次有输出的时间：判断 running 是不是其实早停了
@@ -128,7 +135,12 @@ func (s *Server) tmuxSessions() []TmuxSession {
 		output[t.Name] = t.Output
 	}
 	// 有输出却一行都没认出来：格式对不上（见上面分隔符的事），别当成会话全没了
-	if s.status != nil && (len(list) > 0 || strings.TrimSpace(string(out)) == "") {
+	tmuxOK := len(list) > 0 || strings.TrimSpace(string(out)) == ""
+	for _, t := range s.orcaSessions() {
+		list = append(list, t)
+		output[t.Name] = t.Output
+	}
+	if s.status != nil && tmuxOK {
 		s.scanAgents(list)
 		names := make(map[string]string, len(list))
 		for _, t := range list {
@@ -140,6 +152,7 @@ func (s *Server) tmuxSessions() []TmuxSession {
 			if a, ok := states[list[i].Name]; ok {
 				t := &list[i]
 				t.Status, t.Detail, t.Agent, t.SessionID, t.Title, t.Since = a.Status, a.Detail, a.Agent, a.SessionID, s.title(a), a.Since
+				t.Used = max(t.Activity, t.Created, a.Since, a.Seen)
 				t.Chat = chatAgent(a.Agent)
 				if t.Doing == "" {
 					t.Doing = doingOf(a)
@@ -147,10 +160,21 @@ func (s *Server) tmuxSessions() []TmuxSession {
 			}
 		}
 	}
-	idle := s.termIdle()
+	idle, unused, sleep := s.termIdle(), s.chatArchive(), s.chatSleep()
 	for i := range list {
 		t := &list[i]
+		if t.Via == viaOrca || t.Via == viaOrcaChat {
+			continue // Orca 里的终端、对话是 Orca 的标签页：不替它自动关、归档、休眠（页面上手动关照样关）
+		}
 		if t.Agent != "" || t.Status != "" {
+			if unused > 0 && s.archivable(*t) {
+				t.ArchiveAt = t.Used + unused.Milliseconds()
+			}
+			if sleep > 0 && s.status != nil {
+				if a, ok := s.status.get(t.Name); ok && s.sleepable(*t, a) {
+					t.SleepAt = t.Used + sleep.Milliseconds()
+				}
+			}
 			continue
 		}
 		t.Idle = t.dead || (t.pid > 0 && idleShell(t.pid))
@@ -177,6 +201,9 @@ func (s *Server) backgroundOf(list []TmuxSession) map[string]bool {
 }
 
 func (s *Server) tmuxHas(name string) bool {
+	if _, ok := s.orca.term(name); ok {
+		return true
+	}
 	return s.tmux("has-session", "-t", "="+name).Run() == nil
 }
 
@@ -214,13 +241,14 @@ func (s *Server) agentCommand(agent, name, resume, newID string) string {
 		if skip {
 			parts = append(parts, "--dangerously-skip-permissions")
 		}
-		parts = append(parts, s.claudeTail(name, resume, newID)...)
+		parts = append(parts, s.claudeTail(name, resume, newID, nil)...)
 	}
 	return strings.Join(parts, " ")
 }
 
-// claudeTail：claude 命令行的后半截 —— 续哪个会话 / 新会话的 ID，上传目录，上报状态的 hooks
-func (s *Server) claudeTail(name, resume, newID string) []string {
+// claudeTail：claude 命令行的后半截 —— 续哪个会话 / 新会话的 ID，上传目录，上报状态的 hooks。
+// extra 是另外要放进 --settings 的（只能给一份 --settings，和 hooks 合在一起）
+func (s *Server) claudeTail(name, resume, newID string, extra map[string]any) []string {
 	var parts []string
 	if resume != "" {
 		parts = append(parts, "--resume", resume)
@@ -230,8 +258,13 @@ func (s *Server) claudeTail(name, resume, newID string) []string {
 	}
 	// --add-dir 后面能跟好几个目录，所以放在最后几个，后面只能再跟 --xxx 形式的参数
 	parts = append(parts, "--add-dir", shq(uploadDir()))
-	if hooks := s.claudeHookSettings(name); hooks != "" {
-		parts = append(parts, "--settings", shq(hooks))
+	settings := s.claudeHookMap(name)
+	if len(extra) > 0 && settings == nil {
+		settings = map[string]any{}
+	}
+	maps.Copy(settings, extra)
+	if js := settingsJSON(settings); js != "" {
+		parts = append(parts, "--settings", shq(js))
 	}
 	return parts
 }
@@ -268,8 +301,10 @@ func (s *Server) tmuxCreate(name, dir, command string, cols, rows int, then ...s
 
 func shq(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
 
+// 休眠着的对话也列上（没有 tmux 会话，但侧栏、首页的对话列表都从这里来，见 chat_sleep.go）
 func (s *Server) handleTmuxList(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, s.tmuxSessions())
+	list := s.tmuxSessions()
+	writeJSON(w, append(list, s.sleepingSessions(list)...))
 }
 
 // /ws/term?session=<名字>&mode=attach|claude|codex|grok|shell&project=<项目>&resume=<会话 ID>&new=<UUID>&dir=<目录>&status=off&cols=&rows=
@@ -306,6 +341,16 @@ func (s *Server) handleTermWS(w http.ResponseWriter, r *http.Request) {
 	cols := clampInt(q.Get("cols"), 20, 500, 100)
 	rows := clampInt(q.Get("rows"), 5, 200, 30)
 
+	if _, ok := s.orca.chat(name); ok {
+		writeErr(w, http.StatusConflict, "这是 Orca 里的对话，没有终端：在对话页里聊，或者到 Orca 里看")
+		return
+	}
+
+	// 休眠着的对话：先原样接上再接进去（别在这个名字上另起一个 —— 那样模型、权限模式都不对了）
+	if err := s.wake(name); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
 	if !s.tmuxHas(name) {
 		if mode == "attach" {
 			writeErr(w, http.StatusNotFound, "tmux 会话不存在: "+name)
@@ -349,34 +394,46 @@ func (s *Server) handleTermWS(w http.ResponseWriter, r *http.Request) {
 			}
 			command = s.agentCommand(agent, name, resume, newID)
 		}
-		if err := s.tmuxCreate(name, dir, command, cols, rows); err != nil {
+		if err := s.createSession(name, dir, command, cols, rows); err != nil {
 			writeErr(w, http.StatusInternalServerError, "建 tmux 会话失败: "+err.Error())
 			return
 		}
 	}
 
-	if q.Get("status") == "off" {
-		// set-option 的 -t 是窗格目标，精确匹配会话名要写成 "=名字:"（has-session 那种会话目标才能省掉冒号）
-		_ = s.tmux("set-option", "-t", "="+name+":", "status", "off").Run()
-	}
-
-	// -T：告诉 tmux 这个客户端（浏览器里的 xterm.js）支持 24 位色，不然 claude 的配色会被降级
-	cmd := s.tmux("-u", "-T", "256,RGB", "attach-session", "-t", "="+name)
-	ptmx, err := pty.StartWithSize(cmd, &pty.Winsize{Cols: uint16(cols), Rows: uint16(rows)})
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "打开终端失败: "+err.Error())
-		return
-	}
-	defer func() {
-		_ = ptmx.Close() // tmux 客户端收到 SIGHUP 自行 detach，会话本身不受影响
-		done := make(chan struct{})
-		go func() { _ = cmd.Wait(); close(done) }()
-		select {
-		case <-done:
-		case <-time.After(3 * time.Second):
-			_ = cmd.Process.Signal(syscall.SIGKILL)
+	// term：网页终端的另一头。tmux 的是 PTY 里的 tmux attach；Orca 的是抓屏、写字（见 orca_term.go）
+	var term io.ReadWriter
+	var resize func(cols, rows int)
+	if _, ok := s.orca.term(name); ok {
+		ot := s.newOrcaPTY(name, rows)
+		defer ot.Close()
+		term, resize = ot, ot.resize
+	} else {
+		if q.Get("status") == "off" {
+			// set-option 的 -t 是窗格目标，精确匹配会话名要写成 "=名字:"（has-session 那种会话目标才能省掉冒号）
+			_ = s.tmux("set-option", "-t", "="+name+":", "status", "off").Run()
 		}
-	}()
+		// -T：告诉 tmux 这个客户端（浏览器里的 xterm.js）支持 24 位色，不然 claude 的配色会被降级
+		cmd := s.tmux("-u", "-T", "256,RGB", "attach-session", "-t", "="+name)
+		ptmx, err := pty.StartWithSize(cmd, &pty.Winsize{Cols: uint16(cols), Rows: uint16(rows)})
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "打开终端失败: "+err.Error())
+			return
+		}
+		defer func() {
+			_ = ptmx.Close() // tmux 客户端收到 SIGHUP 自行 detach，会话本身不受影响
+			done := make(chan struct{})
+			go func() { _ = cmd.Wait(); close(done) }()
+			select {
+			case <-done:
+			case <-time.After(3 * time.Second):
+				_ = cmd.Process.Signal(syscall.SIGKILL)
+			}
+		}()
+		term = ptmx
+		resize = func(cols, rows int) {
+			_ = pty.Setsize(ptmx, &pty.Winsize{Cols: uint16(cols), Rows: uint16(rows)})
+		}
+	}
 
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
 	if err != nil {
@@ -391,7 +448,7 @@ func (s *Server) handleTermWS(w http.ResponseWriter, r *http.Request) {
 		defer cancel()
 		buf := make([]byte, 32<<10)
 		for {
-			n, err := ptmx.Read(buf)
+			n, err := term.Read(buf)
 			if n > 0 {
 				if conn.Write(ctx, websocket.MessageBinary, buf[:n]) != nil {
 					return
@@ -435,7 +492,7 @@ func (s *Server) handleTermWS(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if typ == websocket.MessageBinary {
-			if _, err := ptmx.Write(data); err != nil {
+			if _, err := term.Write(data); err != nil {
 				return
 			}
 			continue
@@ -451,7 +508,7 @@ func (s *Server) handleTermWS(w http.ResponseWriter, r *http.Request) {
 		switch msg.Type {
 		case "resize":
 			if msg.Cols > 0 && msg.Rows > 0 {
-				_ = pty.Setsize(ptmx, &pty.Winsize{Cols: uint16(min(msg.Cols, 500)), Rows: uint16(min(msg.Rows, 200))})
+				resize(min(msg.Cols, 500), min(msg.Rows, 200))
 			}
 		case "presence":
 			if msg.Visible != watching {

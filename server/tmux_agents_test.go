@@ -74,6 +74,25 @@ func TestParseCodexLive(t *testing.T) {
 	if l.open || l.errMsg != "stream disconnected" || l.limitReached == "" || l.limit != 100 {
 		t.Fatalf("%+v", l)
 	}
+	// 0.166：错只记在 task_complete 上（模型满载，codex 0.166 上抓的）。一上来就失败的没跑过东西；跑过工具的记着
+	const capacity = `
+{"timestamp":"2026-11-05T09:46:34.672Z","type":"event_msg","payload":{"type":"task_complete","root_turn_id":"t1","turn_id":"t1","last_agent_message":null,"error":{"message":"Selected model is at capacity. Please try a different model.","codex_error_info":"server_overloaded"},"duration_ms":3640482}}`
+	l = parseCodexLive(jsonLines(head+capacity), false)
+	if f := l.fail; l.open || l.errMsg != "Selected model is at capacity. Please try a different model." || f == nil || f.kind != "server_overloaded" || f.worked {
+		t.Fatalf("%+v %+v", l, l.fail)
+	}
+	if want := time.Date(2026, 11, 5, 9, 46, 34, 672e6, time.UTC).UnixMilli(); l.fail.at != want || l.turnAt != want {
+		t.Fatalf("出错时刻 %d，该是 %d", l.fail.at, want)
+	}
+	if l = parseCodexLive(jsonLines(head+call+wait+capacity), false); l.fail == nil || !l.fail.worked {
+		t.Fatalf("跑过工具: %+v", l.fail)
+	}
+	if l = parseCodexLive(jsonLines(head+capacity+"\n"+strings.TrimSpace(head)), false); l.fail != nil || !l.open {
+		t.Fatalf("又开了一轮，上一轮的错不算了: %+v", l.fail)
+	}
+	if k := codexErrorKind([]byte(`{"http_connection_failed":{"http_status_code":502}}`)); k != "http_connection_failed" {
+		t.Fatal(k)
+	}
 }
 
 func TestCodexCallDesc(t *testing.T) {

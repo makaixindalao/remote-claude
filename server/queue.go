@@ -13,8 +13,11 @@ import (
 //     attachment/queued_command，模型在那条工具结果旁边看到它 —— 页面上这条气泡标「中途送达」
 //   - 这一轮做完了还没插进去，就当成新的一轮发出去（dequeue，不带内容，接着是一条普通的 user 消息）
 //
-// 在 TUI 里按 ↑ 把排着的拿回输入框改是 remove 不带 reason。后台命令、子代理做完的通知（<task-notification>）
-// 也走这个队列，不给人看。闲着的时候发的有时也记一对 enqueue / dequeue（同一毫秒），有时什么都不记。
+// 在 TUI 里按 ↑ 把排着的拿回输入框改是 popAll（一条一行，带内容；老版本记 remove 不带 reason）。
+// 排着队时按 Esc：这一轮打断，排着的马上一起当成新的一轮发出去（每条一个 dequeue，接着各一条 user 消息），
+// 不会退回输入框；Ctrl+Enter（chat:sendNow）不打断，回复到一半就停在那儿，跑着工具就把它转到后台，让排着的现在就送到。
+// 后台命令、子代理做完的通知（<task-notification>）也走这个队列，不给人看。
+// 闲着的时候发的有时也记一对 enqueue / dequeue（同一毫秒），有时什么都不记。
 //
 // 页面上一条消息：发送中（rcweb 还在往 TUI 里打字，outbox）→ 排队中（TUI 收下了，Claude 还没看到）→ 进记录。
 
@@ -38,6 +41,7 @@ type tuiQueued struct {
 type outMsg struct {
 	QueuedMsg
 	sent int64 // 打进去的时间（毫秒）；0 = 还在打
+	held bool  // Orca 的对话：Orca 收下了但先扣着（对方在忙），这一轮做完才交给 claude，会话文件里一时见不着（orca_chat.go）
 }
 
 const (
@@ -68,6 +72,11 @@ func (rm *room) queueOpLocked(line []byte) {
 	_ = json.Unmarshal(op.Content, &content)
 	switch op.Operation {
 	case "enqueue":
+		// stream-json 那条路（Orca 的对话，orca_chat.go）记的 enqueue 不带内容：就是网页刚发的那条（发送是一条一条来的），
+		// 拿它的字显示「排队中」，不然这一轮做完之前页面上就看不到它了
+		if content == "" && len(rm.outbox) > 0 {
+			content = rm.outbox[0].Text
+		}
 		rm.qseq++
 		rm.tuiQueue = append(rm.tuiQueue, tuiQueued{id: fmt.Sprintf("q%d", rm.qseq), content: content, at: stampedAt("", op.Timestamp).t})
 		if !systemQueued(content) {
@@ -76,7 +85,7 @@ func (rm *room) queueOpLocked(line []byte) {
 	case "dequeue":
 		// 不带内容：下一条 user 消息是哪条就是哪条（通知和人发的优先级不一样，不一定是队头），见 promptLocked
 		rm.dequeues++
-	case "remove":
+	case "remove", "popAll":
 		for i, q := range rm.tuiQueue {
 			if content == "" || q.content == content {
 				rm.tuiQueue = append(rm.tuiQueue[:i:i], rm.tuiQueue[i+1:]...)
@@ -84,6 +93,16 @@ func (rm *room) queueOpLocked(line []byte) {
 			}
 		}
 	}
+}
+
+// queuedLocked：TUI 队里有没有人发的话排着（后台通知不算）
+func (rm *room) queuedLocked() bool {
+	for _, q := range rm.tuiQueue {
+		if strings.TrimSpace(q.content) != "" && !systemQueued(q.content) && time.Since(time.UnixMilli(q.at)) < queueStale {
+			return true
+		}
+	}
+	return false
 }
 
 // promptLocked：会话文件里一条 user 消息（不是工具结果）的文字。刚 dequeue 过的话，它就是出队的那条
@@ -103,6 +122,9 @@ func (rm *room) promptLocked(text string) {
 		}
 		if i < len(rm.tuiQueue) {
 			rm.tuiQueue = append(rm.tuiQueue[:i:i], rm.tuiQueue[i+1:]...)
+			// 它 enqueue 的时候已经从「发送中」里拿掉了（queueOpLocked）：别再拿一条，不然后面那条
+			// （还在打的、还扣在 Orca 里的）也被当成到了，页面上先没了、过一会儿才进记录
+			return
 		}
 	}
 	// 闲着的时候发的不一定记 enqueue：直接进了记录也算到了。本地命令的输出、通知、系统提醒不算
@@ -160,7 +182,20 @@ func (rm *room) queueLocked(status string) []QueuedMsg {
 	rm.tuiQueue = keep
 	box := rm.outbox[:0]
 	for _, m := range rm.outbox {
-		if m.sent > 0 && now.Sub(time.UnixMilli(m.sent)) > outboxGrace {
+		age := now.Sub(time.UnixMilli(m.sent))
+		if m.held {
+			// Orca 扣着的：一直显示「排队中」，等它交给 claude（会话文件里的 enqueue，见 queueOpLocked）。
+			// 对话都停下来好一会儿了还没交出去，多半是 Orca 那边丢了，别一直挂着
+			if age > queueStale || (!busy && status != "background" && age > 2*outboxGrace) {
+				continue
+			}
+			box = append(box, m)
+			q := m.QueuedMsg
+			q.State = "queued"
+			out = append(out, q)
+			continue
+		}
+		if m.sent > 0 && age > outboxGrace {
 			continue
 		}
 		box = append(box, m)
@@ -205,6 +240,24 @@ func (h *chatHub) outboxSent(name, id string, err error) {
 	select { // 马上去读会话文件，别等下一拍
 	case rm.poke <- struct{}{}:
 	default:
+	}
+}
+
+// 点中断时等「发送中」的那几条打进终端，最多等这么久（一条一般不到半秒）
+const typedWait = 5 * time.Second
+
+// waitTyped：等网页发的、还在往终端里打的都打完（见 interrupt）
+func (h *chatHub) waitTyped(rm *room, max time.Duration) {
+	for deadline := time.Now().Add(max); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+		rm.mu.Lock()
+		typing := false
+		for _, m := range rm.outbox {
+			typing = typing || m.sent == 0
+		}
+		rm.mu.Unlock()
+		if !typing {
+			return
+		}
 	}
 }
 

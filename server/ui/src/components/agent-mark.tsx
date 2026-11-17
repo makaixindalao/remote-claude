@@ -3,7 +3,7 @@ import type { Agent } from '@/lib/agents'
 import { agentColor } from '@/lib/palette'
 import { cn } from '@/lib/utils'
 
-// 各 CLI 的小方块标记：和产品标志（components/logo.tsx）同一个画法 —— 圆角方块铺 agent 的颜色（lib/palette.ts），
+// 各 CLI 的小方块标记：圆角方块铺 agent 的颜色（lib/palette.ts），
 // 中间一个反色的记号。claude 是它的官方标志；codex 是它终端界面顶上那个 >_；grok 是一个带斜杠的圆。
 // 后两个是自己画的几何图形，不是它们的商标
 export function AgentMark({ agent, className }: { agent: Agent; className?: string }) {

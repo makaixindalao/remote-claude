@@ -10,19 +10,23 @@ import {
   SlidersHorizontalIcon,
   SquareIcon,
   TriangleAlertIcon,
+  WorkflowIcon,
 } from 'lucide-react'
 import { AgentMark } from '@/components/agent-mark'
 import { AttachmentTray, DropOverlay, useAttachments, useFileDrop } from '@/components/attachments'
+import { MoreModelsItem, useModelSelect } from '@/components/model-options'
 import { QuickBar } from '@/components/quick-commands'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Select, SelectContent, SelectItem, SelectSeparator, SelectTrigger } from '@/components/ui/select'
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle, SheetTrigger } from '@/components/ui/sheet'
+import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
 import { agentLabel, agentModes, dangerMode, modeHint, type Agent } from '@/lib/agents'
 import type { Catalog, CommandInfo, ModelInfo } from '@/lib/api'
+import { caretEdges } from '@/lib/caret'
 import { loadDraft, saveDraft } from '@/lib/drafts'
-import { isTouch } from '@/lib/format'
+import { isMac, isTouch } from '@/lib/format'
 import { modelName, optionName, sameModel } from '@/lib/models'
 import type { Settings } from '@/lib/prefs'
 import { modeColor } from '@/lib/palette'
@@ -62,10 +66,15 @@ type Props = {
   settings: Settings
   onSettings: (s: Settings) => void
   live?: LiveModel // 对话里才有
-  onSend: (text: string, attachments: string[]) => boolean | Promise<boolean> // attachments：传好的附件 id
+  // attachments：传好的附件 id；now = 立即发送（在跑的时候按 Ctrl+Enter）
+  onSend: (text: string, attachments: string[], opts?: { now?: boolean }) => boolean | Promise<boolean>
   webCommands?: WebCommand[]
   running?: boolean
   onInterrupt?: () => void
+  // 在跑的时候支持「立即发送」（TUI 的 Ctrl+Enter，只有 Claude 有）：输入框空着按就是把排着的现在送过去，
+  // 有字就连这句一起。不传就是不支持，Ctrl+Enter 和回车一样
+  onSendNow?: () => void
+  queued?: boolean // 有排着的消息：中断以后它们会马上发出去（和 TUI 一样），按钮的提示里说一声
   disabled?: boolean
   // 聊天进行中不能把 effort 改回「默认」（没有对应的命令），新对话才给这个选项
   allowDefaultEffort?: boolean
@@ -76,6 +85,17 @@ type Props = {
   draftKey?: string // 没发出去的字按它存（lib/drafts.ts）：切走再回来、刷新页面都还在
   // 从外面放进输入框的字（回退以后退回来的那条消息）：seq 变了就放一次，原来打着的字接在后面
   fill?: { text: string; seq: number }
+}
+
+// 刚聚焦上的这个元素是「用键盘走到」的（浏览器给了可见的焦点环）—— 鼠标点出来的焦点不算。
+// 只在 focusin 的那一刻问得准：按下键以后浏览器就把它当成键盘焦点了。
+// 不认 :focus-visible 的浏览器当成是，让着它
+function keyFocused(el: Element) {
+  try {
+    return el.matches(':focus-visible')
+  } catch {
+    return true
+  }
 }
 
 export function Composer({
@@ -90,6 +110,8 @@ export function Composer({
   webCommands = [],
   running,
   onInterrupt,
+  onSendNow,
+  queued,
   disabled,
   allowDefaultEffort,
   placeholder,
@@ -145,6 +167,41 @@ export function Composer({
     return () => document.removeEventListener('keydown', onKey)
   }, [running, onInterrupt])
 
+  // 焦点不在输入框时按空格 = 聚焦输入框（这个空格不打进去，也不翻页）。带修饰键、按住不放的不管。
+  // 让着真要用空格的：别的输入框、下拉、终端，弹窗 / 菜单 / 列表开着的时候；
+  // 还有用键盘走到的按钮、链接、选项（那时空格 = 按下它）。
+  // 鼠标点出来的焦点不算 —— 在页面上点过按钮再按空格，照样聚焦输入框
+  const kbdFocus = useRef(false)
+  useEffect(() => {
+    const onFocus = (e: FocusEvent) => {
+      const t = e.target as Element | null
+      kbdFocus.current = !t || keyFocused(t)
+    }
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (e.key !== ' ' || e.defaultPrevented || e.isComposing || e.repeat || e.shiftKey || e.metaKey || e.ctrlKey || e.altKey || !pane.active()) return
+      const t = e.target as HTMLElement | null
+      const el = ref.current
+      if (!el || t === el) return
+      if (
+        t?.closest('input, textarea, select, [contenteditable], [role=combobox], [role=listbox], [role=menu], [role=dialog], [role=alertdialog], .xterm') ||
+        document.querySelector('[role="dialog"], [role="alertdialog"]') ||
+        (kbdFocus.current &&
+          t?.closest(
+            'button, a[href], summary, [tabindex]:not([tabindex="-1"]), [role=button], [role=link], [role=checkbox], [role=radio], [role=switch], [role=tab], [role=option], [role=menuitem]',
+          ))
+      )
+        return
+      e.preventDefault()
+      el.focus()
+    }
+    document.addEventListener('focusin', onFocus, true)
+    document.addEventListener('keydown', onKey)
+    return () => {
+      document.removeEventListener('focusin', onFocus, true)
+      document.removeEventListener('keydown', onKey)
+    }
+  }, [])
+
   const dragging = useFileDrop((files) => {
     attRef.current.add(files)
     if (!touch) ref.current?.focus()
@@ -191,11 +248,17 @@ export function Composer({
       ...webCommands.map((w) => ({ name: w.name, description: w.description, argumentHint: w.argumentHint, web: w })),
       ...(catalog?.commands ?? []).filter((c) => !webCommands.some((w) => w.name === c.name)),
     ]
+    // 一字不差的在前，再是开头对上的（短的在前：/cl 先是 /clear，再是 /claude-api），最后是中间带着的；只打了 / 时照原来的顺序
+    const rank = (n: string) => (n === q ? 0 : n.startsWith(q) ? 1 : 2)
     return all
-      .filter((c) => c.name.toLowerCase().includes(q))
-      .sort((a, b) => Number(!a.name.toLowerCase().startsWith(q)) - Number(!b.name.toLowerCase().startsWith(q)))
+      .map((c) => ({ c, n: c.name.toLowerCase() }))
+      .filter(({ n }) => n.includes(q))
+      .sort((a, b) => rank(a.n) - rank(b.n) || (q && rank(a.n) === 1 ? a.n.length - b.n.length : 0))
+      .map(({ c }) => c)
   }, [query, catalog, webCommands])
-  const menuOpen = items.length > 0 && !dismissed
+  // 命令列表（CLI 报的）还没到：打 / 也弹出来说一声，不然看着像不会补全
+  const noCatalog = query !== undefined && !catalog
+  const menuOpen = (items.length > 0 || noCatalog) && !dismissed
 
   useEffect(() => {
     setSel(0)
@@ -224,7 +287,7 @@ export function Composer({
     return runWeb(command) || onSend(command, [])
   }
 
-  async function submit(value = text) {
+  async function submit(value = text, now = false) {
     const t = value.trim()
     if ((!t && !att.items.length) || disabled || busy) return
     if (runWeb(t)) {
@@ -235,7 +298,7 @@ export function Composer({
     try {
       const files = await att.settle() // 还在传的等它传完；有传失败的这条先不发
       if (!files) return
-      if (await onSend(value, files.map((f) => f.id))) {
+      if (await onSend(value, files.map((f) => f.id), now ? { now } : undefined)) {
         clearText()
         att.clear()
         if (t) setSent((s) => [value, ...s])
@@ -259,7 +322,7 @@ export function Composer({
 
   function onKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
     if (e.nativeEvent.isComposing || e.keyCode === 229) return // 输入法选词
-    if (menuOpen) {
+    if (menuOpen && items.length) {
       if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
         e.preventDefault()
         setSel((i) => (i + (e.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length)
@@ -270,28 +333,33 @@ export function Composer({
         pick(items[sel], e.key === 'Enter')
         return
       }
-      if (e.key === 'Escape') {
-        e.preventDefault()
-        setDismissed(true)
-        return
-      }
+    }
+    if (menuOpen && e.key === 'Escape') {
+      e.preventDefault()
+      setDismissed(true)
+      return
+    }
+    // 菜单里只有「还在取」那一行：Tab 没东西可补，也别把焦点挪走
+    if (menuOpen && e.key === 'Tab') {
+      e.preventDefault()
+      return
     }
     if (e.key === 'Tab' && !e.shiftKey && showSuggestion) {
       e.preventDefault()
       recall(suggestion!)
       return
     }
-    // 光标在第一行按 ↑ / 最后一行按 ↓ 才翻历史，多行编辑时照常移动光标（和 TUI 一样）
+    // 光标在第一行按 ↑ / 最后一行按 ↓ 才翻历史，多行编辑时照常移动光标（和 TUI 一样）。自动换行折出来的行也算一行
     if ((e.key === 'ArrowUp' || e.key === 'ArrowDown') && !e.shiftKey && !e.altKey && !e.metaKey && !e.ctrlKey) {
       const el = e.currentTarget
-      if (e.key === 'ArrowUp' && !el.value.slice(0, el.selectionStart).includes('\n') && hIdx < hist.length - 1) {
+      if (e.key === 'ArrowUp' && hIdx < hist.length - 1 && caretEdges(el, el.selectionStart).first) {
         e.preventDefault()
         if (hIdx === -1) draft.current = text
         setHIdx(hIdx + 1)
         recall(hist[hIdx + 1])
         return
       }
-      if (e.key === 'ArrowDown' && !el.value.slice(el.selectionEnd).includes('\n') && hIdx >= 0) {
+      if (e.key === 'ArrowDown' && hIdx >= 0 && caretEdges(el, el.selectionEnd).last) {
         e.preventDefault()
         setHIdx(hIdx - 1)
         recall(hIdx - 1 < 0 ? draft.current : hist[hIdx - 1])
@@ -299,6 +367,14 @@ export function Composer({
       }
     }
     if (e.key !== 'Enter') return
+    // 在跑的时候 Ctrl+Enter（Mac 上 ⌘↩ 也算）= TUI 的「立即发送」：不等 Claude 做完手上这一步，排着的连同这句现在就送到。
+    // 闲着的时候和回车一样
+    if ((e.metaKey || e.ctrlKey) && !e.shiftKey && running && onSendNow) {
+      e.preventDefault()
+      if (text.trim() || att.items.length) submit(text, true)
+      else onSendNow()
+      return
+    }
     if (e.metaKey || e.ctrlKey || (!e.shiftKey && !touch)) {
       e.preventDefault()
       submit()
@@ -334,6 +410,12 @@ export function Composer({
                 )}
               </button>
             ))}
+            {noCatalog && (
+              <p className="flex items-center gap-2 px-3 py-2 text-xs text-muted-foreground">
+                <Loader2Icon className="size-3.5 shrink-0 animate-spin" />
+                {agentLabel[agent]} 的命令列表还在取，取到了就列出来；打完整的命令照样能发
+              </p>
+            )}
           </div>
         )}
 
@@ -399,7 +481,14 @@ export function Composer({
                 </button>
               )}
               {running && onInterrupt && (
-                <Button size="icon-sm" variant="outline" onClick={onInterrupt} aria-label="中断" aria-keyshortcuts="Escape" title="中断（Esc）">
+                <Button
+                  size="icon-sm"
+                  variant="outline"
+                  onClick={onInterrupt}
+                  aria-label="中断"
+                  aria-keyshortcuts="Escape"
+                  title={queued ? '中断（Esc）：这一轮停下，排着的消息马上发出去' : '中断（Esc）'}
+                >
                   <SquareIcon />
                 </Button>
               )}
@@ -408,6 +497,7 @@ export function Composer({
                 onClick={() => submit()}
                 disabled={disabled || busy || (!text.trim() && !att.items.length)}
                 aria-label={busy && att.uploading ? '等附件传完就发' : '发送'}
+                title={running && onSendNow ? `发送（排在 Claude 手上这一步后面；${isMac() ? '⌘↩' : 'Ctrl+Enter'} 立即发送）` : undefined}
               >
                 {busy ? <Loader2Icon className="animate-spin" /> : <ArrowUpIcon />}
               </Button>
@@ -452,8 +542,20 @@ function pickerOptions(agent: Agent, catalog: Catalog | undefined, settings: Set
   // effort：没指定就是模型自己的那一档（对话里 CLI 会报具体值，新对话看目录里问来的）
   const effort = (settings.effort && efforts.includes(settings.effort) ? settings.effort : '') || family?.defaultEffort || ''
   const effortLabel = effort || (catalog ? 'effort' : '…')
-  return { models, current, family, efforts, model, degraded, degradedText, effortLabel }
+  // ultracode：模型支持才给开；已经开着的（换到了不支持的模型）照样显示，好关掉
+  const showUltracode = agent === 'claude' && (modelHasUltracode(family) || !!settings.ultracode)
+  return { models, current, family, efforts, model, degraded, degradedText, effortLabel, showUltracode }
 }
+
+// CLI 里能开 ultracode 的模型就是支持 xhigh 的那些（同一个判断），目录里没有单独的一项
+const modelHasUltracode = (m?: ModelInfo) => !!m?.supportedEffortLevels?.includes('xhigh')
+
+// 新对话带不带 ultracode：模型不支持就不带（目录还没到时也不带，免得起不来）
+export function effectiveUltracode(catalog: Catalog | undefined, s: Settings) {
+  return !!s.ultracode && modelHasUltracode(catalog?.models?.find((x) => x.value === s.model) ?? findModel(catalog?.models ?? [], s.model))
+}
+
+const ultracodeHint = '每件事都编排成 workflow：多个子代理分头做、交叉核对，更彻底，token 用得多得多'
 
 // 模型全名：claude-opus-5-5[1m] 这种（别名是 opus、default）
 const isFullId = (id: string) => id.startsWith('claude-')
@@ -466,8 +568,14 @@ function findModel(models: ModelInfo[], id: string) {
 // 窄屏：一个按钮上写着现在的选择，点开从底下弹出同一套下拉框
 function PickerSheet(props: PickerProps) {
   const { agent, agents, onAgent, catalog, settings, live } = props
-  const { efforts, model, degraded, effortLabel } = pickerOptions(agent, catalog, settings, live)
-  const summary = [onAgent && agents.length > 1 && agentLabel[agent], model, efforts.length > 0 && effortLabel, modeText(agent, settings.mode)]
+  const { efforts, model, degraded, effortLabel, showUltracode } = pickerOptions(agent, catalog, settings, live)
+  const summary = [
+    onAgent && agents.length > 1 && agentLabel[agent],
+    model,
+    efforts.length > 0 && effortLabel,
+    showUltracode && settings.ultracode && 'ultracode',
+    modeText(agent, settings.mode),
+  ]
     .filter(Boolean)
     .join(' · ')
 
@@ -511,8 +619,27 @@ function Pickers({
   allowDefaultEffort,
   stacked,
 }: PickerProps & { stacked?: boolean }) {
-  const { models, current, family, efforts, model, degraded, degradedText, effortLabel } = pickerOptions(agent, catalog, settings, live)
+  const { models, current, family, efforts, model, degraded, degradedText, effortLabel, showUltracode } = pickerOptions(
+    agent,
+    catalog,
+    settings,
+    live,
+  )
   const set = (patch: Partial<Settings>) => onSettings({ ...settings, ...patch })
+  const ultracode = !!settings.ultracode
+  // 模型下拉：常用的几个直接列，其余收在「更多」里（model-options.tsx）
+  const picker = useModelSelect(agent, models, settings.model, (v) => set({ model: v }))
+  const option = (m: ModelInfo) => {
+    const hint = optionHint(agent, m)
+    return (
+      <SelectItem key={m.value} value={m.value}>
+        <span className="grid">
+          <span>{optionName(m)}</span>
+          {hint && <span className="text-xs text-muted-foreground">{hint}</span>}
+        </span>
+      </SelectItem>
+    )
+  }
   // stacked：弹出面板里一项一行，前面带名字
   const trigger = stacked ? 'w-full data-[size=sm]:h-11 [&>span]:flex-1 [&>span]:text-left' : triggerCls
   const field = (label: string, control: ReactNode) =>
@@ -549,7 +676,7 @@ function Pickers({
 
       {field(
         '模型',
-        <Select value={settings.model} onValueChange={(v) => set({ model: v })}>
+        <Select value={settings.model} {...picker.select}>
           <SelectTrigger
             size="sm"
             className={cn(trigger, degraded && 'text-amber-600 hover:text-amber-600 dark:text-amber-400 dark:hover:text-amber-400')}
@@ -569,17 +696,9 @@ function Pickers({
               </div>
             )}
             {!current && <SelectItem value={settings.model}>{model}</SelectItem>}
-            {models.map((m) => {
-              const hint = optionHint(agent, m)
-              return (
-                <SelectItem key={m.value} value={m.value}>
-                  <span className="grid">
-                    <span>{optionName(m)}</span>
-                    {hint && <span className="text-xs text-muted-foreground">{hint}</span>}
-                  </span>
-                </SelectItem>
-              )
-            })}
+            {picker.main.map(option)}
+            <MoreModelsItem count={picker.more.length} expanded={picker.expanded} />
+            {picker.expanded && picker.more.map(option)}
           </SelectContent>
         </Select>,
       )}
@@ -610,6 +729,39 @@ function Pickers({
             </SelectContent>
           </Select>,
         )}
+
+      {/* ultracode 不是 effort 的一档，和它各管各的：单独一个开关。开着时用子代理的那个紫色 */}
+      {showUltracode &&
+        (stacked ? (
+          field(
+            'ultracode',
+            <span
+              className={cn(
+                'flex min-h-11 items-center gap-3 rounded-md border px-3 py-2 transition-colors',
+                ultracode && 'border-(--rc-tool-agent)/45 bg-(--rc-tool-agent)/8',
+              )}
+            >
+              <WorkflowIcon className={cn('size-4 shrink-0', ultracode ? 'text-(--rc-tool-agent)' : 'text-muted-foreground')} />
+              <span className="min-w-0 flex-1 text-xs text-muted-foreground">{ultracodeHint}</span>
+              <Switch checked={ultracode} onCheckedChange={(v) => set({ ultracode: v })} className="data-checked:bg-(--rc-tool-agent)" />
+            </span>,
+          )
+        ) : (
+          <button
+            type="button"
+            aria-pressed={ultracode}
+            onClick={() => set({ ultracode: !ultracode })}
+            title={ultracode ? `ultracode 开着：${ultracodeHint}。点一下关掉` : `开 ultracode：${ultracodeHint}`}
+            className={cn(
+              triggerCls,
+              'inline-flex shrink-0 items-center rounded-md transition-colors outline-none focus-visible:ring-3 focus-visible:ring-ring/50',
+              ultracode && 'bg-(--rc-tool-agent)/10 text-(--rc-tool-agent) hover:bg-(--rc-tool-agent)/15 hover:text-(--rc-tool-agent) dark:bg-(--rc-tool-agent)/15 dark:hover:bg-(--rc-tool-agent)/20',
+            )}
+          >
+            <WorkflowIcon className="size-4" />
+            ultracode
+          </button>
+        ))}
 
       {field(
         '权限模式',

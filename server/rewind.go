@@ -8,9 +8,10 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
-// 回退（rewind）：TUI 里输入框空着时连按两下 Esc 打开回退列表，
+// 回退（rewind）：TUI 里输入框空着时连按两下 Esc 打开回退列表（claude 2.1.302 的样子）：
 //
 //	Rewind
 //	Restore the code and/or conversation to the point before…
@@ -20,8 +21,9 @@ import (
 //	❯ (current)
 //	Enter to continue · Esc to cancel
 //
-// 一条消息占两行（第二行是这条之后改过的代码），只显示附近几条，光标从最底下的 (current) 开始；
-// 多行的、太长的只显示第一行加「…」，斜杠命令不列，上次压缩之前的也不列。选一条回车是确认框：
+// 一条消息占两行（第二行是这条之后改过的代码：No code changes / a.txt +1 -1 / ⚠ No code restore），只显示附近几条，
+// 光标从最底下的 (current) 开始；多行的、太长的只显示第一行加「…」。人发的话、插进一轮中间的话、斜杠命令都列，
+// 上次压缩之前的也列。选一条回车是确认框：
 //
 //	Rewind
 //	Confirm you want to restore to the point before you sent this message:
@@ -36,51 +38,110 @@ import (
 //	↓ 5. Summarize up to here
 //	⚠ Rewinding does not affect files edited manually or via bash.
 //
+// 引的是那条消息的全文，按窗格宽度折行；太长的只引开头（四行、五百来字），不加「…」（2.1.296 只引第一行，放不下的加「…」）。
+// 改不了代码的（插进一轮中间的那种）问的是「Confirm you want to restore the conversation to the point before…」。
 // 选项一屏只放五个（↑ ↓ 是还有）。没改过代码时只有 Restore conversation / Summarize from here /
 // Summarize up to here / Never mind，编号跟着变，所以按字认、不按编号认。在 Esc 是退回列表，再 Esc 才关掉。
 // 恢复对话（含「从这里往后压缩」）以后那条消息退回输入框；压缩要等一会儿，确认框一直挂着，选项那块换成「✳ Summarizing…」。
+//
+// 发出去、Claude 还一个字没回就按 Esc 打断，TUI 也是这样：那条消息从对话里拿掉、退回输入框（见 chat.go 的 interrupt）。
 //
 // 网页上点某条消息下的「回退」：在终端里打开列表、一条一条往上挪到那条（认字，不数数）、回车，
 // 确认框在对话页上显示成一张卡（TUIDialog.Kind = rewind），在卡上选和在终端里选一样。
 
 // ---- 回退以后的分叉 ----
 
-// forks：会话文件不删东西。回退以后再发的那句接在被回退那句的 parent 后面（同一个文件，parentUuid 指回去），
-// 旧的那句和它后面的都还在文件里，只是不在现在这条分支上了，按行读会把两条分支接在一起。认法：人发的每句话
-// 接在哪条记录后面记下来，又来一句接在同一条后面的，就是从旧的那句起分了叉，旧的那句起都作废。
-// 「从这里往后压缩」写的压缩边界也一样：logicalParentUuid 指着被回退那句的 parent。
-// 值是那句话在 entries 里的下标（按整个会话算）
-type forks map[string]int
+// forks：会话文件不删东西。回退以后旧的那句和它后面的都还在文件里，只是不在现在这条分支上了，按行读会把两条分支接在一起。
+// 人发的每句话记下两样，又来一句和前面哪句对上了，就是从那句起分了叉，那句起的都作废：
+//   - 接在哪条记录后面（parentUuid）：回退以后再发的那句一般接在被回退那句的 parent 后面。插进一轮中间的话
+//     （attachment）也记：回退到它以后再发的接在它的 parent 后面
+//   - 第几句（turnPosition.promptIndex，2.1.302 起有）：回退以后再发的和被回退的那句是同一个数，往后接着数
+//     （压缩、--resume 以后也是）。回退到第一句之前时新的第一句接在旧分支的最后一条后面，只有它认得出来；
+//     刚发出去就打断、退回输入框的那句也一样
+//
+// 「从这里往后压缩」写的压缩边界也一样：logicalParentUuid 指着被回退那句的 parent。「压缩到这里为止」的边界也指着
+// 那句的 parent，可那句和它后面的原样留着（preservedSegment 从那句起），不算分叉。
+// 记的都是那句话在 entries 里的下标（按整个会话算）
+type forks struct {
+	after map[string]int // parent 的 uuid → 下标
+	nth   map[int]int    // promptIndex → 下标
+	uuid  map[int]string // 下标 → 那句话自己的 uuid
+}
+
+func newForks() *forks {
+	return &forks{after: map[string]int{}, nth: map[int]int{}, uuid: map[int]string{}}
+}
 
 // at：这条记录让下标几起的都作废；不是分叉返回 -1
-func (f forks) at(r *record) int {
-	p := ""
+func (f *forks) at(r *record) int {
 	switch {
 	case r.Type == "system" && r.Subtype == "compact_boundary":
-		p = r.LogicalParentUUID
+		k, ok := f.after[r.LogicalParentUUID]
+		if !ok || r.LogicalParentUUID == "" || f.kept(r) >= 0 {
+			return -1
+		}
+		return k
 	case isPromptRecord(r):
-		p = r.ParentUUID
-	}
-	if k, ok := f[p]; ok && p != "" {
+		k := -1
+		if i, ok := f.after[r.ParentUUID]; ok && r.ParentUUID != "" {
+			k = i
+		}
+		if p := r.TurnPosition; p != nil && p.PromptIndex > 0 {
+			if i, ok := f.nth[p.PromptIndex]; ok && (k < 0 || i < k) {
+				k = i
+			}
+		}
+		if k >= 0 && f.uuid[k] == r.UUID {
+			return -1 // 同一条又读到一次
+		}
 		return k
 	}
 	return -1
 }
 
+// kept：这条是「压缩到这里为止」的压缩边界的话，原样留着的从下标几起；不是返回 -1
+func (f *forks) kept(r *record) int {
+	if r.Type != "system" || r.Subtype != "compact_boundary" || r.CompactMetadata == nil || r.CompactMetadata.PreservedSegment == nil {
+		return -1
+	}
+	k, ok := f.after[r.LogicalParentUUID]
+	if !ok || r.LogicalParentUUID == "" || r.CompactMetadata.PreservedSegment.HeadUUID != f.uuid[k] {
+		return -1
+	}
+	return k
+}
+
 // cut：下标 k 起的作废了，记着的也跟着去掉
-func (f forks) cut(k int) {
-	for p, i := range f {
+func (f *forks) cut(k int) {
+	for p, i := range f.after {
 		if i >= k {
-			delete(f, p)
+			delete(f.after, p)
+		}
+	}
+	for n, i := range f.nth {
+		if i >= k {
+			delete(f.nth, n)
+		}
+	}
+	for i := range f.uuid {
+		if i >= k {
+			delete(f.uuid, i)
 		}
 	}
 }
 
-// note：这条记录转成了 entries 里的第 i 条；是人发的一句话就记下它接在哪后面
-func (f forks) note(r *record, i int) {
-	if r.ParentUUID != "" && isPromptRecord(r) {
-		f[r.ParentUUID] = i
+// note：这条记录转成了 entries 里的第 i 条；是人发的一句话（含插进一轮中间的）就记下
+func (f *forks) note(r *record, i int) {
+	if !isPromptRecord(r) && r.Type != "attachment" {
+		return
 	}
+	if r.ParentUUID != "" {
+		f.after[r.ParentUUID] = i
+	}
+	if p := r.TurnPosition; p != nil && p.PromptIndex > 0 && r.Type == "user" {
+		f.nth[p.PromptIndex] = i
+	}
+	f.uuid[i] = r.UUID
 }
 
 // isPromptRecord：主对话里人发的一句话（回退列表里列的就是这些）。斜杠命令和它的输出、工具结果、系统注入、
@@ -93,9 +154,9 @@ func isPromptRecord(r *record) bool {
 }
 
 // promptLine：这条 Entry 是人发的一句话的话，返回它的正文和第一行（回退列表里显示的是第一行）。不是的返回 ok=false。
-// 插进一轮中间的（mid）不算：TUI 的回退列表认不认它说不准
+// 插进一轮中间的（mid）也算：TUI 的回退列表里有它
 func promptLine(e Entry) (text, first string, ok bool) {
-	if e.Role != "user" || e.Mid {
+	if e.Role != "user" {
 		return "", "", false
 	}
 	for _, b := range e.Blocks {
@@ -128,8 +189,8 @@ func (rm *room) cutLocked(k int) {
 // ---- 认终端里的回退界面 ----
 
 var (
-	rewindListRe    = regexp.MustCompile(`^\s*Restore the code and/or conversation to the point before`)
-	rewindConfirmRe = regexp.MustCompile(`^\s*Confirm you want to restore to the point before you sent this message:`)
+	rewindListRe    = regexp.MustCompile(`^\s*Restore the .*to the point before`)
+	rewindConfirmRe = regexp.MustCompile(`^\s*Confirm you want to restore .*to the point before you sent this message:`)
 	rewindFootRe    = regexp.MustCompile(`^\s*Enter to continue · Esc to`)
 	rewindMoreRe    = regexp.MustCompile(`^\s*[↑↓] \d+ more\s*$`)
 	rewindOptRe     = regexp.MustCompile(`^\s*([❯↑↓])?\s*(\d)\.\s+(\S.*?)\s*$`)
@@ -290,6 +351,21 @@ func shownAs(item, first string, single bool) bool {
 	return single && item == first
 }
 
+// quotes：确认框里引的（quote）是不是这句话（text）。2.1.302 引的是全文，按窗格宽度折了行，太长的只引开头、不加「…」：
+// 去掉所有空白再比，引的得是这句话的开头；引得不全的只会是很长的（四行、几百字），短的得一字不差。
+// 2.1.296 只引第一行（放不下的加「…」），照列表里那样认
+func quotes(quote, text string) bool {
+	quote, text = strings.TrimSpace(quote), strings.TrimSpace(text)
+	q, t := noSpace(quote), noSpace(text)
+	if q != "" && strings.HasPrefix(t, q) && (q == t || strings.Count(quote, "\n") >= 3 || utf8.RuneCountInString(q) >= 200) {
+		return true
+	}
+	first, _, multi := strings.Cut(text, "\n")
+	return !strings.Contains(quote, "\n") && shownAs(quote, first, !multi)
+}
+
+func noSpace(s string) string { return strings.Join(strings.Fields(s), "") }
+
 // rewindTarget：网页上点的那条（会话里的第 index 条）
 type rewindTarget struct {
 	index   int
@@ -321,9 +397,8 @@ func (rm *room) targetLocked(index int) (rewindTarget, error) {
 
 // targetByQuote：终端里自己打开的确认框，引用的是哪条（同样的话取最近那条）。找不到是 -1
 func (rm *room) targetByQuote(quote string) int {
-	first, _, _ := strings.Cut(quote, "\n")
 	for i := len(rm.entries) - 1; i >= 0; i-- {
-		if text, f, ok := promptLine(rm.entries[i]); ok && shownAs(first, f, !strings.Contains(text, "\n")) {
+		if text, _, ok := promptLine(rm.entries[i]); ok && quotes(quote, text) {
 			return rm.base + i
 		}
 	}
@@ -334,23 +409,39 @@ func (rm *room) targetByQuote(quote string) int {
 // 改动写在确认框里光标那一项的说明里（The code will be restored +1 -1 in a.txt.），光标刚出来时在第一项、
 // 有改动的话第一项就是恢复代码：看到一次就记下，光标挪走了照样给。没看到的，用回退列表里那条下面写的（网页上点的才有）
 func (rm *room) rewindLabelLocked(d *TUIDialog) {
-	if d.Changes != "" {
-		rm.rewindChanges = [2]string{d.ID, d.Changes}
-	} else if rm.rewindChanges[0] == d.ID {
-		d.Changes = rm.rewindChanges[1]
-	}
-	q, _, _ := strings.Cut(d.Quote, "\n")
-	if t := rm.rewindAt; t != nil && shownAs(q, t.first, t.single) {
+	if t := rm.rewindAt; t != nil && quotes(d.Quote, t.text) {
 		index := t.index
 		d.Index = &index
 		if d.Changes == "" {
 			d.Changes = t.changes
 		}
-		return
-	}
-	if index := rm.targetByQuote(d.Quote); index >= 0 {
+	} else if index := rm.targetByQuote(d.Quote); index >= 0 {
 		d.Index = &index
 	}
+	if d.Changes != "" {
+		rm.rewindChanges = [2]string{d.ID, d.Changes}
+	} else if rm.rewindChanges[0] == d.ID {
+		d.Changes = rm.rewindChanges[1]
+	}
+}
+
+// restoredLocked：确认框（d）是在终端里选掉的，选的是恢复对话（那条消息退回了终端的输入框）。会话文件里要等下一条发出去
+// 才看得出分了叉，页面上照 TUI 的样子先把那条起的去掉；退回来的字留在终端里，人在那边。网页上选的 rewindChoose
+// 已经剪过了，那条不在了就不动
+func (h *chatHub) restoredLocked(rm *room, a agentState, d TUIDialog) {
+	if d.Index == nil {
+		return
+	}
+	h.catchUpLocked(rm, a)
+	i := *d.Index - rm.base
+	if i < 0 || i >= len(rm.entries) {
+		return
+	}
+	if text, _, ok := promptLine(rm.entries[i]); !ok || !quotes(d.Quote, text) {
+		return
+	}
+	rm.cutLocked(*d.Index)
+	rm.broadcastLocked(h.snapshotLocked(rm, a))
 }
 
 // ---- 在终端里操作 ----
@@ -378,6 +469,9 @@ func (s *Server) waitPane(name string, timeout time.Duration, ok func(pane strin
 // rewindOpen：网页上点了第 index 条下面的「回退」。在终端里打开回退列表，挪到那条，回车：确认框弹出来，
 // 对话页上显示成卡片（lookAtPane 认出来的）。挪不到就关掉列表报错，不会停在别的消息上
 func (h *chatHub) rewindOpen(name string, index int) error {
+	if err := h.s.wake(name); err != nil { // 休眠着的先接上（见 chat_sleep.go）
+		return err
+	}
 	a, ok := h.s.status.chat(name)
 	if !ok {
 		return errors.New("对话不在了")
@@ -479,8 +573,7 @@ func (h *chatHub) rewindOpen(name string, index int) error {
 		_ = h.rewindClose(rm, name)
 		return errors.New("回车以后终端里没出确认框。到终端里看一眼")
 	}
-	d, _ := parseRewindConfirm(pane)
-	if q, _, _ := strings.Cut(d.Quote, "\n"); !shownAs(q, t.first, t.single) {
+	if d, _ := parseRewindConfirm(pane); !quotes(d.Quote, t.text) {
 		_ = h.rewindClose(rm, name)
 		return errors.New("终端里选中的不是这条消息，没敢往下走。到终端里看一眼")
 	}
@@ -569,10 +662,8 @@ func (h *chatHub) rewindChoose(rm *room, name string, d TUIDialog, n int) (*rewo
 	rm.mu.Lock()
 	index := -1
 	text := ""
-	if t := rm.rewindAt; t != nil {
-		if q, _, _ := strings.Cut(d.Quote, "\n"); shownAs(q, t.first, t.single) {
-			index, text = t.index, t.text
-		}
+	if t := rm.rewindAt; t != nil && quotes(d.Quote, t.text) {
+		index, text = t.index, t.text
 	}
 	if index < 0 {
 		if index = rm.targetByQuote(d.Quote); index >= 0 {
@@ -598,8 +689,9 @@ func (h *chatHub) rewindChoose(rm *room, name string, d TUIDialog, n int) (*rewo
 
 // rewound：恢复了对话，那条消息从终端输入框里拿了出来，交给页面的输入框
 type rewound struct {
-	Index int    `json:"index"`
-	Text  string `json:"text"`
+	Index       int    `json:"index"`
+	Text        string `json:"text"`
+	Interrupted bool   `json:"interrupted,omitempty"` // 不是回退，是刚发出去就打断、TUI 退回了输入框（见 interrupt）
 }
 
 // afterRewind：回退做完了（输入框回来了）。恢复了对话的：页面上从那条起的都去掉；

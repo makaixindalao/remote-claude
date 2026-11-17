@@ -135,6 +135,8 @@
     --rc-tool-mcp: oklch(0.51 0.09 115);
     /* 回退：Claude Code 终端里回退界面用的那个淡蓝紫（256 色的 153） */
     --rc-rewind: oklch(0.5 0.13 268);
+    /* 休眠着的对话（../../chat_sleep.go）：夜里的那种青灰蓝，安静，不和在跑、等你的抢眼 */
+    --rc-asleep: oklch(0.52 0.07 255);
     --rc-tint: 11%;
 }
 
@@ -190,6 +192,7 @@
     --rc-tool-agent: oklch(0.77 0.1 315);
     --rc-tool-mcp: oklch(0.77 0.09 115);
     --rc-rewind: oklch(0.78 0.1 268);
+    --rc-asleep: oklch(0.77 0.07 255);
     --rc-tint: 17%;
 }
 
@@ -783,6 +786,8 @@
 }
 .rc-pin-clip::before { inset: var(--pin-cap, 0px) 0.25rem var(--pin-tail, 0px); }
 .rc-pin:not([data-stuck]) .rc-pin-head { pointer-events: none; }
+/* 选字的时候（pin.tsx 的 data-selecting）：没停住的副本和底下的字重合着，藏起来，露出底下选中的底色 */
+.rc-pin[data-selecting]:not([data-stuck]) .rc-pin-head { visibility: hidden; }
 /* 最上面一层：悬停、按下时罩一层淡淡的深色，键盘聚焦时画一圈（画在按钮自己身上的话，上半圈会被垫的底色盖住） */
 .rc-pin-head:focus-visible { outline: none; }
 .rc-pin-head::after {

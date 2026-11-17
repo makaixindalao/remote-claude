@@ -116,9 +116,11 @@ export function RemoteControlSettings() {
           </Field>
           <Field label="权限模式" hint="--permission-mode，它开出来的会话用">
             <Select value={form.permissionMode} onValueChange={(permissionMode) => set({ permissionMode })}>
-              {/* 下拉项里带了说明，触发器上只显示名字 */}
+              {/* 下拉项里带了说明，触发器上只显示名字（套在 SelectValue 里才摆得出面板，见 settings-chat.tsx） */}
               <SelectTrigger className={cn('w-full font-mono', form.permissionMode === 'bypassPermissions' && 'text-destructive')}>
-                {form.permissionMode}
+                <SelectValue>
+                  <span className="truncate">{form.permissionMode}</span>
+                </SelectValue>
               </SelectTrigger>
               <SelectContent>
                 {MODES.map((m) => (
@@ -134,7 +136,11 @@ export function RemoteControlSettings() {
           </Field>
           <Field label="会话放哪" hint="--spawn">
             <Select value={form.spawn} onValueChange={(spawn) => set({ spawn })}>
-              <SelectTrigger className="w-full font-mono">{form.spawn}</SelectTrigger>
+              <SelectTrigger className="w-full font-mono">
+                <SelectValue>
+                  <span className="truncate">{form.spawn}</span>
+                </SelectValue>
+              </SelectTrigger>
               <SelectContent>
                 {SPAWNS.map(([v, hint]) => (
                   <SelectItem key={v} value={v}>

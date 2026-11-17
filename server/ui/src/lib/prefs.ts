@@ -8,7 +8,8 @@ import { hostKey, onHostChange } from '@/lib/host'
 // 都存在 VPS 上（/api/prefs，见 ../../prefs.go），手机和电脑是同一套；浏览器里另存一份上次用的，
 // 服务端那份还没到、或者以前只存在浏览器里时用。哪个项目只记在这个浏览器里；用哪个 CLI 不记，新对话每次都从 claude 开始
 
-export type Settings = { model: string; effort: string; mode: string }
+// ultracode 只有 claude 有，和 effort 各管各的（不是 effort 的一档）
+export type Settings = { model: string; effort: string; mode: string; ultracode?: boolean }
 
 // 设置页里 effort 的「跟着模型」：不指定，用各模型自己的那一档
 export const EFFORT_BY_MODEL = 'model'
@@ -75,13 +76,14 @@ function localLast(agent: Agent): Partial<Settings> {
 export function newChatSettings(agent: Agent, p?: ChatPrefs): Settings {
   const l = p?.last
   const last: Settings = l
-    ? { model: l.model || 'default', effort: l.effort ?? '', mode: l.mode || defaultMode[agent] }
+    ? { model: l.model || 'default', effort: l.effort ?? '', mode: l.mode || defaultMode[agent], ultracode: l.ultracode }
     : { model: 'default', effort: '', mode: defaultMode[agent], ...localLast(agent) }
   const d = p?.defaults ?? {}
   const s = {
     model: d.model || last.model,
     effort: d.effort === EFFORT_BY_MODEL ? '' : d.effort || last.effort,
     mode: d.mode || last.mode,
+    ultracode: agent === 'claude' && !!last.ultracode,
   }
   return agentModes[agent].includes(s.mode) ? s : { ...s, mode: defaultMode[agent] }
 }
@@ -93,7 +95,7 @@ export function rememberSettings(s: Settings, agent: Agent = 'claude') {
   } catch {
     /* 隐私模式下没有 localStorage：记不住而已 */
   }
-  const last: ChatChoice = { model: s.model, effort: s.effort, mode: s.mode }
+  const last: ChatChoice = { model: s.model, effort: s.effort, mode: s.mode, ...(s.ultracode && { ultracode: true }) }
   publish({ ...prefs, [agent]: { defaults: prefs?.[agent]?.defaults ?? {}, last } })
   api('/api/prefs', { method: 'POST', body: { agent, last } }).catch(() => {})
 }

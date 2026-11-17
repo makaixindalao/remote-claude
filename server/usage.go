@@ -37,7 +37,7 @@ var cachedLimits struct {
 
 // claudeJSONLimits 读 ~/.claude.json 里 Claude Code 自己缓存的额度，按文件修改时间缓存解析结果
 func (s *Server) claudeJSONLimits() limits {
-	path := filepath.Join(filepath.Dir(s.cfg.ClaudeDir), ".claude.json")
+	path := s.claudeJSONPath()
 	fi, err := os.Stat(path)
 	if err != nil {
 		return limits{}
@@ -110,26 +110,55 @@ type statusLineWindow struct {
 }
 
 // update 记下一份。只换报上来了的窗口：缺了的不当 0，留着上一份（过了重置时间 handleLimits 会当 0%）
+//
+// 额度是整个账号的，但十几个会话会同时报，而每个会话手里的 rate_limits 是它上一次 API 响应时的
+// 快照：空闲会话冻在几小时前的老值上，状态栏每 10 秒照样刷一次、照样把那个老值报过来。
+// 谁最后报的就算谁的话，7d 会在 38%~92% 之间乱跳（14 个会话同时跑时实测）。
+// 同一个窗口（resetsAt 相同）里用量只增不减，所以报得比手里这份低的一律当陈快照丢掉、只认更大的；
+// resetsAt 往后挪了才是新窗口开始，从它重新计——这时百分比掉下来是对的。
 func (st *statusLimitStore) update(rl *statusLineLimits) {
 	if st == nil || rl == nil {
 		return
 	}
-	win := func(old *limitWindow, w *statusLineWindow) (*limitWindow, bool) {
+	// 返回：这个窗口该留的值、数变没变（变了才写盘）、手里这份有没有被这次上报确认过。
+	// 前端靠 UpdatedAt 提示「X 前的数据」，陈快照不算确认，不能让它把时间刷新了
+	win := func(old *limitWindow, w *statusLineWindow) (*limitWindow, bool, bool) {
 		if w == nil || w.Used == nil {
-			return old, false
+			return old, false, false
 		}
 		nw := &limitWindow{Pct: *w.Used}
 		if w.ResetsAt != nil {
 			nw.ResetsAt = int64(*w.ResetsAt * 1000)
 		}
-		return nw, old == nil || *old != *nw
+		if old == nil {
+			return nw, true, true
+		}
+		switch {
+		case nw.ResetsAt == 0 || old.ResetsAt == 0:
+			// 有一边不知道什么时候重置，退化成取大的；已知的 resetsAt 别丢
+			if nw.Pct < old.Pct {
+				return old, false, false
+			}
+			if nw.ResetsAt == 0 {
+				nw.ResetsAt = old.ResetsAt
+			}
+		case nw.ResetsAt > old.ResetsAt: // 新窗口开始了，以它为基准
+		case nw.ResetsAt < old.ResetsAt:
+			return old, false, false // 已经重置过的那个旧窗口，陈快照
+		case nw.Pct < old.Pct:
+			return old, false, false // 同一个窗口里用量不会退，是别的会话的陈快照
+		}
+		if *old == *nw {
+			return old, false, true // 报的就是手里这份：不用写盘，但算确认过
+		}
+		return nw, true, true
 	}
 	st.mu.Lock()
 	defer st.mu.Unlock()
-	five, c1 := win(st.v.FiveHour, rl.FiveHour)
-	seven, c2 := win(st.v.SevenDay, rl.SevenDay)
-	if five == st.v.FiveHour && seven == st.v.SevenDay {
-		return
+	five, c1, k1 := win(st.v.FiveHour, rl.FiveHour)
+	seven, c2, k2 := win(st.v.SevenDay, rl.SevenDay)
+	if !k1 && !k2 {
+		return // 一个窗口都没报、或者报上来的全是陈快照：值和时间都不动
 	}
 	// 窗口换成新指针、旧的不改：get 交出去的指针别人还在读
 	st.v = limits{FiveHour: five, SevenDay: seven, UpdatedAt: time.Now().UnixMilli()}

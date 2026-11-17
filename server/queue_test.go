@@ -114,6 +114,67 @@ func TestQueuedMessages(t *testing.T) {
 	}
 }
 
+// stream-json 那条路（Orca 的对话）：enqueue 不带内容；对方在忙时 Orca 先扣着，两条都标「排队中」。
+// 第一条进了记录，第二条（还扣在 Orca 里）要接着显示，不能跟着一起没了
+func TestQueuedStreamJSON(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "s.jsonl")
+	write := func(lines ...string) {
+		f, _ := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+		for _, l := range lines {
+			f.WriteString(l + "\n")
+		}
+		f.Close()
+	}
+	ts := func() string { return time.Now().UTC().Format(time.RFC3339Nano) }
+	op := func(kind string) string {
+		return fmt.Sprintf(`{"type":"queue-operation","operation":%q,"timestamp":%q,"sessionId":"x"}`, kind, ts())
+	}
+	texts := func(q []QueuedMsg) (out []string) {
+		for _, m := range q {
+			out = append(out, m.State+":"+m.Text)
+		}
+		return
+	}
+	sent := time.Now().UnixMilli()
+	rm := &room{outbox: []outMsg{
+		{QueuedMsg: QueuedMsg{ID: "o1", Text: "数到 600", State: "sending"}, sent: sent, held: true},
+		{QueuedMsg: QueuedMsg{ID: "o2", Text: "再回一句", State: "sending"}, sent: sent, held: true},
+	}}
+	if q := texts(rm.queueLocked("running")); len(q) != 2 || q[0] != "queued:数到 600" || q[1] != "queued:再回一句" {
+		t.Fatalf("Orca 扣着的两条: %v", q)
+	}
+	write(op("enqueue"), op("dequeue"), `{"type":"user","message":{"role":"user","content":[{"type":"text","text":"数到 600"}]},"timestamp":"`+ts()+`"}`)
+	rm.syncLocked(path)
+	if q := texts(rm.queueLocked("running")); len(q) != 1 || q[0] != "queued:再回一句" {
+		t.Fatalf("第一条进了记录，第二条还排着: %v", q)
+	}
+	write(op("enqueue"), op("dequeue"), `{"type":"user","message":{"role":"user","content":[{"type":"text","text":"再回一句"}]},"timestamp":"`+ts()+`"}`)
+	rm.syncLocked(path)
+	if q := rm.queueLocked("running"); len(q) != 0 || len(rm.outbox) != 0 || len(rm.tuiQueue) != 0 {
+		t.Fatalf("都进了记录: %v %+v %+v", q, rm.outbox, rm.tuiQueue)
+	}
+	// enqueue 赶在 rcweb 记下「发完了」之前就到了：照样是它，再来一条「发送中」的不受影响
+	rm.outbox = []outMsg{{QueuedMsg: QueuedMsg{ID: "o3", Text: "闲着发的", State: "sending"}}, {QueuedMsg: QueuedMsg{ID: "o4", Text: "后一条", State: "sending"}}}
+	write(op("enqueue"))
+	rm.syncLocked(path)
+	if q := texts(rm.queueLocked("running")); len(q) != 2 || q[0] != "queued:闲着发的" || q[1] != "sending:后一条" {
+		t.Fatalf("交出去的那条: %v", q)
+	}
+	write(op("dequeue"), `{"type":"user","message":{"role":"user","content":[{"type":"text","text":"闲着发的"}]},"timestamp":"`+ts()+`"}`)
+	rm.syncLocked(path)
+	if q := texts(rm.queueLocked("running")); len(q) != 1 || q[0] != "sending:后一条" {
+		t.Fatalf("进了记录的不再显示，后一条还在发: %v", q)
+	}
+	// 扣着的一直没交出去、对话也停了好一会儿：不再挂着
+	rm.outbox = []outMsg{{QueuedMsg: QueuedMsg{ID: "o5", Text: "丢了的", State: "sending"}, sent: time.Now().Add(-3 * outboxGrace).UnixMilli(), held: true}}
+	if q := rm.queueLocked("background"); len(q) != 1 {
+		t.Fatalf("后台还在跑，Orca 可能还扣着: %v", q)
+	}
+	if q := rm.queueLocked("idle"); len(q) != 0 {
+		t.Fatalf("停了好一会儿还没交出去的丢掉: %v", q)
+	}
+}
+
 func TestMidEntry(t *testing.T) {
 	for _, c := range []struct {
 		line string

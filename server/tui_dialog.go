@@ -21,7 +21,8 @@ import (
 //
 // 超时自动同意：权限确认（问句是 "Do you want to …?"、第一项是 Yes）等够了时间没人处理，就替你选 Yes。
 // 挂着 hooks 的那条路（网页上的权限卡片，见 chat.go 的 permission）也一样，到点回「允许」。
-// 提问（AskUserQuestion）、审批计划、/model 这类列表不会自动选。时间在 设置 → 对话 里改，0 = 关掉
+// 提问（AskUserQuestion）、审批计划、/model 这类列表不会自动选。时间在 设置 → 对话 里改，0 = 关掉。
+// 切模型 / effort 前问的「Switch model?」不等，一弹就替你选是（switch_confirm.go）
 
 type TUIDialog struct {
 	ID       string         `json:"id"` // 内容的指纹（不含光标位置）：对话框变了就是另一个
@@ -55,6 +56,8 @@ var (
 	dialogOptRe  = regexp.MustCompile(`^(\s*)(❯\s)?(\d{1,2})\.\s+(\S.*)$`)
 	dialogBarRe  = regexp.MustCompile(`^\s*│ ?`)
 	dialogRuleRe = regexp.MustCompile(`^\s*[─╌━┄-]{10,}\s*$`)
+	// 对话框的顶：一道横线，新样式的框（Switch model? 这些）是一排 ▔
+	dialogTopRe = regexp.MustCompile(`^(─{10,}|▔{10,})\s*$`)
 )
 
 const (
@@ -154,7 +157,7 @@ func parseDialog(text string) (TUIDialog, bool) {
 	// 往上到那道横线是对话框的顶：线下面第一行是标题，再往下到问句之前是正文
 	top := -1
 	for i := q; i >= 0 && i >= q-dialogHistory; i-- {
-		if borderRe.MatchString(lines[i]) {
+		if dialogTopRe.MatchString(lines[i]) {
 			top = i
 			break
 		}
@@ -287,6 +290,9 @@ func (s *Server) readDialog(name string) (TUIDialog, bool) {
 func (s *Server) dialogOf(name, pane string) (TUIDialog, bool) {
 	if d, ok := parseRewind(pane); ok {
 		return d, true
+	}
+	if _, ok := s.orca.term(name); ok {
+		return parseDialog(pane) // Orca 的只抓得到这一屏，没有滚动历史
 	}
 	out, err := s.tmux("capture-pane", "-p", "-S", "-"+strconv.Itoa(dialogHistory), "-t", s.tmuxTarget(name)).Output()
 	if err != nil {
@@ -478,7 +484,8 @@ func (rm *room) onCardLocked(id string) bool {
 }
 
 // watchDialogs：没人开着对话页也得数着 —— 终端里等着的权限确认到点了替你选 Yes。
-// 只碰标着「等你回答」的对话（claude 自己说它在等），加上已经在数的（看它还在不在）
+// 只碰标着「等你回答」的对话（claude 自己说它在等），加上已经在数的（看它还在不在）。
+// 切模型 / effort 的确认框不标「等你回答」，每个对话都看一眼
 func (h *chatHub) watchDialogs() {
 	t := time.NewTicker(3 * time.Second)
 	defer t.Stop()
@@ -494,6 +501,11 @@ func (h *chatHub) watchDialogs() {
 			tracked[name] = true
 		}
 		h.mu.Unlock()
+		for name, a := range chats {
+			if normAgent(a.Agent) == agentClaude {
+				h.watchSwitch(name)
+			}
+		}
 		if h.s.autoApprove() == 0 {
 			continue
 		}

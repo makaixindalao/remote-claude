@@ -77,10 +77,16 @@ type ChatInfo struct {
 	ResolvedModel  string `json:"resolvedModel"`         // 目录里查到的全名
 	ActualModel    string `json:"actualModel,omitempty"` // 最近一条回复实际是哪个模型，和上面不一样就是被降级 / 换了
 	Effort         string `json:"effort"`                // 没选时是模型自己的那一档（目录里查的）
+	Ultracode      bool   `json:"ultracode,omitempty"`   // 开着 ultracode：每件事都编排成 workflow 去做（见 setUltracode）
 	Pending        int    `json:"pending"`
 	Dialog         bool   `json:"dialog,omitempty"` // TUI 里弹着对话框（没有输入框）：选择列表、终端里的权限确认，得去终端处理
 	// 这一轮是连接断了停下的，正等着自动重试（见 auto_retry.go）
 	Retry *RetryInfo `json:"retry,omitempty"`
+	// 休眠着（见 chat_sleep.go）：什么时候睡下的；发消息时接上。Waking = 正在接
+	Asleep int64 `json:"asleep,omitempty"`
+	Waking bool  `json:"waking,omitempty"`
+	// 在哪儿跑："orca-chat" 是 Orca 里的对话（orca_chat.go）：没有终端，回退、立即发送这些都没有；空着是终端（tmux / Orca）
+	Via string `json:"via,omitempty"`
 }
 
 type PermissionReq struct {
@@ -144,7 +150,8 @@ type chatHub struct {
 	dialogs map[string]*dialogWatch // 终端里弹着的对话框各等了多久（超时自动同意，见 tui_dialog.go）
 	// /model、/effort 会顺手存成以后新会话的默认值，网页上切只该影响这个对话：切完改回去（见 user_settings.go）
 	defaults settingsGuard
-	retries  retrier // 连接断了自动重试，各个对话数到第几次了（见 auto_retry.go）
+	retries  retrier     // 连接断了自动重试，各个对话数到第几次了（见 auto_retry.go）
+	switches switchState // 切模型 / effort 的确认框，正在替你选是（见 switch_confirm.go）
 }
 
 type room struct {
@@ -178,7 +185,8 @@ type room struct {
 	settled time.Time
 	// 回退（见 rewind.go）：会话文件里人发的每句话接在哪条后面（认分叉用）；网页上正在终端里挪光标找那条；
 	// 网页上点的那条（确认框弹出来以后，卡片上要知道是哪条）
-	forks         forks
+	forks         *forks
+	keep          *int // 刚读到「压缩到这里为止」的边界：原样留着的从哪条起，标在紧跟着的摘要上（Entry.Keep）
 	rewinding     bool
 	rewindAt      *rewindTarget
 	rewindChanges [2]string // 确认框的 ID、上面写的恢复代码会撤掉的改动（见 rewindLabelLocked）
@@ -187,11 +195,14 @@ type room struct {
 	// 输入框空着时 TUI 淡色显示的「猜你下一句要说的」，原样给页面的输入框（见 lookAtPane）
 	suggestion string
 	shells     int // TUI 状态栏上的「N shells」：还在跑的后台命令数，-1 = 还没看过
-	// 会话里现在用的模型、effort，按会话文件里出现的顺序记最新的（见 syncLocked）
-	model  stamped
-	effort stamped
-	// 子代理（见 subagents.go）：派出去的全部，和上次推给页面的还在跑的那些
+	// 会话里现在用的模型、effort、ultracode（on / off），按会话文件里出现的顺序记最新的（见 syncLocked）
+	model     stamped
+	effort    stamped
+	ultracode stamped
+	// 子代理（见 subagents.go）：派出去的全部，和上次推给页面的还在跑的那些。
+	// agentOff：子代理各自的文件读到哪儿了（只有去认它们起的后台命令时才读，见 syncAgentFilesLocked）
 	agents     map[string]*Subagent
+	agentOff   map[string]int64
 	running    []Subagent
 	lastAgents string
 
@@ -275,7 +286,11 @@ type usageRecord struct {
 	IsMeta      bool   `json:"isMeta"`
 	Timestamp   string `json:"timestamp"`
 	Effort      string `json:"effort"` // assistant：这条回复实际用的 effort
-	Message     *struct {
+	// attachment：开着 ultracode 时每句话后面跟一条 ultra_effort_enter，关掉后的第一句话跟 ultra_effort_exit
+	Attachment *struct {
+		Type string `json:"type"`
+	} `json:"attachment"`
+	Message *struct {
 		Model   string          `json:"model"`
 		Content json.RawMessage `json:"content"`
 		Usage   *struct {
@@ -291,11 +306,11 @@ type usageRecord struct {
 func (rm *room) syncLocked(path string) (added []Entry, reset bool, turns []int64) {
 	if path != rm.path {
 		rm.path, rm.offset, rm.entries, rm.base, rm.usage, rm.peak, rm.actual, rm.actualT = path, 0, nil, 0, nil, 0, "", ""
-		rm.model, rm.effort = stamped{}, stamped{}
-		rm.agents, rm.running, rm.lastAgents = map[string]*Subagent{}, nil, ""
+		rm.model, rm.effort, rm.ultracode = stamped{}, stamped{}, stamped{}
+		rm.agents, rm.agentOff, rm.running, rm.lastAgents = map[string]*Subagent{}, nil, nil, ""
 		rm.tuiQueue, rm.dequeues = nil, 0
 		rm.turnOpen = false
-		rm.forks, rm.rewindAt = forks{}, nil
+		rm.forks, rm.rewindAt, rm.keep = newForks(), nil, nil
 		reset = true
 	}
 	if path == "" {
@@ -311,11 +326,11 @@ func (rm *room) syncLocked(path string) (added []Entry, reset bool, turns []int6
 		return nil, reset, nil
 	}
 	if fi.Size() < rm.offset { // 文件变短了（不该发生）：从头来
-		rm.offset, rm.entries, rm.base, rm.forks = 0, nil, 0, forks{}
+		rm.offset, rm.entries, rm.base, rm.forks = 0, nil, 0, newForks()
 		reset = true
 	}
 	if rm.forks == nil {
-		rm.forks = forks{}
+		rm.forks = newForks()
 	}
 	if _, err := f.Seek(rm.offset, io.SeekStart); err != nil {
 		return nil, reset, nil
@@ -345,7 +360,8 @@ func (rm *room) syncLocked(path string) (added []Entry, reset bool, turns []int6
 			rm.agents = map[string]*Subagent{}
 		}
 		if strings.Contains(line, `"Agent"`) || strings.Contains(line, `"Task`) || strings.Contains(line, `"Monitor"`) ||
-			strings.Contains(line, "run_in_background") || strings.Contains(line, "tool_result") || strings.Contains(line, "task-notification") {
+			strings.Contains(line, `"Bash"`) || strings.Contains(line, "run_in_background") ||
+			strings.Contains(line, "tool_result") || strings.Contains(line, "task-notification") {
 			noteAgents(rm.agents, []byte(line))
 		}
 		if !u.IsSidechain {
@@ -395,13 +411,29 @@ func (rm *room) syncLocked(path string) (added []Entry, reset bool, turns []int6
 					rm.effort = stampedAt(e, u.Timestamp)
 				}
 			}
+			if uc := ultracodeEcho(u.Message.Content); uc != "" {
+				rm.ultracode = stampedAt(uc, u.Timestamp)
+			}
+		case u.Type == "attachment" && !u.IsSidechain && u.Attachment != nil:
+			switch u.Attachment.Type {
+			case "ultra_effort_enter":
+				rm.ultracode = stampedAt("on", u.Timestamp)
+			case "ultra_effort_exit":
+				rm.ultracode = stampedAt("off", u.Timestamp)
+			}
 		}
 		// 回退过：从旧的那句起都不在现在这条分支上了，页面重新拿快照
 		if k := rm.forks.at(&r); k >= 0 {
 			rm.cutLocked(k)
 			first, reset = min(first, len(rm.entries)), true
 		}
+		if k := rm.forks.kept(&r); k >= 0 {
+			rm.keep = &k
+		}
 		if e := entryFromRecord(&r); e != nil {
+			if r.IsCompactSummary {
+				e.Keep, rm.keep = rm.keep, nil
+			}
 			rm.entries = append(rm.entries, *e)
 			rm.forks.note(&r, rm.base+len(rm.entries)-1)
 		}
@@ -449,7 +481,7 @@ func (s *Server) chatCatalog(a agentState) json.RawMessage {
 
 func (s *Server) projectOf(cwd string) string {
 	refs := s.projectList()
-	best := ownedBy(cwd, refPaths(refs))
+	best, _ := s.owner(cwd, refPaths(refs))
 	for _, r := range refs {
 		if r.path == best {
 			return r.name
@@ -526,18 +558,45 @@ var (
 	dateSuffixRe   = regexp.MustCompile(`-\d{8}$`)
 )
 
-// switchEcho 从一条用户记录里认出 /model、/effort 的回显，返回模型全名（认不出就原样）和 effort
-func switchEcho(content json.RawMessage) (model, effort string) {
+// echoText：一条用户记录的正文（字符串，或者几段 text 拼起来）
+func echoText(content json.RawMessage) string {
 	var text string
 	if json.Unmarshal(content, &text) != nil {
 		var blocks []rawBlock
 		if json.Unmarshal(content, &blocks) != nil {
-			return "", ""
+			return ""
 		}
 		for _, b := range blocks {
 			text += b.Text
 		}
 	}
+	return text
+}
+
+// /effort ultracode on|off 的回显：「Ultracode on (this session only): …」「Ultracode off. Effort stays high.」；
+// 开不了时是「Ultracode needs dynamic workflows enabled…」「Ultracode isn't available on …」；
+// 光打 /effort 看现在的档位，开着时后面跟「 · Ultracode on」
+var ultracodeEchoRe = regexp.MustCompile(`<local-command-stdout>(?:[^<]* · )?Ultracode (on|off|needs|isn't)\b`)
+
+// ultracodeEcho：这条记录说 ultracode 现在开着（on）还是关着（off），不相干的是空的
+func ultracodeEcho(content json.RawMessage) string {
+	text := echoText(content)
+	if !strings.Contains(text, "Ultracode ") {
+		return ""
+	}
+	m := ultracodeEchoRe.FindStringSubmatch(text)
+	switch {
+	case m == nil:
+		return ""
+	case m[1] == "on":
+		return "on"
+	}
+	return "off"
+}
+
+// switchEcho 从一条用户记录里认出 /model、/effort 的回显，返回模型全名（认不出就原样）和 effort
+func switchEcho(content json.RawMessage) (model, effort string) {
+	text := echoText(content)
 	if !strings.Contains(text, "<local-command-stdout>Set ") {
 		return "", ""
 	}
@@ -606,11 +665,15 @@ func (s *Server) chatInfo(name string, a agentState, pending int, tm, te stamped
 	c := ChatInfo{
 		ID: name, Agent: agent, Cwd: a.Cwd, SessionID: a.SessionID, Title: s.title(a),
 		Status: a.Status, Detail: a.Detail, Activity: a.Activity, PermissionMode: a.Mode,
-		Pending: pending, State: "idle",
+		Pending: pending, State: "idle", Asleep: a.Asleep, Waking: s.waking.waking(name),
+	}
+	if _, ok := s.orca.chat(name); ok {
+		c.Via = viaOrcaChat
 	}
 	model := newer(stamped{a.Model, a.ModelAt}, tm)
 	effort := newer(stamped{a.Effort, a.EffortAt}, te)
 	c.Model, c.Effort = model.v, effort.v
+	c.Ultracode = agent == agentClaude && a.Ultracode == "on" // 会话文件里的在 infoLocked 里再比
 	if c.Model == "" {
 		c.Model = "default"
 	}
@@ -657,7 +720,7 @@ func (s *Server) chatInfo(name string, a agentState, pending int, tm, te stamped
 
 // catalogDir：目录按项目缓存（worktree、子目录里的对话用项目的那份）
 func (s *Server) catalogDir(cwd string) string {
-	if p := ownedBy(cwd, refPaths(s.projectList())); p != "" && isDir(p) {
+	if p, _ := s.owner(cwd, refPaths(s.projectList())); p != "" && isDir(p) {
 		return p
 	}
 	return cwd
@@ -667,6 +730,9 @@ func (s *Server) catalogDir(cwd string) string {
 func (h *chatHub) infoLocked(rm *room, a agentState) ChatInfo {
 	c, modelAt := h.s.chatInfo(rm.name, a, len(rm.pending), rm.model, rm.effort)
 	c.Dialog = rm.dialog
+	if c.Agent == agentClaude {
+		c.Ultracode = newer(stamped{a.Ultracode, a.UltracodeAt}, rm.ultracode).v == "on"
+	}
 	if c.Status == "error" {
 		c.Retry = h.retryInfo(rm.name)
 	}
@@ -733,7 +799,7 @@ func (h *chatHub) snapshotLocked(rm *room, a agentState) map[string]any {
 	rm.lastQueue = mustString(queue)
 	return map[string]any{
 		"type": "snapshot", "chat": info, "catalog": cat, "context": ctx, "agents": rm.running, "queue": queue,
-		"entries": p.Entries, "start": p.Start, "more": p.More, "pending": rm.pending, "suggestion": rm.suggestion,
+		"entries": p.Entries, "start": p.Start, "more": p.More, "lead": p.Lead, "pending": rm.pending, "suggestion": rm.suggestion,
 		"dialog": rm.tui, "now": time.Now().UnixMilli(), // now：页面拿它和自己的钟对表，倒计时才准
 	}
 }
@@ -748,7 +814,7 @@ func mustString(v any) string {
 // subscribe 返回订阅者和第一份快照；这个对话的 tmux 会话不在了返回 nil
 func (h *chatHub) subscribe(name string) (*room, *subscriber, []byte, bool) {
 	a, ok := h.s.status.chat(name)
-	if !ok || !h.s.tmuxHas(name) {
+	if !ok || (a.Asleep == 0 && !h.s.tmuxHas(name)) { // 休眠着的照样能看（记录从会话文件读），发消息时再接上
 		return nil, nil, nil, false
 	}
 	rm := h.room(name)
@@ -824,7 +890,7 @@ func (h *chatHub) follow(rm *room, stop chan struct{}) {
 			h.s.rescan(rm.name) // 没挂 hooks 的状态靠扫，开着对话页时扫勤一点
 		}
 		a, ok := h.s.status.chat(rm.name)
-		if !ok || (tick%5 == 0 && !h.s.tmuxHas(rm.name)) {
+		if !ok || (tick%5 == 0 && a.Asleep == 0 && !h.s.tmuxHas(rm.name)) {
 			rm.mu.Lock()
 			rm.broadcastLocked(map[string]string{"type": "closed"})
 			for sub := range rm.subs {
@@ -845,7 +911,7 @@ func (h *chatHub) follow(rm *room, stop chan struct{}) {
 			}
 			return
 		}
-		if tick%3 == 0 {
+		if tick%3 == 0 && a.Asleep == 0 {
 			h.lookAtPane(rm, a)
 		}
 		rm.mu.Lock()
@@ -911,6 +977,9 @@ func (h *chatHub) lookAtPane(rm *room, a agentState) {
 		switch {
 		case ok && d.Kind != "":
 			dlg = &d
+		case ok && h.acceptSwitch(rm.name, d):
+			// 切模型 / effort 的确认框：正在替你选是，页面上不提它
+			alone = false
 		case h.onCard(rm.name, d.ID):
 			// 网页上已经有权限卡片（hook 在等）、或者刚在卡片上答掉：不重复显示，终端里那个自己会关
 			alone = false
@@ -933,9 +1002,14 @@ func (h *chatHub) lookAtPane(rm *room, a agentState) {
 	if dlg != nil && dlg.Kind == "rewind" {
 		rm.rewindLabelLocked(dlg)
 	}
+	old := rm.tui
 	if j := mustString(dlg); j != rm.lastDialog {
 		rm.lastDialog, rm.tui = j, dlg
 		rm.broadcastLocked(map[string]any{"type": "dialog", "dialog": dlg, "now": time.Now().UnixMilli()})
+	}
+	// 回退的确认框没了、输入框里有字：在终端里选了恢复对话，那条消息退回了输入框（见 rewind.go 的 restoredLocked）
+	if old != nil && old.Kind == "rewind" && dlg == nil && ready && promptText(styled) != "" {
+		h.restoredLocked(rm, a, *old)
 	}
 	if n, ok := paneShells(pane); ok {
 		rm.shells = n
@@ -980,21 +1054,34 @@ func paneShells(pane string) (int, bool) {
 }
 
 // runningTasksLocked：还在跑的子代理和后台命令。后台命令以状态栏上的数为准：显示 0 就都完了；
-// 会话文件里没等到通知的比这个数多（rcweb 起来前就完了、或者通知还没写进来），只留最近的那几个
+// 会话文件里没等到通知的比这个数多（rcweb 起来前就完了、或者通知还没写进来），只留最近的那几个；
+// 比这个数少的，去子代理自己的文件里再认一遍，还差的补占位 —— 状态标着「后台运行中」，
+// 页面上就得说得出是什么在跑
 func (rm *room) runningTasksLocked() []Subagent {
-	all := runningAgents(rm.path, rm.agents)
-	var agents, shells []Subagent
-	for _, a := range all {
+	agents, shells := rm.tasksLocked()
+	if rm.shells > len(shells) && rm.syncAgentFilesLocked() {
+		agents, shells = rm.tasksLocked()
+	}
+	if rm.shells >= 0 && len(shells) > rm.shells {
+		shells = shells[len(shells)-rm.shells:]
+	}
+	// 还是对不上：rcweb 起来之前就在跑的、或者会话文件里压根没记下的。只知道有几条
+	for i := len(shells); i < rm.shells; i++ {
+		shells = append(shells, Subagent{Kind: "shell", ToolUseID: fmt.Sprintf("shell-%d", i), Background: true})
+	}
+	return append(agents, shells...)
+}
+
+// tasksLocked：把还在跑的分成子代理和后台命令两摞
+func (rm *room) tasksLocked() (agents, shells []Subagent) {
+	for _, a := range runningAgents(rm.path, rm.agents) {
 		if a.Kind == "shell" {
 			shells = append(shells, a)
 		} else {
 			agents = append(agents, a)
 		}
 	}
-	if rm.shells >= 0 && len(shells) > rm.shells {
-		shells = shells[len(shells)-rm.shells:]
-	}
-	return append(agents, shells...)
+	return agents, shells
 }
 
 // hasBackground：这一轮完了以后还有活在后台跑（后台命令、子代理）—— 跑完 claude 会接着处理，不算做完。
@@ -1086,7 +1173,7 @@ func (rm *room) activityLocked() string {
 func paneFooter(pane string) string {
 	lines := strings.Split(pane, "\n")
 	for i := len(lines) - 1; i > 0; i-- {
-		if strings.HasPrefix(lines[i], "❯") && borderRe.MatchString(lines[i-1]) {
+		if strings.HasPrefix(lines[i], "❯") && promptTop(lines[i-1]) {
 			for j := i + 1; j < len(lines); j++ {
 				if borderRe.MatchString(lines[j]) {
 					return strings.Join(lines[j+1:min(len(lines), j+5)], "\n")
@@ -1290,22 +1377,45 @@ func (h *chatHub) releaseAll() {
 func (s *Server) tmuxTarget(name string) string { return "=" + name + ":" }
 
 func (s *Server) capturePane(name string) (string, error) {
+	if t, ok := s.orca.term(name); ok {
+		return s.orca.screen(t)
+	}
 	out, err := s.tmux("capture-pane", "-p", "-t", s.tmuxTarget(name)).Output()
 	return string(out), err
 }
 
-// 输入框：一行横线下面紧跟着以 ❯ 开头的一行。弹着对话框（权限确认、选择列表）时没有
-var promptLineRe = regexp.MustCompile(`(?m)^─{10,}\s*\n❯(.*)$`)
-
-func inputReady(pane string) bool { return promptLineRe.MatchString(pane) }
+// 输入框：上沿一道横线，下面紧跟着以 ❯ 开头的一行。弹着对话框（权限确认、选择列表）时没有。
+// pane 是去掉颜色的
+func inputReady(pane string) bool {
+	lines := strings.Split(pane, "\n")
+	for i := 1; i < len(lines); i++ {
+		if strings.HasPrefix(lines[i], "❯") && promptTop(lines[i-1]) {
+			return true
+		}
+	}
+	return false
+}
 
 var (
 	ansiRe   = regexp.MustCompile(`\x1b\[[0-9;:]*[A-Za-z]`)
 	borderRe = regexp.MustCompile(`^─{10,}\s*$`)
+	// 会话有名称（/rename、Desktop 里起的）时，2.1.325 把它嵌进输入框上沿靠右：「──────── 名称 ─」。
+	// 只认得纯横线的话，输入框就当成不在了，整个对话一直显示「在终端里等你处理」
+	titledBorderRe = regexp.MustCompile(`^─{2,} \S.* ─+\s*$`)
 )
+
+// promptTop：输入框上沿那道横线（line 去掉了颜色），带不带会话名称都算
+func promptTop(line string) bool {
+	return borderRe.MatchString(line) || titledBorderRe.MatchString(line)
+}
 
 // captureStyled：带颜色的（capture-pane -e），另外给一份去掉颜色的
 func (s *Server) captureStyled(name string) (styled, plain string, err error) {
+	// Orca 抓到的屏没有颜色，分不出输入框里是真打了字还是淡色的提示：带色的给空的 = 一律当输入框是空的（见 orca.go）
+	if t, ok := s.orca.term(name); ok {
+		plain, err = s.orca.screen(t)
+		return "", plain, err
+	}
 	out, err := s.tmux("capture-pane", "-e", "-p", "-t", s.tmuxTarget(name)).Output()
 	return string(out), ansiRe.ReplaceAllString(string(out), ""), err
 }
@@ -1316,7 +1426,7 @@ func promptText(styled string) string {
 	lines := strings.Split(styled, "\n")
 	for i := len(lines) - 1; i > 0; i-- {
 		plain := ansiRe.ReplaceAllString(lines[i], "")
-		if strings.HasPrefix(plain, "❯") && borderRe.MatchString(ansiRe.ReplaceAllString(lines[i-1], "")) {
+		if strings.HasPrefix(plain, "❯") && promptTop(ansiRe.ReplaceAllString(lines[i-1], "")) {
 			return strings.TrimSpace(strings.TrimPrefix(withoutDim(lines[i]), "❯"))
 		}
 	}
@@ -1324,12 +1434,13 @@ func promptText(styled string) string {
 }
 
 // promptSuggestion：输入框空着时 TUI 淡色显示的那句「猜你下一句要说的」（TUI 里 Tab 采纳）。
-// 真打了字就没有；Try "…" 是使用提示，不算。长的会折成几行，一直收到输入框下沿那道横线
+// 真打了字就没有；Try "…"、排着队时的 Press up to edit queued messages 这些是使用提示，不算。
+// 长的会折成几行，一直收到输入框下沿那道横线
 func promptSuggestion(styled string) string {
 	lines := strings.Split(styled, "\n")
 	for i := len(lines) - 1; i > 0; i-- {
 		plain := ansiRe.ReplaceAllString(lines[i], "")
-		if !strings.HasPrefix(plain, "❯") || !borderRe.MatchString(ansiRe.ReplaceAllString(lines[i-1], "")) {
+		if !strings.HasPrefix(plain, "❯") || !promptTop(ansiRe.ReplaceAllString(lines[i-1], "")) {
 			continue
 		}
 		if strings.TrimSpace(strings.TrimPrefix(withoutDim(lines[i]), "❯")) != "" {
@@ -1347,26 +1458,39 @@ func promptSuggestion(styled string) string {
 			}
 			out += more
 		}
-		if strings.HasPrefix(out, `Try "`) {
-			return ""
+		for _, hint := range []string{`Try "`, "Press up to ", "Press Enter to edit ", "Message @"} {
+			if strings.HasPrefix(out, hint) {
+				return ""
+			}
 		}
 		return out
 	}
 	return ""
 }
 
-// withoutDim：去掉淡色的字和所有控制序列
+// withoutDim：去掉淡色的字和所有控制序列。
+// 光标是反白（SGR 7）的一个字：输入框空着时它压在淡色提示的第一个字上（❯ \e[7mP\e[0;2mress up to…），
+// 那个字也是提示的一部分，不算打了的字。所以反白的字先攒着，后面紧跟淡色的就扔掉
 func withoutDim(line string) string {
 	var b strings.Builder
-	dim := false
+	dim, rev := false, false
+	cursor := ""
 	for line != "" {
 		loc := ansiRe.FindStringIndex(line)
 		text := line
 		if loc != nil {
 			text = line[:loc[0]]
 		}
-		if !dim {
-			b.WriteString(text)
+		if text != "" {
+			switch {
+			case dim:
+				cursor = ""
+			case rev:
+				cursor += text
+			default:
+				b.WriteString(cursor + text)
+				cursor = ""
+			}
 		}
 		if loc == nil {
 			break
@@ -1375,9 +1499,15 @@ func withoutDim(line string) string {
 			ps := strings.Split(strings.TrimSuffix(strings.TrimPrefix(seq, "\x1b["), "m"), ";")
 			for i := 0; i < len(ps); i++ {
 				switch ps[i] {
+				case "7":
+					rev = true
+				case "27":
+					rev = false
 				case "2":
 					dim = true
-				case "", "0", "22":
+				case "", "0":
+					dim, rev = false, false
+				case "22":
 					dim = false
 				case "38", "48", "58": // 颜色：5;n 或 2;r;g;b，后面几个数不是独立的属性
 					if i+1 < len(ps) && ps[i+1] == "5" {
@@ -1390,7 +1520,7 @@ func withoutDim(line string) string {
 		}
 		line = line[loc[1]:]
 	}
-	return b.String()
+	return b.String() + cursor
 }
 
 // 状态栏上的权限模式（Shift+Tab 在这几个之间转）；都没有就是 default
@@ -1413,6 +1543,9 @@ func paneMode(pane string) string {
 
 // paste 把一段文字当成粘贴打进 TUI（括号粘贴：换行不会被当成回车）
 func (s *Server) paste(name, text string) error {
+	if t, ok := s.orca.term(name); ok {
+		return s.orca.paste(t, text)
+	}
 	buf := "rcweb-" + newID()
 	load := s.tmux("load-buffer", "-b", buf, "-")
 	load.Stdin = strings.NewReader(text)
@@ -1429,6 +1562,9 @@ func (s *Server) paste(name, text string) error {
 // keys 往 TUI 里按键。窗格要是停在 tmux 的复制模式里（在终端里往上翻过记录、没翻回底就走了），
 // send-keys 的键会被复制模式吃掉、到不了 TUI（粘贴倒是照样进去），所以先退出来（copy-mode -q，不在模式里就什么都不做）
 func (s *Server) keys(name string, keys ...string) error {
+	if t, ok := s.orca.term(name); ok {
+		return s.orca.keys(t, keys...)
+	}
 	send := append([]string{"send-keys", "-t", s.tmuxTarget(name)}, keys...)
 	if s.tmux(append([]string{"copy-mode", "-q", "-t", s.tmuxTarget(name), ";"}, send...)...).Run() == nil {
 		return nil
@@ -1446,11 +1582,29 @@ var (
 )
 
 // submit：把一段话打进输入框再回车
-func (h *chatHub) submit(name, text string) error {
+func (h *chatHub) submit(name, text string) error { return h.submitWith(name, text, "Enter") }
+
+// submitWith：打进去以后按 enter 这几个键交出去（回车；立即发送是 sendNowKeys）
+func (h *chatHub) submitWith(name, text string, enter ...string) error {
 	agent := h.agentOf(name)
 	rm := h.room(name)
 	rm.sendMu.Lock()
 	defer rm.sendMu.Unlock()
+	if t, ok := h.s.orca.chat(name); ok {
+		// Orca 的对话没有输入框，直接交给 Orca。它在忙就先扣着：页面上这条一直标「排队中」（queue.go 的 held）
+		held, err := h.s.orca.chatSend(t, text)
+		if held {
+			rm.mu.Lock()
+			for i := range rm.outbox {
+				if rm.outbox[i].sent == 0 { // 正在发的就是最早那条还没发完的（发送一条一条来）
+					rm.outbox[i].held = true
+					break
+				}
+			}
+			rm.mu.Unlock()
+		}
+		return err
+	}
 	// 上一条（尤其是 /effort 这类本地命令）还在处理时输入框会被清一次，这时打进去的字会丢：等输入框空了再打，
 	// 等不到（有人在终端里打了一半）就接在后面
 	var pane string
@@ -1473,7 +1627,7 @@ func (h *chatHub) submit(name, text string) error {
 	}
 	// 粘贴完稍等一下再回车：TUI 处理完粘贴之前来的回车会被当成粘贴内容的一部分
 	time.Sleep(150 * time.Millisecond)
-	if err := h.s.keys(name, "Enter"); err != nil {
+	if err := h.s.keys(name, enter...); err != nil {
 		return err
 	}
 	// 等它真的交出去了（输入框空了、或者弹了对话框）再放下一条进来。字一直还在输入框里就是回车没被收下
@@ -1485,13 +1639,15 @@ func (h *chatHub) submit(name, text string) error {
 			return nil
 		}
 		if i == 9 {
-			_ = h.s.keys(name, "Enter")
+			_ = h.s.keys(name, enter...)
 		}
 	}
 	return errNotSent
 }
 
-func (h *chatHub) send(name, text string, attachments []string) error {
+// send：网页上发的一条。now = 立即发送（Ctrl+Enter）：Claude 在忙的话不等它做完手上这一步，
+// 连同排着的一起马上送到（见 queue.go 开头）；闲着的时候和回车一样
+func (h *chatHub) send(name, text string, attachments []string, now bool) error {
 	ups, err := loadUploads(attachments)
 	if err != nil {
 		return err
@@ -1502,7 +1658,45 @@ func (h *chatHub) send(name, text string, attachments []string) error {
 	if len(ups) > 0 {
 		text = withAttachments(text, ups)
 	}
+	if err := h.s.wake(name); err != nil { // 休眠着的先接上（见 chat_sleep.go），页面上这条一直是「发送中」
+		return err
+	}
+	if now && h.agentOf(name) == agentClaude {
+		return h.submitWith(name, text, sendNowKeys...)
+	}
 	return h.submit(name, text)
+}
+
+// TUI 里的「立即发送」（chat:sendNow）默认绑在 ctrl+enter 和 ctrl+x ctrl+s 上。tmux 没开 extended-keys 时
+// Ctrl+Enter 和回车分不出来，按后面那个。输入框里有字就是先把它排进队再立即发送；闲着的时候和回车一样，空着就什么都不做
+var sendNowKeys = []string{"C-x", "C-s"}
+
+// 排着队、这一轮还在跑的时候，排着的那几条下面有一行「ctrl+enter to send now」（按键随绑定变）
+var sendNowHintRe = regexp.MustCompile(`(?m)^\s+\S.* to send now\s*$`)
+
+// sendNow：输入框空着按 Ctrl+Enter —— 排着的现在就送到，不等 Claude 做完手上这一步
+func (h *chatHub) sendNow(name string) error {
+	if h.agentOf(name) != agentClaude {
+		return nil
+	}
+	if _, ok := h.s.orca.chat(name); ok {
+		return errors.New("Orca 里的对话没有「立即发送」：排着的会在这一轮做完后发出去")
+	}
+	rm := h.room(name)
+	rm.sendMu.Lock()
+	defer rm.sendMu.Unlock()
+	styled, plain, err := h.s.captureStyled(name)
+	if err != nil {
+		return errors.New("tmux 会话不在了")
+	}
+	if !inputReady(plain) {
+		return errDialog
+	}
+	// 终端的输入框里有人打了一半：按下去会把那半句也排进队一起发出去
+	if promptText(styled) != "" {
+		return errors.New("终端的输入框里有字（有人在终端里打了一半），立即发送会把它一起发出去。先到终端里处理一下")
+	}
+	return h.s.keys(name, sendNowKeys...)
 }
 
 var errRestoredStuck = errors.New("打断以后终端输入框里退回了刚才那条消息，没清掉：下一条会接在它后面发出去。先到终端里把输入框清空")
@@ -1510,30 +1704,44 @@ var errRestoredStuck = errors.New("打断以后终端输入框里退回了刚才
 // TUI 里两下 Esc 隔得比这短就算连按（量出来不到一秒）
 const escPair = time.Second
 
-// interrupt：按 Esc。刚发出去、claude 还没开始回复就打断的话，TUI 会把那条消息退回输入框让你改了再发
-// （排队还没送进去的也一起退回来）。终端里看得见，网页上看不见：它留在那儿，下一条（比如 /clear）粘贴进去
-// 就接在它后面，一回车两条拼成一条发出去了。所以按之前看一眼输入框，按完从空的变成有字的，就是退回来的，清掉
-// （按之前就有字的是有人在终端里打的，不动）。和 submit 用同一把锁：不能在别的消息粘贴和回车之间按，
-// 下一条也得等清完了再打
-func (h *chatHub) interrupt(name string) error {
+// interrupt：按 Esc。和 TUI 一样分两种（claude 2.1.300 抓的）：
+//   - 有排着的消息：这一轮打断，排着的马上一起当成新的一轮发出去，Claude 接着干活（不退回输入框）。
+//     点中断之前网页上已经发了、还在往终端里打的（「发送中」）也算排着的：在 TUI 里那是先回车后按的 Esc，
+//     所以先等它们打进去，别让 Esc 插到前面去
+//   - 没有排着的：刚发出去、claude 还没开始回复就打断的话，TUI 会把那条消息从对话里拿掉、退回输入框让你改了再发
+//     （会话文件里那条还在，下一条发出去才看得出分了叉，见 rewind.go 的 forks）。终端里的输入框网页上看不见：
+//     它留在那儿，下一条（比如 /clear）粘贴进去就接在它后面，一回车两条拼成一条发出去了。所以按之前看一眼输入框，
+//     按完从空的变成有字的，就是退回来的，清掉（按之前就有字的是有人在终端里打的，不动），再照 TUI 的样子
+//     把那条从页面上的对话里拿掉，返回给点中断的页面放进它的输入框
+//
+// 和 submit 用同一把锁：不能在别的消息粘贴和回车之间按，下一条也得等清完了再打
+func (h *chatHub) interrupt(name string) (*rewound, error) {
 	rm := h.room(name)
+	if t, ok := h.s.orca.chat(name); ok {
+		// Orca 的停止按钮：这一轮停下，发出去的那句留在对话里。状态等 claude 自己记的变过来（扫的时候跟上）
+		return nil, h.s.orca.chatCancel(t)
+	}
+	codex := h.agentOf(name) == agentCodex
+	if !codex {
+		h.waitTyped(rm, typedWait)
+	}
 	rm.sendMu.Lock()
 	defer rm.sendMu.Unlock()
-	if h.agentOf(name) == agentCodex {
+	if codex {
 		// codex 按一下 Esc 就停，发出去的那句留在对话里，不会退回输入框。闲着的时候不按：
 		// 它那边 Esc 是「再按一下改上一条消息」，这一轮刚好自己做完的话别误进去
 		if a, _ := h.s.status.get(name); a.Status != "running" && a.Status != "waiting" {
-			return nil
+			return nil, nil
 		}
 		if err := h.esc(rm, name); err != nil {
-			return err
+			return nil, err
 		}
 		h.s.status.update(name, false, func(a *agentState) {
 			if a.Status == "running" {
 				a.Status, a.Activity = "idle", ""
 			}
 		})
-		return nil
+		return nil, nil
 	}
 	// 连着点了两次中断：两下 Esc 挨得太近，TUI 当成连按，输入框空着就打开回退列表（下一条就发不进去了）。隔开再按
 	if d := time.Until(rm.lastEsc.Add(escPair)); d > 0 {
@@ -1541,11 +1749,18 @@ func (h *chatHub) interrupt(name string) error {
 	}
 	styled, plain, err := h.s.captureStyled(name)
 	if err != nil {
-		return errors.New("tmux 会话不在了")
+		return nil, errors.New("tmux 会话不在了")
 	}
 	empty := inputReady(plain) && promptText(styled) == ""
+	rm.mu.Lock()
+	queued := rm.queuedLocked() || sendNowHintRe.MatchString(plain)
+	rm.mu.Unlock()
 	if err := h.esc(rm, name); err != nil {
-		return err
+		return nil, err
+	}
+	if queued {
+		// 排着的马上发出去了，Claude 没停：状态别改成空闲（新的一轮有 UserPromptSubmit hook）
+		return nil, nil
 	}
 	// Esc 打断不触发任何 hook，自己把状态改掉
 	h.s.status.update(name, false, func(a *agentState) {
@@ -1554,15 +1769,50 @@ func (h *chatHub) interrupt(name string) error {
 		}
 	})
 	if !empty {
-		return nil
+		return nil, nil
 	}
 	cleared, err := h.clearRestored(rm, name)
-	if cleared {
+	if !cleared {
+		return nil, err
+	}
+	if r := h.withdrawLast(rm, name); r != nil {
+		return r, nil
+	}
+	rm.mu.Lock()
+	rm.broadcastLocked(map[string]string{"type": "notice", "message": "Claude 还没开始回复就打断了，那条消息撤回了，不会接到下一条前面（要重发按 ↑ 翻出来）"})
+	rm.mu.Unlock()
+	return nil, nil
+}
+
+// withdrawLast：刚发出去就打断、TUI 把它退回了输入框的那条（最后一句人发的话，后面还没有回复）从对话里拿掉，
+// 页面重新拿快照。那条一般早就写进会话文件了，没读到的话等一小会儿；后面已经有回复的不是它，不动
+func (h *chatHub) withdrawLast(rm *room, name string) *rewound {
+	a, ok := h.s.status.chat(name)
+	if !ok {
+		return nil
+	}
+	for try := 0; try < 10; try++ {
+		if try > 0 {
+			time.Sleep(100 * time.Millisecond)
+		}
 		rm.mu.Lock()
-		rm.broadcastLocked(map[string]string{"type": "notice", "message": "Claude 还没开始回复就打断了，那条消息撤回了，不会接到下一条前面（要重发按 ↑ 翻出来）"})
+		h.catchUpLocked(rm, a)
+		for i := len(rm.entries) - 1; i >= 0; i-- {
+			e := rm.entries[i]
+			if text, _, ok := promptLine(e); ok && !e.Mid {
+				k := rm.base + i
+				rm.cutLocked(k)
+				rm.broadcastLocked(h.snapshotLocked(rm, a))
+				rm.mu.Unlock()
+				return &rewound{Index: k, Text: text, Interrupted: true}
+			}
+			if e.Role == "assistant" {
+				break
+			}
+		}
 		rm.mu.Unlock()
 	}
-	return err
+	return nil
 }
 
 func (h *chatHub) esc(rm *room, name string) error {
@@ -1612,8 +1862,25 @@ func (h *chatHub) setModel(name, model string) error {
 	if model == "" || !modelRe.MatchString(model) {
 		return errors.New("模型名不合法")
 	}
+	if err := h.s.wake(name); err != nil {
+		return err
+	}
 	if h.agentOf(name) == agentCodex {
 		return h.setCodexModel(name, model, "")
+	}
+	if t, ok := h.s.orca.chat(name); ok {
+		// Orca 认全名和 opus 这类别名，不认 default、不带 [1m]（它的 Opus 5.5 本来就是 100 万上下文）：别名在目录里查成全名
+		id := model
+		if a, ok := h.s.status.get(name); ok && a.Cwd != "" && !strings.HasPrefix(id, "claude-") {
+			if r, _ := catalogModel(h.s.cachedCatalog(h.s.catalogDir(a.Cwd)), id); r != "" {
+				id = r
+			}
+		}
+		if err := h.s.orca.chatSet(t, "model", strings.TrimSuffix(id, "[1m]")); err != nil {
+			return err
+		}
+		h.s.status.update(name, false, func(a *agentState) { a.Model, a.ModelAt = model, time.Now().UnixMilli() })
+		return nil
 	}
 	defer h.defaults.begin(h.s)()
 	if err := h.submit(name, "/model "+model); err != nil {
@@ -1630,8 +1897,18 @@ func (h *chatHub) setEffort(name, effort string) error {
 	if !validEffort(agentClaude, effort) {
 		return fmt.Errorf("不认识的 effort %q", effort)
 	}
+	if err := h.s.wake(name); err != nil {
+		return err
+	}
 	if h.agentOf(name) == agentCodex {
 		return h.setCodexModel(name, "", effort)
+	}
+	if t, ok := h.s.orca.chat(name); ok {
+		if err := h.s.orca.chatSet(t, "effort", effort); err != nil {
+			return err
+		}
+		h.s.status.update(name, false, func(a *agentState) { a.Effort, a.EffortAt = effort, time.Now().UnixMilli() })
+		return nil
 	}
 	defer h.defaults.begin(h.s)()
 	if err := h.submit(name, "/effort "+effort); err != nil {
@@ -1644,25 +1921,46 @@ func (h *chatHub) setEffort(name, effort string) error {
 	return nil
 }
 
-// 对话里已经有缓存时，TUI 换模型 / effort 会先问一句（「Switch model?」「Change effort level?」：换了要整段重读），
-// 第一项是「Yes, switch to …」。网页上选了就是要换，替你选是
-var switchYesRe = regexp.MustCompile(`❯\s*1\.\s*Yes, switch to`)
+// setUltracode：开 / 关 ultracode（每件事都编排成 workflow 去做）。它不是 effort 的一档，和 effort 各管各的，
+// 换 effort、换模型都不动它；只管这个会话，TUI 不会把它存成以后的默认值，所以不用像 /effort 那样改回去。
+// 时间在打命令之前记：TUI 不肯开（模型不支持、没开 workflows）会在会话文件里回一句，比这里记的新，页面上以它为准
+func (h *chatHub) setUltracode(name string, on bool) error {
+	if h.agentOf(name) != agentClaude {
+		return errors.New("只有 claude 有 ultracode")
+	}
+	if _, ok := h.s.orca.chat(name); ok {
+		return errors.New("Orca 里的对话在这里开不了 ultracode，到 Orca 里切")
+	}
+	if err := h.s.wake(name); err != nil {
+		return err
+	}
+	at, arg := time.Now().UnixMilli(), "off"
+	if on {
+		arg = "on"
+	}
+	if err := h.submit(name, "/effort ultracode "+arg); err != nil {
+		return err
+	}
+	if err := h.confirmSwitch(name); err != nil {
+		return err
+	}
+	h.s.status.update(name, false, func(a *agentState) { a.Ultracode, a.UltracodeAt = arg, at })
+	return nil
+}
 
+// confirmSwitch：对话里已经有缓存时，TUI 换模型 / effort 会先问一句，替你选是（见 switch_confirm.go）。
+// claude 正忙时命令排在后面，框要等它忙完才弹：这里看到的还是输入框，先回去，后台的轮询看到了照样替你选
 func (h *chatHub) confirmSwitch(name string) error {
-	for i := 0; i < 10; i++ {
+	for i := 0; i < 12; i++ {
 		pane, err := h.s.capturePane(name)
 		if err != nil {
 			return errors.New("tmux 会话不在了")
 		}
-		if switchYesRe.MatchString(pane) {
-			if err := h.s.keys(name, "Enter"); err != nil {
-				return err
-			}
-			time.Sleep(300 * time.Millisecond)
-			continue
-		}
 		if inputReady(pane) {
 			return nil
+		}
+		if d, ok := h.s.dialogOf(name, pane); ok {
+			h.acceptSwitch(name, d)
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
@@ -1671,11 +1969,21 @@ func (h *chatHub) confirmSwitch(name string) error {
 
 // setMode：按 Shift+Tab 直到状态栏上是要的那个模式（转一圈最多五六下）
 func (h *chatHub) setMode(name, mode string) error {
+	if err := h.s.wake(name); err != nil {
+		return err
+	}
 	if h.agentOf(name) == agentCodex {
 		return h.setCodexMode(name, mode)
 	}
 	if !validMode(agentClaude, mode) {
 		return fmt.Errorf("不认识的权限模式 %q", mode)
+	}
+	if t, ok := h.s.orca.chat(name); ok {
+		if err := h.s.orca.chatMode(t, mode); err != nil {
+			return err
+		}
+		h.s.status.update(name, false, func(a *agentState) { a.Mode = mode })
+		return nil
 	}
 	rm := h.room(name)
 	rm.sendMu.Lock()
@@ -1712,8 +2020,11 @@ type ChatStart struct {
 	PermissionMode string   `json:"permissionMode"`
 	Model          string   `json:"model"`
 	Effort         string   `json:"effort"`
+	Ultracode      bool     `json:"ultracode"` // 只有 claude 有
 	Prompt         string   `json:"prompt"`
 	Attachments    []string `json:"attachments"`
+
+	name string // 用这个 tmux 会话名（开机续对话还用原来的，见 boot_restore.go）；空 = 按 chatNameFor 起
 }
 
 func (o *ChatStart) validate() error {
@@ -1732,6 +2043,9 @@ func (o *ChatStart) validate() error {
 	}
 	if o.Effort != "" && !validEffort(o.Agent, o.Effort) {
 		return fmt.Errorf("不认识的 effort %q", o.Effort)
+	}
+	if o.Ultracode && o.Agent != agentClaude {
+		return fmt.Errorf("%s 没有 ultracode", agentName(o.Agent))
 	}
 	if o.SessionID != "" && !sessionIDRe.MatchString(o.SessionID) {
 		return errors.New("会话 ID 不合法")
@@ -1773,7 +2087,12 @@ func (s *Server) chatCommand(name, resume, newID string, o ChatStart) string {
 	} else {
 		parts = append(parts, "--permission-mode", o.PermissionMode, "--allow-dangerously-skip-permissions")
 	}
-	parts = append(parts, s.claudeTail(name, resume, newID)...)
+	// ultracode 没有单独的命令行参数（--effort ultracode 会顶掉选的 effort），和 hooks 放在同一份 --settings 里
+	var extra map[string]any
+	if o.Ultracode {
+		extra = map[string]any{"ultracode": true}
+	}
+	parts = append(parts, s.claudeTail(name, resume, newID, extra)...)
 	return strings.Join(parts, " ")
 }
 
@@ -1822,9 +2141,15 @@ func (s *Server) startChat(o ChatStart) (ChatInfo, error) {
 			return ChatInfo{}, errors.New("没有这个会话")
 		}
 		resumeTitle = info.Title
-		// 正在某个 tmux 里跑：直接在那儿接着说
-		if name := s.runningTmux(o.SessionID); name != "" {
-			if _, ok := s.status.chat(name); ok {
+		// 正在某个 tmux 里跑：直接在那儿接着说。休眠着的（会话记录页上点了「继续对话」）先接上；
+		// 正要按原样再起的就是它自己（开机续上、休眠了接上，o.name 是它），往下走
+		if name := s.runningTmux(o.SessionID); name != "" && name != o.name {
+			if a, ok := s.status.chat(name); ok {
+				if a.Asleep > 0 {
+					if err := s.wake(name); err != nil {
+						return s.chatInfoOf(name), err
+					}
+				}
 				return s.chatAfterStart(name, o)
 			}
 			return ChatInfo{}, fmt.Errorf("这个会话正在终端里跑（tmux %s，没挂 hooks），到终端里接着用", name)
@@ -1842,6 +2167,9 @@ func (s *Server) startChat(o ChatStart) (ChatInfo, error) {
 	}
 	sid := resume + newID
 	name := chatNameFor(o.Agent, path, sid)
+	if o.name != "" {
+		name = o.name
+	}
 	if s.tmuxHas(name) {
 		return ChatInfo{}, fmt.Errorf("tmux 会话 %s 已经在了", name)
 	}
@@ -1850,7 +2178,7 @@ func (s *Server) startChat(o ChatStart) (ChatInfo, error) {
 		if _, err := exec.LookPath(s.agentBin(agentCodex)); err != nil {
 			return ChatInfo{}, errors.New("这台机器上没装 codex")
 		}
-		if err := s.tmuxCreate(name, dir, s.codexChatCommand(resume, o), 120, 40); err != nil {
+		if err := s.createSession(name, dir, s.codexChatCommand(resume, o), 120, 40); err != nil {
 			return ChatInfo{}, errors.New("建 tmux 会话失败: " + err.Error())
 		}
 		// codex 没有 hooks，状态是扫出来的（Scanned）；新会话的 ID 要等它说了第一句话、扫到了会话文件才知道
@@ -1874,12 +2202,16 @@ func (s *Server) startChat(o ChatStart) (ChatInfo, error) {
 		}
 		return s.chatAfterStart(name, o)
 	}
-	if err := s.tmuxCreate(name, dir, s.chatCommand(name, resume, newID, o), 120, 40); err != nil {
+	if err := s.createSession(name, dir, s.chatCommand(name, resume, newID, o), 120, 40); err != nil {
 		return ChatInfo{}, errors.New("建 tmux 会话失败: " + err.Error())
 	}
 	s.status.update(name, true, func(a *agentState) {
 		*a = agentState{Agent: agentClaude, SessionID: sid, Cwd: dir, Status: "idle", Model: o.Model, Effort: o.Effort,
-			Mode: o.PermissionMode, Since: now, ModelAt: now, EffortAt: now}
+			Mode: o.PermissionMode, Since: now, ModelAt: now, EffortAt: now, Ultracode: "off", UltracodeAt: now}
+		// 续的会话里以前开过 ultracode 也不算：新起的进程只看这回带没带
+		if o.Ultracode {
+			a.Ultracode = "on"
+		}
 		if resume != "" {
 			a.Title = s.sessionTitle(*a)
 		}
@@ -1894,7 +2226,7 @@ func (s *Server) startChat(o ChatStart) (ChatInfo, error) {
 func (s *Server) chatAfterStart(name string, o ChatStart) (ChatInfo, error) {
 	var err error
 	if strings.TrimSpace(o.Prompt) != "" || len(o.Attachments) > 0 {
-		err = s.chats.send(name, o.Prompt, o.Attachments)
+		err = s.chats.send(name, o.Prompt, o.Attachments, false)
 	}
 	return s.chatInfoOf(name), err
 }
@@ -1914,10 +2246,11 @@ func uuid4() string {
 
 // ---- HTTP / WebSocket ----
 
-// chats：tmux 里正跑着的、rcweb 知道会话的 claude / codex
+// chats：tmux 里正跑着的、rcweb 知道会话的 claude / codex，加上休眠着的（见 chat_sleep.go）
 func (s *Server) chatList() []ChatInfo {
 	out := []ChatInfo{}
-	for _, t := range s.tmuxSessions() {
+	list := s.tmuxSessions()
+	for _, t := range append(list, s.sleepingSessions(list)...) {
 		if t.Status == "" || !chatAgent(t.Agent) {
 			continue
 		}
@@ -1965,23 +2298,29 @@ func (s *Server) handleCloseChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	pid := a.Pid
-	if pid == 0 {
-		pid = s.panePid(name) // rcweb 起的：窗格里直接就是 claude
-	}
-	if normAgent(a.Agent) == agentCodex {
-		if a.Transcript == "" {
-			a.Transcript = s.transcriptPath(a) // 会话没了以后就按 ID 找不到是哪个窗格的了，先记下
+	if a.Asleep > 0 {
+		// 休眠着的（见 chat_sleep.go）：进程早就没了，把那条状态去掉就是结束了
+		s.status.dropAsleep(name)
+	} else {
+		if pid == 0 {
+			pid = s.panePid(name) // rcweb 起的：窗格里直接就是 claude
 		}
-		// codex 干活的是它的常驻服务，TUI 只是个客户端：光关掉 TUI，正在跑的那一轮可能还在后台接着跑。先打断
-		if a.Status == "running" || a.Status == "waiting" {
-			_ = s.keys(name, "Escape")
-			time.Sleep(500 * time.Millisecond)
+		if normAgent(a.Agent) == agentCodex {
+			if a.Transcript == "" {
+				a.Transcript = s.transcriptPath(a) // 会话没了以后就按 ID 找不到是哪个窗格的了，先记下
+			}
+			// codex 干活的是它的常驻服务，TUI 只是个客户端：光关掉 TUI，正在跑的那一轮可能还在后台接着跑。先打断
+			if a.Status == "running" || a.Status == "waiting" {
+				_ = s.keys(name, "Escape")
+				time.Sleep(500 * time.Millisecond)
+			}
+		}
+		if err := s.killSession(name); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
 		}
 	}
-	if out, err := s.tmux("kill-session", "-t", "="+name).CombinedOutput(); err != nil {
-		writeErr(w, http.StatusInternalServerError, strings.TrimSpace(string(out)))
-		return
-	}
+	s.open.forget(name)
 	s.tmuxSessions() // 顺手把状态清掉
 	resp := map[string]any{"ok": true}
 	switch q := r.URL.Query(); {
@@ -2005,6 +2344,9 @@ func (s *Server) handleCloseChat(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) panePid(name string) int {
+	if t, ok := s.orca.term(name); ok {
+		return t.pid
+	}
 	out, err := s.tmux("display-message", "-p", "-t", s.tmuxTarget(name), "#{pane_pid}").Output()
 	if err != nil {
 		return 0
@@ -2174,9 +2516,11 @@ func (s *Server) handleChatWS(w http.ResponseWriter, r *http.Request) {
 			Model       string   `json:"model"`
 			Mode        string   `json:"mode"`
 			Effort      string   `json:"effort"`
+			On          bool     `json:"on"` // set_ultracode：开还是关
 			Visible     bool     `json:"visible"`
 			Option      int      `json:"option"`
 			Index       int      `json:"index"`
+			Now         bool     `json:"now"` // send：立即发送（Ctrl+Enter）
 			PermissionAnswer
 		}
 		if json.Unmarshal(data, &msg) != nil {
@@ -2192,14 +2536,16 @@ func (s *Server) handleChatWS(w http.ResponseWriter, r *http.Request) {
 		case "send":
 			// 页面上先显示成「发送中」，打进 TUI 以后看会话文件：排队中 / 进了记录（见 queue.go）
 			id := s.chats.outboxAdd(name, msg.Text, len(msg.Attachments))
-			text, files := msg.Text, msg.Attachments
+			text, files, now := msg.Text, msg.Attachments, msg.Now
 			if !queue(func() error {
-				err := s.chats.send(name, text, files)
+				err := s.chats.send(name, text, files, now)
 				s.chats.outboxSent(name, id, err)
 				return err
 			}) {
 				s.chats.outboxSent(name, id, errors.New("没排上"))
 			}
+		case "send_now": // 排着的现在就送到（输入框空着按 Ctrl+Enter、排队气泡下面的「立即发送」）
+			queue(func() error { return s.chats.sendNow(name) })
 		case "permission":
 			fail(s.chats.respond(name, msg.PermissionAnswer))
 		case "dialog": // 终端里弹着的选择列表：在网页上选了第几项（见 tui_dialog.go）
@@ -2234,14 +2580,28 @@ func (s *Server) handleChatWS(w http.ResponseWriter, r *http.Request) {
 				watching = msg.Visible
 				s.status.watch(name, watching)
 			}
+		case "ping":
+			// 页面自检连接（回到页面、隔一阵子问一声，见 ui/src/hooks/use-chat.ts）：连接悄悄断了（电脑睡过、换了网络、
+			// 代理掐了）页面自己看不出来，什么都不推、也不报断，只有刷新才好。不排队：前面在打字也马上回
+			_ = write([]byte(`{"type":"pong"}`))
 		case "interrupt":
-			go func() { fail(s.chats.interrupt(name)) }()
+			go func() {
+				r, err := s.chats.interrupt(name)
+				if r != nil { // 还没回复就打断了：那条消息交给这个页面的输入框
+					b, _ := json.Marshal(map[string]any{"type": "rewound", "index": r.Index, "text": r.Text, "interrupted": true})
+					_ = write(b)
+				}
+				fail(err)
+			}()
 		case "set_model":
 			queue(func() error { return s.chats.setModel(name, msg.Model) })
 		case "set_mode":
 			queue(func() error { return s.chats.setMode(name, msg.Mode) })
 		case "set_effort":
 			queue(func() error { return s.chats.setEffort(name, msg.Effort) })
+		case "set_ultracode":
+			on := msg.On
+			queue(func() error { return s.chats.setUltracode(name, on) })
 		}
 	}
 }

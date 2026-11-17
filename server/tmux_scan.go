@@ -107,7 +107,7 @@ type claudeProc struct {
 
 func (s *Server) claudeProc(pid int) (claudeProc, bool) {
 	var c claudeProc
-	data, err := os.ReadFile(filepath.Join(s.cfg.ClaudeDir, "sessions", strconv.Itoa(pid)+".json"))
+	data, err := os.ReadFile(filepath.Join(s.claudeDir(), "sessions", strconv.Itoa(pid)+".json"))
 	if err != nil || json.Unmarshal(data, &c) != nil {
 		return c, false
 	}
@@ -149,6 +149,9 @@ type scanInfo struct {
 	Effort     string
 	Mode       string
 	SettingsAt int64
+
+	retrying bool // codex：这一轮出错停了，正替它自动续接（auto_retry.go 的 codexRetry），「出错了」先不通知
+	resumed  bool // codex：替它续接的那一轮做完了。两遍扫之间就做完的，上一遍记的还是「出错了」，也照样报「做完了」
 }
 
 // scanAgents：给没挂 hooks 的 tmux 会话认 CLI，认出了会话的记进 statusStore（之后 sync 会把状态填回列表）。
@@ -162,6 +165,10 @@ func (s *Server) scanAgents(list []TmuxSession) {
 		a, known := s.status.get(t.Name)
 		if known && !a.Scanned {
 			continue // hooks 报着的
+		}
+		if t.Via == viaOrcaChat {
+			s.scanOrcaChat(t, a, known) // Orca 的对话（orca_chat.go）：t.pid 就是 claude 本身，没在跑是 0
+			continue
 		}
 		agent, pid := "", 0
 		if t.Name != rcSession && !t.dead && t.pid > 0 {
@@ -179,7 +186,7 @@ func (s *Server) scanAgents(list []TmuxSession) {
 		case agentCodex:
 			// 还没说过话的 codex 没有会话文件，也照样记下来：它是个能发消息的网页对话
 			p := s.probeCodex(pid, t, a, claimed)
-			s.status.scanned(t.Name, p.scanInfo, p.Title)
+			s.codexScanned(t.Name, &p)
 			t.Doing, t.Health = p.Doing, p.Health
 			continue
 		case agentGrok:
@@ -254,6 +261,9 @@ func (s *Server) rescan(name string) {
 		return
 	}
 	if c, ok := s.claudeProc(a.Pid); ok {
+		if o, ok := s.orca.chat(name); ok {
+			orcaBackground(o, &c)
+		}
 		s.adoptClaude(name, a, true, c)
 	}
 }
@@ -266,6 +276,14 @@ func (s *Server) rescanCodex(name string, a agentState) {
 	title, _ := s.paneTitle(name)
 	t := &TmuxSession{Name: name, paneTitle: title}
 	p := s.probeCodex(a.Pid, t, a, map[string]bool{})
+	s.codexScanned(name, &p)
+}
+
+// codexScanned：扫到的 codex 记进状态之前先过一遍自动续接（出错停了的排上重试，见 auto_retry.go 的 codexRetry）
+func (s *Server) codexScanned(name string, p *agentProbe) {
+	if s.chats != nil {
+		p.retrying = s.chats.codexRetry(name, p)
+	}
 	s.status.scanned(name, p.scanInfo, p.Title)
 }
 
@@ -329,7 +347,7 @@ func (st *statusStore) scanned(name string, c scanInfo, title string) {
 		a.Activity = ""
 		a.Detail = c.Detail
 		st.setLocked(a, "error")
-		if prev != "error" && !watched && !fresh {
+		if prev != "error" && !watched && !fresh && !c.retrying {
 			notice = &Notice{Kind: "error", Title: who + " 出错了"}
 		}
 	default:
@@ -347,7 +365,12 @@ func (st *statusStore) scanned(name string, c scanInfo, title string) {
 			}
 		case "error": // 出错那一轮之后又正常了（重开了一轮、已经做完）
 			a.Detail = c.Detail
-			st.setLocked(a, "idle")
+			if c.resumed && !watched && !fresh {
+				st.setLocked(a, "done")
+				notice = &Notice{Kind: "done", Title: who + " 做完了"}
+			} else {
+				st.setLocked(a, "idle")
+			}
 		}
 	}
 	if notice != nil {

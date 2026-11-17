@@ -22,7 +22,8 @@ import (
 const catalogTTL = 10 * time.Minute
 
 type catalogCache struct {
-	mu    sync.Mutex             // 同时只起一个进程去问
+	fetch sync.Mutex             // 同时只起一个进程去问（一问好几秒）
+	mu    sync.Mutex             // 只管 items，读写那一下拿着：问着的时候照样能读缓存
 	items map[string]catalogItem // key：项目目录
 }
 
@@ -32,30 +33,34 @@ type catalogItem struct {
 }
 
 func (s *Server) catalog(cwd string) (json.RawMessage, error) {
-	s.catalogs.mu.Lock()
-	defer s.catalogs.mu.Unlock()
-	key := cwd
-	if it, ok := s.catalogs.items[key]; ok && time.Since(it.at) < catalogTTL {
-		return s.withUserModel(it.raw), nil
+	if raw := s.cachedCatalog(cwd); raw != nil {
+		return raw, nil
+	}
+	s.catalogs.fetch.Lock()
+	defer s.catalogs.fetch.Unlock()
+	if raw := s.cachedCatalog(cwd); raw != nil { // 等的时候前一个刚问到
+		return raw, nil
 	}
 	raw, err := s.fetchCatalog(cwd)
 	if err != nil {
 		return nil, err
 	}
-	s.catalogs.items[key] = catalogItem{at: time.Now(), raw: raw}
+	s.catalogs.mu.Lock()
+	s.catalogs.items[cwd] = catalogItem{at: time.Now(), raw: raw}
+	s.catalogs.mu.Unlock()
 	return s.withUserModel(raw), nil
 }
 
-// cachedCatalog：缓存里有就给，没有返回 nil（不起进程）
+// cachedCatalog：缓存里有就给，没有返回 nil（不起进程）。不等「正在问」的那把锁 —— 以前是抢不到就当没有，
+// 几个对话页一起跟着的时候时有时无，页面上的模型名在别名和全名之间来回跳，状态每一拍都重推一遍
 func (s *Server) cachedCatalog(cwd string) json.RawMessage {
-	if !s.catalogs.mu.TryLock() {
-		return nil // 正有人在问，别等
+	s.catalogs.mu.Lock()
+	it, ok := s.catalogs.items[cwd]
+	s.catalogs.mu.Unlock()
+	if !ok || time.Since(it.at) >= catalogTTL {
+		return nil
 	}
-	defer s.catalogs.mu.Unlock()
-	if it, ok := s.catalogs.items[cwd]; ok && time.Since(it.at) < catalogTTL {
-		return s.withUserModel(it.raw)
-	}
-	return nil
+	return s.withUserModel(it.raw)
 }
 
 func (s *Server) fetchCatalog(cwd string) (json.RawMessage, error) {

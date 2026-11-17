@@ -64,6 +64,27 @@ export function usePins(scrollRef: RefObject<HTMLElement | null>, onJump?: () =>
 
 type Fit = { fold: number; tail: number; cap: number; radius: string }
 
+// 选字：没停住时副本和消息的头两行重合、盖在上面，选中的底色画在底下的字上被它挡住，看着就像头两行选不了、复制不了。
+// 选区碰到哪条消息就给它标上 data-selecting，CSS 把没停住的那份副本藏起来（两份重合着，藏了看不出来）。
+// 整个页面只挂一个监听，有消息吸顶时才挂
+let selecting: Element[] = []
+let watchers = 0
+function markSelection() {
+  const sel = document.getSelection()
+  const range = sel && sel.rangeCount > 0 && !sel.isCollapsed ? sel.getRangeAt(0) : null
+  if (!range && !selecting.length) return
+  const next = range ? [...document.querySelectorAll('.rc-pin')].filter((p) => range.intersectsNode(p)) : []
+  for (const p of selecting) if (!next.includes(p)) p.removeAttribute('data-selecting')
+  for (const p of next) p.setAttribute('data-selecting', '')
+  selecting = next
+}
+function watchSelection() {
+  if (watchers++ === 0) document.addEventListener('selectionchange', markSelection)
+  return () => {
+    if (--watchers === 0) document.removeEventListener('selectionchange', markSelection)
+  }
+}
+
 // className 是气泡的样子，副本也用它，两份才对得上
 export function Pin({ as = 'div', className, enter, children }: { as?: 'div' | 'code'; className: string; enter?: string; children: ReactNode }) {
   const pins = useContext(PinContext)
@@ -134,6 +155,7 @@ function Pinned({ pins, as, className, enter, children }: { pins: Pins; as: 'div
       offPin()
     }
   }, [pins])
+  useEffect(watchSelection, [])
 
   return (
     <div

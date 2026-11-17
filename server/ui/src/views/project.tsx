@@ -19,6 +19,7 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { AgentBadge } from '@/components/agent-badge'
 import { NotFound } from '@/components/not-found'
 import { Glide } from '@/components/glide'
+import { GitBar } from '@/components/git-status'
 import { PageHeader } from '@/components/page-header'
 import { StartComposer } from '@/components/start-composer'
 import { StatusDot, statusLabel } from '@/components/state-dot'
@@ -149,6 +150,8 @@ export function ProjectView({ project }: { project: string }) {
       ) : (
         <div className="min-h-0 flex-1 overflow-y-auto">
           <div className="mx-auto max-w-3xl p-4 md:p-8">
+            {/* 代码在机器之间靠 git 走：这台上的这份和远端差多少 */}
+            {p?.exists && <GitBar project={project} className="mb-5" />}
             <div className="relative isolate mb-5 inline-flex rounded-xl bg-muted p-1">
               {/* 选中的那格底下垫的底，换一格时滑过去 */}
               <Glide selector='[aria-pressed="true"]' className="bg-background shadow-xs" />

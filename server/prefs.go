@@ -20,6 +20,8 @@ type ChatChoice struct {
 	Model  string `json:"model,omitempty"`
 	Effort string `json:"effort,omitempty"`
 	Mode   string `json:"mode,omitempty"`
+	// 只有 claude 有，只记在「上次用的」里（设置页里没有这一项）：新对话的输入框里开过，下次还是开着
+	Ultracode bool `json:"ultracode,omitempty"`
 }
 
 const effortByModel = "model"
@@ -33,6 +35,9 @@ func (c ChatChoice) validate(agent string, defaults bool) error {
 	}
 	if c.Mode != "" && !validMode(agent, c.Mode) {
 		return fmt.Errorf("不认识的权限模式 %q", c.Mode)
+	}
+	if c.Ultracode && (agent != agentClaude || defaults) {
+		return fmt.Errorf("ultracode 只有 claude 有，也只记上次用的")
 	}
 	return nil
 }

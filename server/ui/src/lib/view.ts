@@ -26,6 +26,9 @@ let state: ViewPrefs = (() => {
 })()
 const subs = new Set<() => void>()
 
+// 不在组件里的（后台预取）直接读
+export const getView = () => state
+
 export function setView(patch: Partial<ViewPrefs>) {
   state = { ...state, ...patch }
   try {

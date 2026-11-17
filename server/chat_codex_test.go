@@ -512,12 +512,12 @@ func TestCodexSubmitRealTmux(t *testing.T) {
 		}
 		return false
 	}
-	must(t, s.chats.interrupt("cx-chat"))
+	interruptT(t, s, "cx-chat")
 	if sawEsc() {
 		t.Fatal("闲着不该按 Esc")
 	}
 	s.status.update("cx-chat", false, func(a *agentState) { a.Status = "running" })
-	must(t, s.chats.interrupt("cx-chat"))
+	interruptT(t, s, "cx-chat")
 	if !sawEsc() {
 		t.Fatal("在跑的时候中断要按 Esc")
 	}

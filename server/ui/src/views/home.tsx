@@ -8,7 +8,8 @@ import { useSidebar } from '@/components/ui/sidebar'
 import { Skeleton } from '@/components/ui/skeleton'
 import { AgentBadge } from '@/components/agent-badge'
 import { HealthMark, healthSummary } from '@/components/agent-health'
-import { useOtherChats } from '@/components/machines'
+import { useChatGroups } from '@/components/machines'
+import { AsleepMark, chatStatus } from '@/components/asleep-mark'
 import { PageHeader } from '@/components/page-header'
 import { ActivityDot, StatusDot, statusLabel } from '@/components/state-dot'
 import { useData } from '@/hooks/use-data'
@@ -27,7 +28,6 @@ import { href, hrefOn, termName } from '@/lib/route'
 
 export function HomeView() {
   const { projects, tmux, loaded, agents, name, showHidden, setShowHidden } = useData()
-  const elsewhere = useOtherChats()
   const { isMobile, state } = useSidebar()
   const sidebarShown = !isMobile && state === 'expanded'
   // 隐藏了的项目不出现在「最近会话」里，项目卡片收在最后、点开才摆出来
@@ -36,6 +36,7 @@ export function HomeView() {
   const recent = useRecentSessions(shown, loaded)
   // 和侧栏一个顺序：等你处理的、在跑的、做完的、空闲的（lib/chat-order.ts）
   const chats = useChatOrder(tmux.filter(isAgent))
+  const groups = useChatGroups(chats)
   const terms = tmux.filter((t) => !isAgent(t))
 
   return (
@@ -52,12 +53,12 @@ export function HomeView() {
       </PageHeader>
       <div className="min-h-0 flex-1 overflow-y-auto">
         <div className="mx-auto max-w-5xl space-y-10 p-4 md:p-8">
-          {chats.length > 0 && <ChatSection title="对话" chats={chats} />}
-
-          {/* 别的机器上在跑的对话（见 components/machines.tsx）：点了换到那台机器上去 */}
-          {elsewhere.map(({ machine, chats }) => (
-            <ChatSection key={machine.host} title={`对话 · ${machine.name}`} chats={chats} host={machine.host} />
-          ))}
+          {/* 一台机器一组，和侧栏一样节点在上、主机在下（components/machines.tsx）；别的机器上的点了换到那台去 */}
+          {groups
+            .filter((g) => g.chats.length > 0)
+            .map((g) => (
+              <ChatSection key={g.key} title={g.title} chats={g.chats} host={g.host} />
+            ))}
 
           {recent === undefined && (
             <Section title="最近会话" list>
@@ -151,10 +152,19 @@ function TmuxCard({ t, host }: { t: TmuxSession; host?: string }) {
   const [menu, setMenu] = useState(false)
   useHoldOrder(agent && menu)
   const to = host === undefined ? href : hrefOn(host)
-  const quiet = t.status !== 'running' && quietFor(t.lastActive)
+  // 对话多久没用了按 used 算（lastActive 带着输出，claude 的状态栏一直在刷新）；停着没人用的写上什么时候自动归档（../../../chat_archive.go）
+  const quiet = t.status !== 'running' && quietFor(agent ? (t.used ?? t.lastActive) : t.lastActive)
+  // 休眠（../../../chat_sleep.go）比归档早到，先写它；睡着了的名称后面挂一弯月亮
   const line = agent
-    ? [t.doing, t.path.split('/').filter(Boolean).pop(), quiet]
+    ? [
+        t.doing,
+        t.path.split('/').filter(Boolean).pop(),
+        quiet,
+        t.sleepAt && `${timeUntil(t.sleepAt)}休眠`,
+        t.archiveAt && `${timeUntil(t.archiveAt)}自动归档`,
+      ]
     : [t.command, timeAgo(t.lastActive ?? 0), t.expiresAt && `${timeUntil(t.expiresAt)}自动关闭`, t.path]
+  const status = t.status && chatStatus(t.status, t.asleep)
   const health = healthSummary(t.health)
   return (
     <Card size="sm" className="relative transition-colors duration-200 hover:bg-muted/50 hover:duration-75">
@@ -168,11 +178,12 @@ function TmuxCard({ t, host }: { t: TmuxSession; host?: string }) {
           </a>
           <AgentBadge agent={t.agent} />
           <HealthMark health={t.health} className="relative z-10" />
+          {!!t.asleep && <AsleepMark className="relative z-10" />}
         </CardTitle>
         <CardDescription className="min-w-0 truncate">
-          {t.status && (
+          {status && (
             <>
-              <span className={cn(statusText[t.status] && 'font-medium', statusText[t.status])}>{statusLabel[t.status]}</span> ·{' '}
+              <span className={cn(status.className && 'font-medium', status.className)}>{status.label}</span> ·{' '}
             </>
           )}
           {line.filter(Boolean).join(' · ')}

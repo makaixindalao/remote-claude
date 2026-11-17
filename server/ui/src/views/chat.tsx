@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { ArchiveIcon, ArrowDownIcon, EllipsisVerticalIcon, Loader2Icon, PencilIcon, SquareIcon, SquareTerminalIcon, Trash2Icon, TriangleAlertIcon, Undo2Icon, XIcon } from 'lucide-react'
+import { ArchiveIcon, ArrowDownIcon, EllipsisVerticalIcon, Loader2Icon, MoonIcon, PencilIcon, SquareIcon, SquareTerminalIcon, Trash2Icon, TriangleAlertIcon, Undo2Icon, XIcon } from 'lucide-react'
 import { toast } from 'sonner'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { AutoRetry } from '@/components/auto-retry'
@@ -17,7 +17,9 @@ import { TerminalDialogCard } from '@/components/terminal-dialog'
 import { QueuedMessages } from '@/components/queued'
 import { RewindCard, RewindContext, RewindListCard, RewindPicker, type RewindActions } from '@/components/rewind'
 import { Spark } from '@/components/spark'
-import { StatusDot, statusLabel, useBeat } from '@/components/state-dot'
+import { StartComposer } from '@/components/start-composer'
+import { StatusDot, useBeat } from '@/components/state-dot'
+import { AsleepMark, chatStatus } from '@/components/asleep-mark'
 import { StreamText } from '@/components/stream-text'
 import { AgentsPanel } from '@/components/subagents'
 import { SidePanel, useSidePanelOpen } from '@/components/side-panel'
@@ -31,7 +33,7 @@ import { agentLabel, agentOf, defaultMode } from '@/lib/agents'
 import type { Entry } from '@/lib/api'
 import { splitAttachments } from '@/lib/attachments'
 import { modelName } from '@/lib/models'
-import { agentColor, statusText } from '@/lib/palette'
+import { agentColor } from '@/lib/palette'
 import { SubagentSource } from '@/lib/subagent-source'
 import { rememberSettings, type Settings } from '@/lib/prefs'
 import { rewindTargets } from '@/lib/rewind'
@@ -96,6 +98,8 @@ export function ChatView({ id }: { id: string }) {
 
   // 快照只带了最后一页，往上翻到顶再要更早的
   const older = useLoadOlder(scrollRef, info && chat.start, chat.more, chat.loadOlder)
+  // 这一轮太长、引出它的那句话单独带来的（chat.lead）：按钮摆在那句话下面，不在最上面。记住它，免得每次渲染都让记录重画
+  const gap = useMemo(() => <LoadOlder more={chat.more} loading={older.loading} between onLoad={older.trigger} />, [chat.more, older.loading, older.trigger])
 
   const onScroll = () => {
     const el = scrollRef.current
@@ -122,6 +126,11 @@ export function ChatView({ id }: { id: string }) {
   }
 
   const running = info?.state === 'running'
+  // Orca 自己的对话（../../orca_chat.go）：底下没有终端，切终端、回退、立即发送都没有；要你回答的问题在 Orca 里弹
+  const orcaChat = info?.via === 'orca-chat'
+  const where = orcaChat ? 'Orca 里' : '终端里'
+  // 有排着的消息（终端收下了、Claude 还没看到）：点中断会把它们马上发出去（和 TUI 的 Esc 一样）
+  const queued = running && chat.queue.some((q) => q.state === 'queued')
   // 等你回答，但网页上没有卡片：TUI 自己弹了框（终端页开着时来的请求、rcweb 重启前挂着的、/model 这类选择列表），得去终端里处理。
   // 网页上有卡片时 TUI 可能也同时弹着同一个框，在这里答了它那边也就关了，不用提
   // 终端里那个框认得出来（选择列表）的话直接显示成卡片，在这里就能选；认不出来的才提示去终端
@@ -129,13 +138,16 @@ export function ChatView({ id }: { id: string }) {
   // 还没连上时摆的是浏览器里缓存的上次的样子，终端里现在有没有框、认不认得出来都还不知道，先不下结论。
   // 连着成立一会儿才说：请求刚来时 claude 先报「等你回答」、卡片随后才到，中间那一下不算
   const inTerminal = useSteady(conn === 'open' && pending.length === 0 && !dialog && (info?.status === 'waiting' || !!info?.dialog), 600)
+  // 先摆着缓存（lib/chat-cache.ts，后台一直在预取，一般就是最新的），连上服务器要的那一下不标：
+  // 节点上的对话经主机转，要一秒上下，标出来每切一次都闪一下。过了这么久还没连上才说
+  const syncing = useSteady(conn === 'connecting', 1500)
 
   // 回退（components/rewind.tsx）：消息下面的「回退」、页头的「回退」/ 连按两下 Esc 打开的面板，都是请服务器在终端里
   // 选中那条，终端里的确认框作为 dialog（kind=rewind）推过来。只有 claude 有；在跑、在等你处理别的时候不行
   const targets = useMemo(() => (agent === 'claude' ? rewindTargets(entries, chat.start) : []), [agent, entries, chat.start])
   const [picking, setPicking] = useState(false)
   const [finding, setFinding] = useState<number>() // 点了哪条、服务器正在终端里找
-  const canRewind = agent === 'claude' && conn === 'open' && !running && pending.length === 0 && !dialog && !inTerminal
+  const canRewind = agent === 'claude' && !orcaChat && conn === 'open' && !running && pending.length === 0 && !dialog && !inTerminal
   const startRewind = (ei: number) => {
     if (canRewind && finding === undefined && chat.rewind(ei)) setFinding(ei)
   }
@@ -177,14 +189,16 @@ export function ChatView({ id }: { id: string }) {
     document.addEventListener('keydown', onKey)
     return () => document.removeEventListener('keydown', onKey)
   }, [canRewind, picking])
-  // 恢复了对话：那条消息放回输入框（终端输入框里的服务器已经清掉了）。附件没法原样放回去
+  // 恢复了对话 / 还没回复就打断了（和 TUI 一样，那条从对话里拿掉）：那条消息放回输入框（终端输入框里的服务器已经清掉了）。
+  // 附件没法原样放回去
   const [fill, setFill] = useState<{ text: string; seq: number }>()
   useEffect(() => {
     const r = chat.rewound
     if (!r) return
     const att = splitAttachments(r.text)
     setFill({ text: att ? att.text : r.text, seq: r.seq })
-    toast.info(att?.files.length ? '回退好了，那条消息放回了输入框；附件没跟着回来，要的话重新加上' : '回退好了，那条消息放回了输入框，改一改可以再发')
+    const what = r.interrupted ? 'Claude 还没开始回复就打断了，那条消息撤回来放进了输入框' : '回退好了，那条消息放回了输入框'
+    toast.info(att?.files.length ? `${what}；附件没跟着回来，要的话重新加上` : `${what}，改一改可以再发`)
   }, [chat.rewound?.seq])
 
   // 结束：关掉 tmux 里的 claude，会话记录还在；archive 再把记录归档，delete 再把记录挪进回收站
@@ -197,16 +211,22 @@ export function ChatView({ id }: { id: string }) {
     () => [
       { name: 'exit', description: `结束这个对话（关掉 tmux 里的 ${who}，会话记录还在）`, run: () => close().then((ok) => ok && navigate(href.home())) },
       { name: 'resume', description: '打开这个项目的会话列表', run: () => info && navigate(href.project(info.project)) },
-      { name: 'terminal', description: '切到网页终端（同一个 TUI，所有交互命令都能用）', run: toTerminal },
+      ...(orcaChat ? [] : [{ name: 'terminal', description: '切到网页终端（同一个 TUI，所有交互命令都能用）', run: toTerminal }]),
     ],
     [info],
   )
 
-  const settings: Settings = { model: info?.model || 'default', effort: info?.effort ?? '', mode: info?.permissionMode ?? defaultMode[agent] }
+  const settings: Settings = {
+    model: info?.model || 'default',
+    effort: info?.effort ?? '',
+    mode: info?.permissionMode ?? defaultMode[agent],
+    ultracode: !!info?.ultracode,
+  }
   function onSettings(next: Settings) {
     if (next.model !== settings.model) chat.setModel(next.model)
     if (next.mode !== settings.mode) chat.setMode(next.mode)
     if (next.effort && next.effort !== settings.effort) chat.setEffort(next.effort)
+    if (!!next.ultracode !== settings.ultracode) chat.setUltracode(!!next.ultracode)
     rememberSettings(next, agent)
   }
   // 页头写实际回复的模型（被降级时和选的不一样），还没回过就写 CLI 解析成的全名
@@ -220,8 +240,9 @@ export function ChatView({ id }: { id: string }) {
           title="这个对话已经结束了"
           actions={
             info?.sessionId && info.project ? (
-              <Button asChild>
-                <a href={href.session(info.project, info.sessionId)}>打开会话记录，接着说</a>
+              // 接着说用底下的输入框；这里只是去看完整的记录
+              <Button variant="outline" asChild>
+                <a href={href.session(info.project, info.sessionId)}>打开会话记录</a>
               </Button>
             ) : (
               <Button asChild>
@@ -230,8 +251,20 @@ export function ChatView({ id }: { id: string }) {
             )
           }
         >
-          tmux 里的 {who} 已经退出了（/exit、结束对话，或者机器重启过）。会话记录还在，打开它就能接着说。
+          {info?.project
+            ? `tmux 里的 ${who} 已经退出了（/exit、结束对话，或者机器重启过）。会话记录还在：在下面接着说（快捷命令也行），会重新起一个 ${who} 续上它。`
+            : `tmux 里的 ${who} 已经退出了（/exit、结束对话，或者机器重启过）。会话记录还在，打开它就能接着说。`}
         </NotFound>
+        {/* 和会话记录页底下的是同一个：续上以后多半还是同一个 tmux 名（地址不变），这一页自己重连 */}
+        {info?.project && (
+          <StartComposer
+            project={info.project}
+            sessionId={info.sessionId || undefined}
+            agent={agent}
+            placeholder={info.sessionId ? '接着这个会话说（/ 看命令）' : '在这个项目里开个新对话（/ 看命令）'}
+            onStarted={(c) => (c.id === id ? chat.revive() : navigate(href.chat(c.id)))}
+          />
+        )}
       </>
     )
   }
@@ -245,11 +278,11 @@ export function ChatView({ id }: { id: string }) {
       : dialog?.kind === 'rewind'
         ? '回退：选恢复对话、恢复代码，还是压缩'
         : inTerminal || dialog
-        ? `${who} 在终端里等你处理`
+        ? `${who} 在${where}等你处理`
         : conn === 'retrying'
         ? '连接断了，正在重连'
         : info?.status === 'error' && info.retry
-        ? `${who} 回复到一半连接断了，会自动重试`
+        ? `${info.retry.what ?? '连接断了'}，${who} 这一轮停了，会自动重试`
         : result?.ok
           ? `${who} 这一轮做完了`
           : ''
@@ -264,30 +297,38 @@ export function ChatView({ id }: { id: string }) {
       >
         {info && (
           <>
-            <Badge variant="outline" className={cn('hidden gap-1 @2xl/header:inline-flex', statusText[info.status])}>
+            <Badge variant="outline" className={cn('hidden gap-1 @2xl/header:inline-flex', chatStatus(info.status, info.asleep).className)}>
               <StatusDot status={info.status} agent={agent} />
-              {statusLabel[info.status]}
+              {chatStatus(info.status, info.asleep).label}
+              {!!info.asleep && <AsleepMark />}
             </Badge>
-            {/* 先摆的是浏览器里缓存的上次的样子，连上服务器之前标一下 */}
-            {conn === 'connecting' && (
+            {/* 先摆的是浏览器里缓存的上次的样子，迟迟连不上服务器时标一下 */}
+            {syncing && (
               <span className="flex items-center gap-1 text-xs text-muted-foreground" role="status">
                 <Loader2Icon className="size-3 animate-spin" />
                 <span className="hidden @2xl/header:inline">同步中</span>
               </span>
             )}
             {/* 手机上放不下徽标，至少留个点 */}
-            <span className="@2xl/header:hidden" role="img" aria-label={statusLabel[info.status]}>
+            <span className="@2xl/header:hidden" role="img" aria-label={chatStatus(info.status, info.asleep).label}>
               <StatusDot status={info.status} agent={agent} />
             </span>
           </>
         )}
         {running ? (
-          <Button variant="outline" size="sm" onClick={chat.interrupt} aria-keyshortcuts="Escape" title="中断（Esc）">
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={chat.interrupt}
+            aria-keyshortcuts="Escape"
+            title={queued ? '中断（Esc）：这一轮停下，排着的消息马上发出去' : '中断（Esc）'}
+          >
             <SquareIcon /> 中断
           </Button>
         ) : (
           agent === 'claude' &&
-          info && (
+          info &&
+          !orcaChat && (
             // 没在跑的时候同一个位置是「回退」：终端里的 Esc Esc
             <Button
               variant="outline"
@@ -304,9 +345,11 @@ export function ChatView({ id }: { id: string }) {
           )
         )}
         {/* 分栏里窄的那一栏先让出这个：右边「⋮」里也有 */}
-        <Button variant="outline" size="sm" onClick={toTerminal} aria-label="切到终端" title="切到网页终端：同一个 TUI" className={cn(pane.compact && 'hidden @md/header:inline-flex')}>
-          <SquareTerminalIcon /> <span className="hidden @2xl/header:inline">终端</span>
-        </Button>
+        {!orcaChat && (
+          <Button variant="outline" size="sm" onClick={toTerminal} aria-label="切到终端" title="切到网页终端：同一个 TUI" className={cn(pane.compact && 'hidden @md/header:inline-flex')}>
+            <SquareTerminalIcon /> <span className="hidden @2xl/header:inline">终端</span>
+          </Button>
+        )}
         <ViewToggles />
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
@@ -325,9 +368,11 @@ export function ChatView({ id }: { id: string }) {
                 <a href={href.session(info.project, info.sessionId, agent)}>查看会话记录</a>
               </DropdownMenuItem>
             )}
-            <DropdownMenuItem onClick={toTerminal}>
-              <SquareTerminalIcon /> 切到终端
-            </DropdownMenuItem>
+            {!orcaChat && (
+              <DropdownMenuItem onClick={toTerminal}>
+                <SquareTerminalIcon /> 切到终端
+              </DropdownMenuItem>
+            )}
             <DropdownMenuItem onClick={() => close().then((ok) => ok && navigate(href.home()))}>
               <XIcon /> 结束对话
             </DropdownMenuItem>
@@ -351,7 +396,7 @@ export function ChatView({ id }: { id: string }) {
             <div ref={scrollRef} onScroll={onScroll} className="h-full overflow-y-auto">
               <div ref={contentRef} className="mx-auto flex max-w-3xl flex-col gap-3 px-4 py-6">
                 {conn === 'connecting' && !info && <p className="text-center text-sm text-muted-foreground">连接中…</p>}
-                <LoadOlder more={chat.more} loading={older.loading} onLoad={older.trigger} />
+                {!chat.lead && <LoadOlder more={chat.more} loading={older.loading} onLoad={older.trigger} />}
                 {info && entries.length === 0 && (
                   <div className="py-16 text-center text-sm text-muted-foreground">
                     <p>在 {info.cwd} 里</p>
@@ -365,6 +410,8 @@ export function ChatView({ id }: { id: string }) {
                       <Transcript
                         entries={entries}
                         offset={chat.start}
+                        lead={chat.lead}
+                        gap={gap}
                         tools={chat.tools}
                         cwd={info?.cwd}
                         live={running}
@@ -383,7 +430,7 @@ export function ChatView({ id }: { id: string }) {
                   </div>
                 )}
                 {running && pending.length === 0 && !inTerminal && !dialog && <Activity activity={activityOf(info?.activity, entries)} since={turnStart(entries)} color={agentColor[agent]} />}
-                <QueuedMessages items={chat.queue} />
+                <QueuedMessages items={chat.queue} onSendNow={agent === 'claude' && !orcaChat && running ? chat.sendNow : undefined} />
                 {result?.ok && !running && (
                   <p className="text-xs text-muted-foreground">
                     完成 · {(result.durationMs / 1000).toFixed(1)}s{result.cost > 0 && ` · $${result.cost.toFixed(4)}`}
@@ -427,11 +474,26 @@ export function ChatView({ id }: { id: string }) {
           {inTerminal && (
             <div className="flex shrink-0 animate-in flex-wrap items-center justify-center gap-x-3 gap-y-1.5 border-t bg-amber-500/10 px-4 py-3 text-sm text-amber-800 duration-300 fade-in-0 dark:text-amber-200">
               <span className="min-w-0 text-center">
-                {who} 在终端里等你处理{info?.detail ? `：${info.detail}` : '（权限确认、提问或者选择列表）'}
+                {who} 在{where}等你处理{info?.detail ? `：${info.detail}` : '（权限确认、提问或者选择列表）'}
               </span>
-              <Button size="sm" variant="outline" className="shrink-0 bg-background" onClick={toTerminal}>
-                <SquareTerminalIcon /> 去终端处理
-              </Button>
+              {!orcaChat && (
+                <Button size="sm" variant="outline" className="shrink-0 bg-background" onClick={toTerminal}>
+                  <SquareTerminalIcon /> 去终端处理
+                </Button>
+              )}
+            </div>
+          )}
+
+          {/* 休眠着（../../../chat_sleep.go）：记录照样能看，发一句话就按原样接上；接的那几秒换成转圈 */}
+          {conn === 'open' && (info?.asleep || info?.waking) && (
+            <div
+              role="status"
+              className="flex shrink-0 animate-in items-center justify-center gap-2 border-t bg-(--rc-asleep)/8 px-4 py-2.5 text-sm text-(--rc-asleep) duration-300 fade-in-0"
+            >
+              {info.waking ? <Loader2Icon className="size-4 shrink-0 animate-spin" /> : <MoonIcon className="size-4 shrink-0" />}
+              <span className="min-w-0 text-center">
+                {info.waking ? `正在唤醒 ${who}，接回原来的会话，几秒钟就好` : `停了太久没人用，${who} 先休眠了，省下内存。发一句话就自动接上，要几秒钟`}
+              </span>
             </div>
           )}
 
@@ -484,12 +546,15 @@ export function ChatView({ id }: { id: string }) {
             live={info && { resolved: info.resolvedModel, actual: info.actualModel }}
             webCommands={webCommands}
             // 有请求等你处理时先别让发消息：桌面上输入框有焦点，一按回车就误发了（TUI 里这时也打不了字）
-            disabled={conn !== 'open' || pending.length > 0 || inTerminal || !!dialog}
+            // 还没连上不拦着：发的话（快捷命令也是）等连上了再发出去（hooks/use-chat.ts 的 sendText）
+            disabled={pending.length > 0 || inTerminal || !!dialog}
             // 运行中不另写提示：输入框照常能发（claude 先排队，codex 当场插进这一轮），占位字留给 Claude 的建议
-            placeholder={pending.length > 0 || dialog ? '先处理上面的请求' : inTerminal ? '先到终端里处理掉那个对话框' : undefined}
+            placeholder={pending.length > 0 || dialog ? '先处理上面的请求' : inTerminal ? (orcaChat ? '先到 Orca 里回答它' : '先到终端里处理掉那个对话框') : undefined}
             running={running}
             onSend={chat.sendText}
             onInterrupt={chat.interrupt}
+            onSendNow={agent === 'claude' && !orcaChat ? chat.sendNow : undefined}
+            queued={queued}
             suggestion={chat.suggestion}
             history={history}
             draftKey={`chat:${id}`}

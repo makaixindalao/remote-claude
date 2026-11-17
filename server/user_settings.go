@@ -15,7 +15,7 @@ import (
 // 网页对话里切一下只该影响这个对话，所以切完把那一项改回原样（keepUserSetting）。
 // 只动那一个键，别的键和顺序、缩进都不变：claude 自己也在读写这个文件，用户也可能手改过。
 
-func (s *Server) userSettingsPath() string { return filepath.Join(s.cfg.ClaudeDir, "settings.json") }
+func (s *Server) userSettingsPath() string { return filepath.Join(s.claudeDir(), "settings.json") }
 
 // /model 写 model，/effort 写 modelSettings.<模型>.effortLevel；两个一起记、一起改回去：
 // TUI 写文件时是把它内存里的整份设置写下去，刚改回去的那一项可能又被它上一次的值盖掉
