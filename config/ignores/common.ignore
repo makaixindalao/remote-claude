@@ -29,3 +29,10 @@ build/
 .claude/work-runs/
 .claude/argue-runs/
 .claude/plan-runs/
+
+# worktree 是各台机器自己的：checkout（.claude/worktrees/ 里 Claude 子代理开的，一个就能十几 GB）
+# 和 .git/worktrees/ 里的登记要一起忽略。只同步登记、不同步 checkout 的话，另一边的 git 会把它当失效的清掉，
+# 这个删除同步回来就弄坏了这边正在用的 worktree；两边各删各的，还会留下删不掉的目录
+# （2026-11-13 demo-apis 因此攒了 778 条冲突，同步量 70 GB，加上这两条后剩 20 GB）
+.claude/worktrees/
+.git/worktrees/
