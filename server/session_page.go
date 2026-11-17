@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -32,11 +33,32 @@ type page struct {
 	Start   int     `json:"start"` // 这一页第一条在整个会话里的下标
 	Total   int     `json:"total"`
 	More    bool    `json:"more"` // 前面还有能加载的
+	// 这一页从一段的中间开始（一轮回复太长，引出它的那句话在更早的页里）：单独带上那句，
+	// 页面把它摆在最上面，照样吸顶（ui/src/components/pin.tsx），不然往下看时顶上什么都没有
+	Lead *Lead `json:"lead,omitempty"`
+}
+
+type Lead struct {
+	Index int   `json:"index"` // 在整个会话里的下标
+	Entry Entry `json:"entry"`
 }
 
 // pageOf 取下标 before 之前的一页（before <= 0 表示取到最后），最多 limit 条。
 // all[0] 在整个会话里是第 base 条，下标都按整个会话算
 func pageOf(all []Entry, base, before, limit int) page {
+	p := pageAt(all, base, before, limit)
+	if start := p.Start - base; start > 0 && !saysSomething(all[start]) {
+		for i := start - 1; i >= 0; i-- {
+			if saysSomething(all[i]) {
+				p.Lead = &Lead{Index: base + i, Entry: liteEntries(all[i : i+1])[0]}
+				break
+			}
+		}
+	}
+	return p
+}
+
+func pageAt(all []Entry, base, before, limit int) page {
 	end := len(all)
 	if before > 0 {
 		end = min(end, max(0, before-base))
@@ -80,6 +102,56 @@ func isPrompt(e Entry) bool {
 		}
 	}
 	return false
+}
+
+// saysSomething：页面上画成「你说的话」（气泡、斜杠命令）、会开一段并吸顶的那种用户消息，和 ui/src/components/transcript.tsx 的
+// userRow 对齐：带附件的、斜杠命令、! 命令、打的字都算；打断的提示、整条都是标签的（system-reminder、命令输出、后台任务通知）不算
+func saysSomething(e Entry) bool {
+	if e.Role != "user" {
+		return false
+	}
+	for _, b := range e.Blocks {
+		if b.T != "text" {
+			continue
+		}
+		if attachmentsRe.MatchString(b.Text) {
+			return true
+		}
+		t := strings.TrimSpace(b.Text)
+		if t == "" || strings.HasPrefix(t, "[Request interrupted by user") {
+			continue
+		}
+		if strings.Contains(t, "<command-name>") || strings.Contains(t, "<bash-input>") || !onlyTags(t) {
+			return true
+		}
+	}
+	return false
+}
+
+var openTagRe = regexp.MustCompile(`<([a-z-]+)>`)
+
+// onlyTags：整条都是 <标签>…</标签>（可能好几段连着），标签外面没有别的字
+func onlyTags(t string) bool {
+	var out strings.Builder
+	found := false
+	for {
+		m := openTagRe.FindStringSubmatchIndex(t)
+		if m == nil {
+			break
+		}
+		closing := "</" + t[m[2]:m[3]] + ">"
+		end := strings.Index(t[m[1]:], closing)
+		if end < 0 { // 没有配对的：当普通字
+			out.WriteString(t[:m[1]])
+			t = t[m[1]:]
+			continue
+		}
+		out.WriteString(t[:m[0]])
+		t = t[m[1]+end+len(closing):]
+		found = true
+	}
+	out.WriteString(t)
+	return found && strings.TrimSpace(out.String()) == ""
 }
 
 func pageParams(r *http.Request) (before, limit int) {
@@ -280,7 +352,7 @@ func (s *Server) writeSession(w http.ResponseWriter, r *http.Request, info Sessi
 		return
 	}
 	p := pageOf(d.entries, d.base, before, limit)
-	body := map[string]any{"session": info, "entries": p.Entries, "start": p.Start, "total": p.Total, "more": p.More, "truncated": d.base > 0}
+	body := map[string]any{"session": info, "entries": p.Entries, "start": p.Start, "total": p.Total, "more": p.More, "lead": p.Lead, "truncated": d.base > 0}
 	if key == "" {
 		writeJSON(w, body)
 		return

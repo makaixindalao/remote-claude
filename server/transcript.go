@@ -35,6 +35,8 @@ type Entry struct {
 	Model string `json:"model,omitempty"`
 	// user：Claude 忙的时候发的，插进了这一轮（下一次工具调用回来时它看到的），不是新起一轮。见 queue.go
 	Mid bool `json:"mid,omitempty"`
+	// note「上下文已压缩」：是「压缩到这里为止」的话，原样留着的从第几条起（整个会话的下标），回退列表里还有它们
+	Keep *int `json:"keep,omitempty"`
 }
 
 type record struct {
@@ -63,12 +65,22 @@ type record struct {
 	AITitle     string `json:"aiTitle"`
 	Summary     string `json:"summary"`
 
-	// 每条记录接在哪条后面。回退以后再发的话接回被回退那句的 parent，两条分支都在同一个文件里（见 rewind.go 的 forks）
+	// 每条记录接在哪条后面。回退以后再发的话一般接回被回退那句的 parent，两条分支都在同一个文件里（见 rewind.go 的 forks）
 	UUID       string `json:"uuid"`
 	ParentUUID string `json:"parentUuid"`
 	// type=system：compact_boundary（压缩边界）的 parentUuid 是空的，压缩前接在哪条后面写在 logicalParentUuid
 	Subtype           string `json:"subtype"`
 	LogicalParentUUID string `json:"logicalParentUuid"`
+	// 压缩以后原样留下的那段从哪条起（「Summarize up to here」留的是被选的那句和它后面的）
+	CompactMetadata *struct {
+		PreservedSegment *struct {
+			HeadUUID string `json:"headUuid"`
+		} `json:"preservedSegment"`
+	} `json:"compactMetadata"`
+	// 人发的话是这条分支上的第几句（claude 2.1.302 起有）。回退以后再发的那句和被回退的那句是同一个数
+	TurnPosition *struct {
+		PromptIndex int `json:"promptIndex"`
+	} `json:"turnPosition"`
 }
 
 type rawBlock struct {

@@ -98,3 +98,9 @@ var (
 func procCwd(pid int) (string, error) {
 	return os.Readlink("/proc/" + strconv.Itoa(pid) + "/cwd")
 }
+
+// machineBootID：这次开机的 ID，重启一次换一个（开机续对话用，见 boot_restore.go）。拿不到是空的
+func machineBootID() string {
+	data, _ := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	return strings.TrimSpace(string(data))
+}

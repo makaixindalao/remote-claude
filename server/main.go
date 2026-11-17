@@ -10,8 +10,10 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"net"
 	"net/http"
@@ -46,9 +48,25 @@ type Config struct {
 	Hub          string // 主机的地址（经 SSH 时写的是从主机上看到的地址）
 	HubSSH       string // 经这台 SSH 主机连过去
 	HubTokenFile string // 主机上存 token 的文件（相对那边的家目录）
+	NodeKey      string // 节点：主机登记这台时给的钥匙（node_auth.go）。设了就签名连、不用 token
+	Supervised   bool   // 节点：有 launchd / systemd 管着拉起来，可以自己升级（node_upgrade.go）
+	// 只当网页主机（RCWEB_ROLE=hub）：自己不跑 claude、不扫 tmux，页面上也不算一台机器，只管登录、转发、通知、置顶、
+	// 登记节点。主从部署时主机是它（比如公网那台），执行机全是节点
+	HubOnly bool
+	// 只当网页主机时，旧链接（#/c/…、#/s/… 这种没写机器的，以前主机自己就是执行机）算哪台的（RCWEB_DEFAULT_NODE）
+	DefaultNode string
+	// 直接用 https 提供页面（RCWEB_TLS_CERT / RCWEB_TLS_KEY，PEM 文件；证书换了自己重读）。同一个端口上来的明文 http 跳到 https
+	TLSCert, TLSKey string
 }
 
 func main() {
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "version", "-version", "--version": // 自动升级换之前先让新版本报一下（node_upgrade.go）
+			fmt.Println(cmp.Or(buildID, "dev"))
+			return
+		}
+	}
 	if err := loadDotEnv(); err != nil {
 		log.Fatalf("读 .env 失败: %v", err)
 	}
@@ -58,20 +76,32 @@ func main() {
 	}
 	if host, _, err := net.SplitHostPort(cfg.Listen); err == nil {
 		if ip := net.ParseIP(host); host != "localhost" && (ip == nil || !ip.IsLoopback()) {
-			log.Printf("警告: 监听 %s 不是回环地址 —— 能连上这个端口的人都能用密码换到一个跑 Claude 的 shell", cfg.Listen)
+			if cfg.HubOnly {
+				log.Printf("注意: 监听 %s 不是回环地址 —— 能用密码登录这个页面的人，就能操作连上来的每一台机器", cfg.Listen)
+			} else {
+				log.Printf("警告: 监听 %s 不是回环地址 —— 能连上这个端口的人都能用密码换到一个跑 Claude 的 shell", cfg.Listen)
+			}
 		}
+	}
+	if cfg.Hub != "" {
+		checkUpgradeOnStart() // 是升级换上来的：起来又倒下太多次就换回旧的
 	}
 
 	s := newServer(cfg)
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	if s.uplink != nil {
-		go s.uplink.run(ctx) // 这台是节点：连到主机上挂着
+		go s.uplink.run(ctx)         // 这台是节点：连到主机上挂着
+		go watchUpgradeDeadline(ctx) // 升级换上来的十分钟都没连上主机：换回旧的
 	}
-	go s.ensureRC()           // Remote Control 开着就拉起来（VPS 重启后）
-	go s.watchTmux()          // 没开着页面也照样扫 tmux：认 CLI、发通知、关掉闲置的终端
-	go s.chats.watchDialogs() // 终端里等着的权限确认：到点自动同意
-	go s.chats.retryCatchUp() // 重启前后连接断了停下的对话：补上自动重试
+	if !cfg.HubOnly { // 只当网页主机的不跑对话，这些都没它的事
+		s.shareReclaudeData()     // reclaude 各组织的配置目录接到同一份数据上（见 reclaude_share.go），先于下面读对话的那些
+		go s.ensureRC()           // Remote Control 开着就拉起来（VPS 重启后）
+		go s.watchTmux()          // 没开着页面也照样扫 tmux：认 CLI、发通知、关掉闲置的终端
+		go s.chats.watchDialogs() // 终端里等着的权限确认：到点自动同意
+		go s.chats.retryCatchUp() // 重启前后连接断了停下的对话：补上自动重试
+		go s.restoreChats()       // 机器重启过：续上之前开着的对话
+	}
 	srv := &http.Server{
 		Addr:              cfg.Listen,
 		Handler:           s.routes(),
@@ -88,9 +118,22 @@ func main() {
 		_ = srv.Shutdown(shutdownCtx)
 	}()
 
-	log.Printf("rcweb 监听 %s  root=%s  projects=%v  这台叫 %s", cfg.Listen, cfg.Root, cfg.Projects, cfg.Name)
-	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		log.Fatal(err)
+	if cfg.HubOnly {
+		log.Printf("rcweb 只当网页主机，监听 %s（%s），这台叫 %s，版本 %s", cfg.Listen, map[bool]string{true: "https", false: "http"}[cfg.TLSCert != ""], cfg.Name, cmp.Or(buildID, "dev"))
+	} else {
+		log.Printf("rcweb 监听 %s  root=%s  projects=%v  这台叫 %s  版本 %s", cfg.Listen, cfg.Root, cfg.Projects, cfg.Name, cmp.Or(buildID, "dev"))
+	}
+	var err2 error
+	if cfg.TLSCert != "" {
+		err2 = serveTLS(srv, cfg.TLSCert, cfg.TLSKey)
+	} else {
+		err2 = srv.ListenAndServe()
+	}
+	if err2 != nil && !errors.Is(err2, http.ErrServerClosed) {
+		log.Fatal(err2)
+	}
+	if restartRequested.Load() {
+		os.Exit(exitRestart) // 升级换好了：退出让 launchd / systemd 拉起新的
 	}
 }
 
@@ -115,6 +158,18 @@ func loadConfig() (*Config, error) {
 		Hub:                 strings.TrimRight(os.Getenv("RCWEB_HUB"), "/"),
 		HubSSH:              os.Getenv("RCWEB_HUB_SSH"),
 		HubTokenFile:        env("RCWEB_HUB_TOKEN_FILE", ".local/state/rcweb/"+nodeTokenFile),
+		NodeKey:             os.Getenv("RCWEB_NODE_KEY"),
+		Supervised:          os.Getenv("RCWEB_SUPERVISED") == "1",
+		HubOnly:             os.Getenv("RCWEB_ROLE") == "hub",
+		DefaultNode:         os.Getenv("RCWEB_DEFAULT_NODE"),
+		TLSCert:             os.Getenv("RCWEB_TLS_CERT"),
+		TLSKey:              os.Getenv("RCWEB_TLS_KEY"),
+	}
+	if cfg.HubOnly && cfg.Hub != "" {
+		return nil, errors.New("RCWEB_ROLE=hub（只当网页主机）和 RCWEB_HUB（连到别的主机上当节点）只能选一个")
+	}
+	if (cfg.TLSCert == "") != (cfg.TLSKey == "") {
+		return nil, errors.New("RCWEB_TLS_CERT 和 RCWEB_TLS_KEY 要一起设")
 	}
 	if cfg.Password == "" && cfg.Hub != "" {
 		// 节点可以不设密码：页面开的是主机，本机这个端口只留给 hooks 回调，谁也登录不了

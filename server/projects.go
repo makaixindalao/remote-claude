@@ -19,7 +19,7 @@ import (
 
 // 项目 = Root 下的一个目录；它的 Claude 会话在 <ClaudeDir>/projects/<mangle(路径)>/*.jsonl，
 // Claude 自建 worktree 里的会话在 <mangle(路径)>--claude-worktrees-<名字>/ 下。
-// 和 rcsync 同一套推导（见 bin/rcsync 的 mangle）。
+// 和 rcsync 同一套推导（见 bin/rcsync 的 mangle）。git worktree、本机克隆也归主仓库，见 worktrees.go。
 //
 // codex / grok 的会话不按项目分目录（见 codex.go / grok.go），按会话记录的 cwd 归到项目里：
 // 在项目子目录里开的也算这个项目，嵌套的项目归里面那个。
@@ -81,7 +81,7 @@ type cachedMeta struct {
 	title, cwd  string
 }
 
-func (s *Server) projectsDir() string { return filepath.Join(s.cfg.ClaudeDir, "projects") }
+func (s *Server) projectsDir() string { return filepath.Join(s.claudeDir(), "projects") }
 
 type projRef struct {
 	name, path string
@@ -102,6 +102,9 @@ func (s *Server) projectList() []projRef {
 	for _, name := range s.cfg.Projects {
 		add(name, false)
 	}
+	for _, name := range s.settings.get().ExtraProjects { // 页面上克隆来的（projects_git.go）
+		add(name, false)
+	}
 	for _, name := range s.discover() {
 		add(name, true)
 	}
@@ -113,13 +116,21 @@ func (s *Server) projectList() []projRef {
 	for _, g := range s.grokAll() {
 		set[g.cwd] = true
 	}
+	// worktree / 克隆里开的换成主仓库，再按深浅排
+	known := refPaths(out)
 	cwds := make([]string, 0, len(set))
 	for c := range set {
+		if ownedBy(c, known) == "" {
+			if main, _ := s.gitMain(c); main != "" {
+				c = main
+			}
+		}
 		cwds = append(cwds, c)
 	}
 	sort.Slice(cwds, func(i, j int) bool {
 		return len(cwds[i]) < len(cwds[j]) || len(cwds[i]) == len(cwds[j]) && cwds[i] < cwds[j]
 	})
+	cwds = slices.Compact(cwds)
 	for _, cwd := range cwds {
 		rel, err := filepath.Rel(s.cfg.Root, cwd)
 		if err != nil || rel == "." || strings.HasPrefix(rel, "..") || ownedBy(cwd, refPaths(out)) != "" || !isDir(cwd) {
@@ -190,7 +201,8 @@ func (s *Server) projects() []Project {
 	}
 	paths := refPaths(refs)
 	count := func(agent, id, cwd string, mtime int64) {
-		p := byPath[ownedBy(cwd, paths)]
+		own, _ := s.owner(cwd, paths)
+		p := byPath[own]
 		switch {
 		case p == nil:
 		case s.archive.has(id):
@@ -213,42 +225,17 @@ func (s *Server) projects() []Project {
 	return out
 }
 
-// discover 看 <ClaudeDir>/projects 里以 mangle(Root) 开头的目录，取最新会话里记录的 cwd
-// 反推项目名。目录名本身反推不回去（_ 和 / 都被编成了 -），必须读文件里的 cwd。
+// discover：Claude 会话目录对应的项目名（见 claudeDirs）；worktree / 克隆里的换成主仓库
 func (s *Server) discover() []string {
-	prefix := mangle(s.cfg.Root) + "-"
-	entries, _ := os.ReadDir(s.projectsDir())
 	var out []string
-	for _, e := range entries {
-		name := e.Name()
-		if !e.IsDir() || !strings.HasPrefix(name, prefix) || strings.Contains(name, worktreeInfix) {
-			continue
-		}
-		dir := filepath.Join(s.projectsDir(), name)
-		var files []os.FileInfo
-		entries, _ := os.ReadDir(dir)
-		for _, f := range entries {
-			if fi, err := f.Info(); err == nil && strings.HasSuffix(f.Name(), ".jsonl") {
-				files = append(files, fi)
-			}
-		}
-		sort.Slice(files, func(i, j int) bool { return files[i].ModTime().After(files[j].ModTime()) })
-		// rcsync 会把另一台机器的会话同步进来，它们记的 cwd 是那台机器的路径；
-		// 往前多看几份，找一份 cwd 编码后正好是这个目录名的
-		for _, fi := range files[:min(len(files), 8)] {
-			cwd := s.meta(filepath.Join(dir, fi.Name()), fi).cwd
-			rel, err := filepath.Rel(s.cfg.Root, cwd)
-			if err != nil || rel == "." || strings.HasPrefix(rel, "..") || mangle(cwd) != name {
-				continue
-			}
-			if isDir(cwd) {
-				out = append(out, rel)
-			}
-			break
+	for _, d := range s.claudeDirs() {
+		p := cmp.Or(d.main, d.cwd)
+		if rel, err := filepath.Rel(s.cfg.Root, p); err == nil && isDir(p) {
+			out = append(out, rel)
 		}
 	}
 	sort.Strings(out)
-	return out
+	return slices.Compact(out)
 }
 
 // projectPath 只认列表里有的项目名 —— 接口参数不能变成任意路径
@@ -274,6 +261,11 @@ func (s *Server) sessionDirs(projectPath string) []sessDir {
 			out = append(out, sessDir{dir: filepath.Join(s.projectsDir(), name), worktree: strings.TrimPrefix(name, base+worktreeInfix)})
 		}
 	}
+	for _, d := range s.claudeDirs() {
+		if d.main == projectPath {
+			out = append(out, sessDir{dir: filepath.Join(s.projectsDir(), d.name), worktree: filepath.Base(d.top)})
+		}
+	}
 	return out
 }
 
@@ -283,13 +275,17 @@ func (s *Server) listSessions(projectPath string) []SessionInfo {
 	out := s.claudeSessions(projectPath)
 	paths := refPaths(s.projectList())
 	for _, f := range s.codexAll() {
-		if ownedBy(f.cwd, paths) == projectPath {
-			out = append(out, s.codexInfo(f))
+		if p, wt := s.owner(f.cwd, paths); p == projectPath {
+			info := s.codexInfo(f)
+			info.Worktree = wt
+			out = append(out, info)
 		}
 	}
 	for _, g := range s.grokAll() {
-		if ownedBy(g.cwd, paths) == projectPath {
-			out = append(out, s.grokInfo(g))
+		if p, wt := s.owner(g.cwd, paths); p == projectPath {
+			info := s.grokInfo(g)
+			info.Worktree = wt
+			out = append(out, info)
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Mtime > out[j].Mtime })
@@ -350,16 +346,24 @@ func (s *Server) findSession(projectPath, agent, id string) (info SessionInfo, o
 		}
 	case agentCodex:
 		for _, f := range s.codexAll() {
-			if f.id == id && ownedBy(f.cwd, refPaths(s.projectList())) == projectPath {
+			if f.id != id {
+				continue
+			}
+			if p, wt := s.owner(f.cwd, refPaths(s.projectList())); p == projectPath {
 				info := s.codexInfo(f)
-				info.Title = s.codexTitle(f.path)
+				info.Title, info.Worktree = s.codexTitle(f.path), wt
 				return info, true
 			}
 		}
 	case agentGrok:
 		for _, g := range s.grokAll() {
-			if g.id == id && ownedBy(g.cwd, refPaths(s.projectList())) == projectPath {
-				return s.grokInfo(g), true
+			if g.id != id {
+				continue
+			}
+			if p, wt := s.owner(g.cwd, refPaths(s.projectList())); p == projectPath {
+				info := s.grokInfo(g)
+				info.Worktree = wt
+				return info, true
 			}
 		}
 	}
@@ -460,7 +464,7 @@ func readEntries(path string, limit int) ([]Entry, bool, error) {
 	}
 	defer f.Close()
 	var out []Entry
-	fk := forks{} // 回退过的：只留现在这条分支（见 rewind.go）
+	fk := newForks() // 回退过的：只留现在这条分支（见 rewind.go）
 	err = eachLine(f, 32<<20, func(line []byte) bool {
 		var r record
 		if json.Unmarshal(line, &r) == nil {

@@ -13,7 +13,10 @@ import { StatusBar } from '@/components/status-bar'
 import { DataProvider, useData } from '@/hooks/use-data'
 import { BUILD_TOAST } from '@/lib/build'
 import { clearCache } from '@/lib/cache'
-import { onHostChange, useHostScope } from '@/lib/host'
+import { forgetChats } from '@/lib/chat-cache'
+import { stopPrefetch } from '@/lib/chat-prefetch'
+import { type Machine } from '@/lib/api'
+import { DEFAULT_HOST, enterHost, HOST, HUB_ONLY, lastHost, legacyLink, onHostChange, setHub, useHostScope } from '@/lib/host'
 import { parseHash } from '@/lib/route'
 import { ChatView } from '@/views/chat'
 import { HomeView } from '@/views/home'
@@ -21,19 +24,42 @@ import { NewChatView } from '@/views/new-chat'
 import { ProjectView } from '@/views/project'
 import { SessionView } from '@/views/session'
 import { SettingsView } from '@/views/settings'
+import { FirstMachine } from '@/views/settings-machines'
 
 // xterm 占了前端包的一大半，只在打开终端时才下载
 const TermView = lazy(() => import('@/views/terminal').then((m) => ({ default: m.TermView })))
 // 演示页只在打开 #/demo 时下载
 const DemoView = lazy(() => import('@/views/demo').then((m) => ({ default: m.DemoView })))
 
+// 只当网页主机（lib/host.ts 的 HUB_ONLY）：主机不算一台机器，地址里没写是哪台的话先定一台 ——
+// 上次看的那台还在就是它，不然第一台在线的，都不在线就第一台（页面上说它没连上）。一台都没有：false
+async function pickHost(): Promise<boolean> {
+  if (!HUB_ONLY || HOST) return true
+  const list = await fetch('/api/machines?at=')
+    .then((r) => (r.ok ? (r.json() as Promise<Machine[]>) : []))
+    .catch(() => [] as Machine[])
+  // 旧链接（以前主机自己跑对话时的 #/c/… 这些）落到主机指定的那台，只开首页的回到上次那台
+  const last = legacyLink(location.hash) && list.some((m) => m.host === DEFAULT_HOST) ? DEFAULT_HOST : lastHost()
+  const pick = list.find((m) => m.host === last && m.online) ?? list.find((m) => m.online) ?? list.find((m) => m.host === last) ?? list[0]
+  if (!pick) return false
+  enterHost(pick.host)
+  return true
+}
+
+// 登录过了：问一下主机是哪种（/api/me），再定看哪台
+async function boot(): Promise<'in' | 'out' | 'empty'> {
+  const r = await fetch('/api/me').catch(() => null)
+  if (!r?.ok) return 'out'
+  setHub(await r.json().catch(() => ({})))
+  return (await pickHost()) ? 'in' : 'empty'
+}
+
 export default function App() {
-  const [auth, setAuth] = useState<'checking' | 'in' | 'out'>('checking')
+  // empty：只当网页主机、一台机器都还没接进来，先领着接第一台
+  const [auth, setAuth] = useState<'checking' | 'in' | 'out' | 'empty'>('checking')
 
   useEffect(() => {
-    fetch('/api/me')
-      .then((r) => setAuth(r.ok ? 'in' : 'out'))
-      .catch(() => setAuth('out'))
+    boot().then(setAuth)
     const onUnauthorized = () => setAuth('out')
     window.addEventListener('rcweb:unauthorized', onUnauthorized)
     return () => window.removeEventListener('rcweb:unauthorized', onUnauthorized)
@@ -41,6 +67,8 @@ export default function App() {
 
   async function logout() {
     await fetch('/api/logout', { method: 'POST' }).catch(() => {})
+    stopPrefetch()
+    forgetChats()
     await clearCache() // 同一台电脑换人用，别留着上一个人的对话
     setAuth('out')
   }
@@ -48,7 +76,15 @@ export default function App() {
   return (
     <ThemeProvider attribute="class" defaultTheme="system" enableSystem disableTransitionOnChange>
       <TooltipProvider>
-        {auth === 'out' && <Login onDone={() => setAuth('in')} />}
+        {auth === 'out' && <Login onDone={() => void boot().then(setAuth)} />}
+        {auth === 'empty' && (
+          <FirstMachine
+            onReady={(host) => {
+              enterHost(host)
+              setAuth('in')
+            }}
+          />
+        )}
         {auth === 'in' && (
           <SidebarProvider className="h-dvh min-h-0">
             <HostScope>

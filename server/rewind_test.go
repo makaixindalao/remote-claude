@@ -367,7 +367,8 @@ func TestRewindRealTmux(t *testing.T) {
 	}
 }
 
-// 多行的、太长的（列表里只显示开头加「…」），还有「从这里往后压缩」（要等一会儿，后台收尾）
+// 多行的、太长的（列表里只显示开头加「…」，确认框里引全文、折行，太长的只引前四行），
+// 还有「从这里往后压缩」（要等一会儿，后台收尾）
 func TestRewindLongAndSummarize(t *testing.T) {
 	name := "rc-rw2"
 	s, out := startFakeTUIEnv(t, name, "RC_FAKE_REWIND=1")
@@ -376,6 +377,7 @@ func TestRewindLongAndSummarize(t *testing.T) {
 		"multi line\nsecond line",
 		"this message is quite long and the list only shows the first fifty characters of it",
 		"last",
+		"l1\nl2\nl3\nl4\nl5\nl6",
 	}
 	var lines []string
 	parent := "a0"
@@ -392,7 +394,11 @@ func TestRewindLongAndSummarize(t *testing.T) {
 	for _, c := range []struct {
 		index int
 		quote string
-	}{{2, "multi line…"}, {4, "this message is quite long and the list only shows…"}} {
+	}{
+		{2, "multi line\nsecond line"},
+		{4, "this message is quite long and the list\nonly shows the first fifty characters of\nit"},
+		{8, "l1\nl2\nl3\nl4"},
+	} {
 		if err := s.chats.rewindOpen(name, c.index); err != nil {
 			pane, _ := s.capturePane(name)
 			t.Fatalf("%d: %v\n%s", c.index, err, pane)
@@ -425,5 +431,239 @@ func TestRewindLongAndSummarize(t *testing.T) {
 			t.Fatalf("压缩完没收好尾：对话 %s，终端：\n%s\nTUI 收到 %q", kept, plain, b)
 		}
 		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+func interruptT(t *testing.T, s *Server, name string) *rewound {
+	t.Helper()
+	r, err := s.chats.interrupt(name)
+	must(t, err)
+	return r
+}
+
+// 下面几段是 claude 2.1.302 在 120 列的 tmux 里原样抓下来的（2026-10-19）
+
+// 长的一行：引全文，按窗格宽度折行，不加「…」
+const rewindConfirmWrapped = `▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+   Rewind
+
+   Confirm you want to restore to the point before you sent this message:
+
+   │ 第二条：我感觉会退功能还是有很大问题，你来帮我修复。你自己试试，回退到最近的一条，回退多条，都会异常，包括发送请
+   │ 求后点退出，也与 tui 中不一致，你帮我详细检查并修复
+   │ (33s ago)
+
+   The conversation will be forked.
+   The code will be unchanged.
+
+   ❯ 1. Restore conversation
+     2. Summarize from here
+     3. Summarize up to here
+     4. Never mind
+`
+
+// 插在一轮中间的那句：改不了代码，问法不一样
+const rewindConfirmMid = `▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+   Rewind
+
+   Confirm you want to restore the conversation to the point before you sent this message:
+
+   │ p10 queued mid tool
+   │ (29s ago)
+
+   The conversation will be forked.
+   The code will be unchanged.
+
+   ❯ 1. Restore conversation
+     2. Summarize from here
+     3. Summarize up to here
+     4. Never mind
+`
+
+const rewindListMidTurn = `▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+   Rewind
+
+   Restore the code and/or conversation to the point before…
+
+     ↑ 2 more
+     p6 queued while running b
+     No code changes
+
+     p9 [bash]
+     No code changes
+
+   ❯ p10 queued mid tool
+     ⚠ No code restore
+
+     ↓ 1 more
+
+   Enter to continue · Esc to cancel
+`
+
+func TestParseRewind302(t *testing.T) {
+	long := "第二条：我感觉会退功能还是有很大问题，你来帮我修复。你自己试试，回退到最近的一条，回退多条，都会异常，包括发送请求后点退出，也与 tui 中不一致，你帮我详细检查并修复"
+	d, ok := parseRewind(rewindConfirmWrapped)
+	if !ok || d.Kind != "rewind" || !strings.Contains(d.Quote, "\n") || d.Ago != "33s ago" || len(d.Options) != 4 || !quotes(d.Quote, long) {
+		t.Fatalf("%+v", d)
+	}
+	m, ok := parseRewind(rewindConfirmMid)
+	if !ok || m.Kind != "rewind" || m.Quote != "p10 queued mid tool" || len(m.Options) != 4 {
+		t.Fatalf("%+v", m)
+	}
+	l, ok := parseRewindList(rewindListMidTurn)
+	if !ok || l.cursor != "p10 queued mid tool" || l.changes != "⚠ No code restore" {
+		t.Fatalf("%+v %v", l, ok)
+	}
+}
+
+func TestQuotes(t *testing.T) {
+	long := strings.Repeat("很长的一行，", 120)
+	cases := []struct {
+		quote, text string
+		want        bool
+	}{
+		{"继续", "继续", true},
+		{"继续", "继续做下一步", false}, // 短的得一字不差：引得不全的只会是很长的
+		{"line one of three\nline two\nline three", "line one of three\nline two\nline three", true},
+		{"第 1 行：    some indented\n第 2 行", "第 1 行：\tsome indented\n第 2 行", true}, // tab 显示成空格
+		{"this message is quite long and the list\nonly shows", "this message is quite long and the list only shows", true},
+		{"l1\nl2\nl3\nl4", "l1\nl2\nl3\nl4\nl5\nl6", true}, // 只引前四行
+		{"l1\nl2\nl3", "l1\nl2\nl3\nl4", false},            // 三行就是全文
+		{string([]rune(long)[:500]), long, true},           // 太长的只引开头
+		{"multi line…", "multi line\nsecond line", true},   // 2.1.296：只引第一行
+		{"this message is quite long and the list only shows…", "this message is quite long and the list only shows the first fifty characters of it", true},
+		{"hmm…", "hmm…", true},
+		{"two", "one", false},
+		{"", "one", false},
+	}
+	for _, c := range cases {
+		if got := quotes(c.quote, c.text); got != c.want {
+			t.Errorf("quotes(%q, %q) = %v", c.quote, c.text, got)
+		}
+	}
+}
+
+// 2.1.302 的人发的话带 turnPosition.promptIndex；回退到第一句之前再发的那句接在旧分支的最后一条后面
+func pline(uuid, parent string, n int, text string) string {
+	l := jline("user", uuid, parent, text)
+	return strings.TrimSuffix(l, "}") + fmt.Sprintf(`,"turnPosition":{"promptIndex":%d,"turnIndex":%d}}`, n, n)
+}
+
+func TestForks302(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "s.jsonl")
+	write := func(ls ...string) {
+		f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+		must(t, err)
+		for _, l := range ls {
+			fmt.Fprintln(f, l)
+		}
+		f.Close()
+	}
+	rm := &room{}
+	sync := func(want string) {
+		t.Helper()
+		rm.syncLocked(path)
+		if got := texts(rm.entries); got != want {
+			t.Fatalf("跟着读 %s，要的是 %s", got, want)
+		}
+		all, _, _ := readEntries(path, 0)
+		if texts(all) != want {
+			t.Fatalf("整个读 %s，要的是 %s", texts(all), want)
+		}
+	}
+	write(pline("u1", "", 1, "one"), jline("assistant", "r1", "u1", "1"),
+		pline("u2", "r1", 2, "two"), jline("assistant", "r2", "u2", "2"))
+	sync("one | 1 | two | 2")
+	// 回退到第一句之前：新的第一句 parent 是旧分支的最后一条，靠 promptIndex 认
+	write(pline("u3", "r2", 1, "uno"), jline("assistant", "r3", "u3", "1"))
+	sync("uno | 1")
+	// 刚发出去就打断（退回了输入框）：文件里只有那句，下一句和它同一个数、同一个 parent
+	write(pline("u4", "r3", 2, "dos"), pline("u5", "r3", 2, "zwei"), jline("assistant", "r5", "u5", "2"))
+	sync("uno | 1 | zwei | 2")
+	// 插在一轮中间的那句（attachment）：回退到它以后再发的接在它的 parent 后面，promptIndex 是新的
+	write(pline("u6", "r5", 3, "drei [bash]"), jline("assistant", "r6", "u6", "tool"),
+		`{"type":"attachment","uuid":"a7","parentUuid":"r6","attachment":{"type":"queued_command","prompt":"mid","commandMode":"prompt"}}`,
+		jline("assistant", "r7", "a7", "3"))
+	sync("uno | 1 | zwei | 2 | drei [bash] | tool | mid | 3")
+	write(pline("u8", "r6", 4, "mid again"), jline("assistant", "r8", "u8", "3b"))
+	sync("uno | 1 | zwei | 2 | drei [bash] | tool | mid again | 3b")
+	// 「压缩到这里为止」：边界的 logicalParentUuid 指着 zwei 的 parent，可 zwei 起的原样留着
+	write(`{"type":"system","subtype":"compact_boundary","uuid":"b1","parentUuid":null,"logicalParentUuid":"r3","compactMetadata":{"preservedSegment":{"headUuid":"u5","tailUuid":"r8"}}}`,
+		`{"type":"user","uuid":"s1","parentUuid":"b1","isCompactSummary":true,"message":{"role":"user","content":"summary"}}`)
+	sync("uno | 1 | zwei | 2 | drei [bash] | tool | mid again | 3b | 上下文已压缩")
+	if k := rm.entries[len(rm.entries)-1].Keep; k == nil || *k != 2 {
+		t.Fatalf("压缩的提示上要标着从 zwei（第 2 条）起原样留着：%v", k)
+	}
+	// 「从这里往后压缩」：从 drei 起的都压掉了
+	write(`{"type":"system","subtype":"compact_boundary","uuid":"b2","parentUuid":null,"logicalParentUuid":"r5","compactMetadata":{"preservedSegment":{"headUuid":"b1","tailUuid":"r5"}}}`,
+		`{"type":"user","uuid":"s2","parentUuid":"b2","isCompactSummary":true,"message":{"role":"user","content":"summary"}}`)
+	sync("uno | 1 | zwei | 2 | 上下文已压缩")
+	// 同一条记录又写了一遍不算分叉；压缩以后接着数
+	write(pline("u9", "s2", 6, "seis"), pline("u9", "s2", 6, "seis"))
+	sync("uno | 1 | zwei | 2 | 上下文已压缩 | seis | seis")
+}
+
+// 刚发出去、还没回复就打断：TUI 把那条退回输入框，页面上也照样从对话里拿掉，那条的字交给页面
+func TestInterruptWithdraws(t *testing.T) {
+	name := "rc-wd"
+	s, _ := startFakeTUI(t, name)
+	transcript := filepath.Join(t.TempDir(), "s.jsonl")
+	must(t, os.WriteFile(transcript, []byte(strings.Join([]string{
+		pline("u1", "", 1, "first"), jline("assistant", "r1", "u1", "reply"),
+		pline("u2", "r1", 2, "刚发的\n第二行"),
+	}, "\n")+"\n"), 0o600))
+	s.status.update(name, true, func(a *agentState) { a.Status, a.Transcript, a.Cwd = "running", transcript, "/tmp" })
+	must(t, s.chats.submit(name, "刚发的\n第二行"))
+	r := interruptT(t, s, name)
+	if r == nil || r.Index != 2 || r.Text != "刚发的\n第二行" || !r.Interrupted {
+		t.Fatalf("%+v", r)
+	}
+	rm := s.chats.room(name)
+	rm.mu.Lock()
+	kept := texts(rm.entries)
+	rm.mu.Unlock()
+	if kept != "first | reply" {
+		t.Fatalf("对话里留下的 %s", kept)
+	}
+	if styled, _, _ := s.captureStyled(name); promptText(styled) != "" {
+		t.Fatal("终端输入框里退回来的要清掉")
+	}
+}
+
+// 网页上开了确认框，到终端里去选的「恢复对话」：页面上也从那条起去掉，退回来的字留在终端里
+func TestRewindChosenInTerminal(t *testing.T) {
+	name := "rc-rwt"
+	s, _ := startFakeTUIEnv(t, name, "RC_FAKE_REWIND=1")
+	var lines []string
+	parent := ""
+	for i, m := range []string{"one", "two", "three"} {
+		must(t, s.chats.submit(name, m))
+		u, r := fmt.Sprintf("u%d", i), fmt.Sprintf("r%d", i)
+		lines = append(lines, pline(u, parent, i+1, m), jline("assistant", r, u, fmt.Sprintf("reply %d", i)))
+		parent = r
+	}
+	transcript := filepath.Join(t.TempDir(), "s.jsonl")
+	must(t, os.WriteFile(transcript, []byte(strings.Join(lines, "\n")+"\n"), 0o600))
+	s.status.update(name, true, func(a *agentState) { a.Status, a.Transcript, a.Cwd = "idle", transcript, "/tmp" })
+	rm := s.chats.room(name)
+	must(t, s.chats.rewindOpen(name, 2))
+	rm.mu.Lock()
+	d := rm.tui
+	rm.mu.Unlock()
+	if d == nil || d.Kind != "rewind" || d.Index == nil || *d.Index != 2 {
+		t.Fatalf("%+v", d)
+	}
+	must(t, s.keys(name, "Enter")) // 光标在 Restore conversation 上
+	time.Sleep(300 * time.Millisecond)
+	a, _ := s.status.chat(name)
+	s.chats.lookAtPane(rm, a)
+	rm.mu.Lock()
+	kept := texts(rm.entries)
+	rm.mu.Unlock()
+	if kept != "one | reply 0" {
+		t.Fatalf("对话里留下的 %s", kept)
+	}
+	if styled, _, _ := s.captureStyled(name); promptText(styled) != "two" {
+		t.Fatalf("终端输入框里: %q", promptText(styled))
 	}
 }

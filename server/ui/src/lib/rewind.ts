@@ -1,8 +1,10 @@
 import type { Block, Entry, RewindKind } from '@/lib/api'
 import { splitAttachments } from '@/lib/attachments'
 
-// 回退（../../rewind.go）：能回退到哪些消息、选项怎么说。终端里的回退列表只列人发的话（斜杠命令、命令输出、
-// 插进一轮中间的不列），上次压缩之前的也不列 —— 页面上照这个规矩挑，挑出来的消息下面才有「回退」
+// 回退（../../rewind.go）：能回退到哪些消息、选项怎么说。终端里的回退列表列的是人发的话（插进一轮中间的也列），
+// 页面上照这个规矩挑，挑出来的消息下面才有「回退」。斜杠命令终端里也列，页面上不给：退回到它之前没什么用。
+// 上次压缩之前的：一直开着的 TUI 列，--resume 接上的不列（只读了压缩以后的），页面上分不出来，按不列算；
+// 「压缩到这里为止」原样留着的那段两种都列
 
 export type RewindTarget = {
   ei: number // 在整个会话里的下标
@@ -14,7 +16,7 @@ export type RewindTarget = {
 
 // 和 rewind.go 的 promptLine 一样的规矩
 function promptText(e: Entry) {
-  if (e.role !== 'user' || e.mid) return undefined
+  if (e.role !== 'user') return undefined
   const b = e.blocks.find((b) => b.t === 'text')
   const t = b?.text?.trim()
   if (!t || t.startsWith('[Request interrupted') || t.startsWith('Caveat:') || (t.startsWith('<') && !t.startsWith('<attachments>'))) return undefined
@@ -25,7 +27,7 @@ const compacted = (e: Entry) => e.role === 'note' && e.blocks[0]?.text === '上�
 
 export function rewindTargets(entries: Entry[], offset: number): RewindTarget[] {
   let from = 0
-  entries.forEach((e, i) => compacted(e) && (from = i + 1))
+  entries.forEach((e, i) => compacted(e) && (from = e.keep !== undefined ? Math.max(0, e.keep - offset) : i + 1))
   // 行数优先用工具结果里的（Claude 给的 diff，和每轮末尾的改动卡片一样），没有才用参数算的；出错的不算
   const results = new Map<string, Block>()
   for (const e of entries) for (const b of e.blocks) if (b.t === 'tool_result' && b.id) results.set(b.id, b)

@@ -1,6 +1,8 @@
 package main
 
 import (
+	"image"
+	"image/color"
 	"os"
 	"strings"
 	"testing"
@@ -45,37 +47,39 @@ func TestClaudeMark(t *testing.T) {
 
 func TestDrawIcon(t *testing.T) {
 	const size = 96
-	count := func(badge, full bool) (white, bg, clear int) {
-		img := drawIcon(size, badge, full)
+	count := func(img *image.NRGBA, fg, bg color.NRGBA) (mark, base, clear int) {
 		for y := 0; y < size; y++ {
 			for x := 0; x < size; x++ {
 				switch c := img.NRGBAAt(x, y); {
 				case c.A == 0:
 					clear++
-				case c.A == 255 && c.R == 255 && c.G == 255 && c.B == 255:
-					white++
-				case c.A == 255 && c.R == 0xb7 && c.G == 0x52 && c.B == 0x2f:
-					bg++
+				case c == fg:
+					mark++
+				case c == bg:
+					base++
 				}
 			}
 		}
 		return
 	}
-	// 圆角方块：四个角是透明的，标志占一小半，剩下的是底色
-	white, bg, clear := count(false, false)
-	if clear == 0 || clear > size*size/20 || white < size*size/12 || white > size*size/3 || bg < size*size/3 {
-		t.Fatalf("圆角图标：白 %d 底 %d 透明 %d", white, bg, clear)
+	// 透明底：只有品牌色的标志，四个角和标志外面都是透明的
+	img := drawIcon(size, claudeClay, false)
+	mark, _, clear := count(img, claudeClay, color.NRGBA{})
+	if mark < size*size/8 || mark > size*size/2 || clear < size*size/3 {
+		t.Fatalf("透明底图标：标志 %d 透明 %d", mark, clear)
 	}
-	if c := drawIcon(size, false, false).NRGBAAt(0, 0); c.A != 0 {
-		t.Fatalf("角上应该是透明的：%v", c)
+	for _, p := range [][2]int{{0, 0}, {size - 1, 0}, {0, size - 1}, {size - 1, size - 1}} {
+		if c := img.NRGBAAt(p[0], p[1]); c.A != 0 {
+			t.Fatalf("角上 %v 应该是透明的：%v", p, c)
+		}
 	}
-	// iOS 的：铺满，没有透明的
-	if _, _, clear := count(false, true); clear != 0 {
-		t.Fatalf("铺满的图标不该有透明像素：%d", clear)
+	// iOS 的：铺满底色，没有透明的，标志比透明底的小一圈
+	full, base, clear := count(drawIcon(size, claudeClay, true), claudeClay, pageBg)
+	if clear != 0 || full >= mark || base < size*size/3 {
+		t.Fatalf("铺满的图标：标志 %d 底 %d 透明 %d", full, base, clear)
 	}
-	// 状态栏小图标：只有白色的形状，没有底
-	white, bg, clear = count(true, false)
-	if bg != 0 || white < size*size/8 || clear < size*size/3 {
-		t.Fatalf("小图标：白 %d 底 %d 透明 %d", white, bg, clear)
+	// 状态栏小图标：白色的形状，透明底
+	if w, _, clear := count(drawIcon(size, white, false), white, color.NRGBA{}); w != mark || clear < size*size/3 {
+		t.Fatalf("小图标：白 %d 透明 %d", w, clear)
 	}
 }

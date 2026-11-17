@@ -18,6 +18,8 @@ type Server struct {
 	settings   *settingsStore
 	push       *pushStore
 	status     *statusStore      // 终端里各 CLI 的状态：claude 的 hooks 报上来的、扫出来的（见 agent_status.go）
+	open       *openChats        // 开着哪些对话：机器重启后续上（见 boot_restore.go）
+	waking     wakeLocks         // 休眠的对话正在接上的（见 chat_sleep.go）
 	limits     *statusLimitStore // 状态栏报上来的 5h / 7d 额度（见 usage.go）
 	chats      *chatHub          // 网页对话：tmux 里的 claude / codex ↔ 页面（见 chat.go）
 	catalogs   catalogCache
@@ -25,10 +27,14 @@ type Server struct {
 	previewKey []byte     // 预览地址里的令牌拿它签（见 preview.go）
 	reclaudeMu sync.Mutex // 见 runReclaude
 	codex      codexIndex
+	claude     claudeDirIndex    // Claude 的会话目录各对应哪个目录（见 worktrees.go）
+	gitMains   gitMainCache      // 目录在哪个仓库的 worktree / 克隆里（见 worktrees.go）
 	codexCat   codexCatalogCache // codex 的模型表（见 chat_codex.go）
 	grok       grokIndex
+	clones     cloneJobs   // 页面上发起的 git clone（见 projects_git.go）
 	nodes      *nodeHub    // 这台是主机：连上来的节点（见 node.go）
 	uplink     *nodeUplink // 这台是节点：到主机的连接（见 node_link.go）
+	orca       *orcaHub    // Orca 里的终端：当成另一种 tmux 会话接进来（见 orca.go）
 
 	sessCache sessionCache
 }
@@ -43,12 +49,15 @@ func newServer(cfg *Config) *Server {
 		settings: newSettingsStore(stateDir()),
 		push:     newPushStore(stateDir()),
 		status:   newStatusStore(stateDir()),
+		open:     newOpenChats(stateDir()),
 		limits:   newStatusLimitStore(stateDir()),
+		orca:     newOrcaHub(orcaDataDir()),
 		catalogs: catalogCache{items: map[string]catalogItem{}},
 
 		previewKey: newPreviewKey(),
 	}
 	s.chats = newChatHub(s)
+	s.orca.claudeDir = s.claudeDir // 认 Orca 对话的 claude 进程要读它的 sessions/<pid>.json（orca_chat.go）
 	if cfg.Hub != "" {
 		s.uplink = newNodeUplink(s)
 	} else {
@@ -58,6 +67,7 @@ func newServer(cfg *Config) *Server {
 	s.status.onChange = s.chats.changed
 	s.status.onModel = s.rememberUsed
 	s.status.manual = s.titles.get
+	s.status.onSync = s.open.note
 	if tok, err := loadHookToken(); err != nil {
 		log.Printf("终端里的 claude 不报状态: %v", err)
 	} else {
@@ -74,11 +84,19 @@ func (s *Server) routes() http.Handler {
 	mux := http.NewServeMux()
 	// claude 的 hooks 回调：不走登录，自己校验（见 hooks.go）
 	mux.HandleFunc("POST /api/hook", s.handleHook)
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("ok\n")) })
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Rcweb-Version", buildID) // 部署脚本据此确认跑起来的是新版本（bin/rcweb）
+		w.Write([]byte("ok\n"))
+	})
 
 	mux.HandleFunc("POST /api/login", a.handleLogin)
 	mux.HandleFunc("POST /api/logout", a.handleLogout)
 	mux.HandleFunc("GET /api/me", a.require(func(w http.ResponseWriter, r *http.Request) {
+		if s.cfg.HubOnly {
+			// 只当网页主机：页面据此不把它当一台机器，打开就去某台节点（ui/src/lib/host.ts）
+			writeJSON(w, map[string]any{"ok": true, "name": s.cfg.Name, "hubOnly": true, "defaultHost": s.cfg.DefaultNode, "agents": []string{}})
+			return
+		}
 		writeJSON(w, map[string]any{"ok": true, "root": s.cfg.Root, "agents": s.availableAgents(), "name": s.cfg.Name})
 	}))
 	// 多台机器（见 node.go）：节点连上来的两个入口自己验 token；/n/<节点名>/… 是页面要节点的东西，登录过才转
@@ -86,9 +104,22 @@ func (s *Server) routes() http.Handler {
 	if s.nodes != nil {
 		mux.HandleFunc("GET /ws/node/link", s.nodes.handleLink)
 		mux.HandleFunc("GET /ws/node/conn", s.nodes.handleConn)
+		// 登记机器、给安装命令（node_registry.go）；节点取新版本、安装脚本（node_upgrade.go、install.go）
+		mux.HandleFunc("GET /api/nodes", a.require(s.handleNodes))
+		mux.HandleFunc("POST /api/nodes", a.require(s.handleNodeAdd))
+		mux.HandleFunc("POST /api/nodes/{name}/key", a.require(s.handleNodeRekey))
+		mux.HandleFunc("DELETE /api/nodes/{name}", a.require(s.handleNodeRemove))
+		mux.HandleFunc("GET /node/download/{file}", s.nodes.handleDownload)
+		mux.HandleFunc("GET /install.sh", s.handleInstallScript)
 	}
 	mux.HandleFunc("GET /api/projects", a.require(s.handleProjects))
 	mux.HandleFunc("POST /api/project/hide", a.require(s.handleProjectHide))
+	mux.HandleFunc("POST /api/projects/clone", a.require(s.handleProjectClone))
+	mux.HandleFunc("GET /api/projects/clone/{id}", a.require(s.handleProjectCloneStatus))
+	mux.HandleFunc("GET /api/project/git", a.require(s.handleProjectGit))
+	mux.HandleFunc("POST /api/project/pull", a.require(s.handleProjectPull))
+	mux.HandleFunc("GET /api/pins", a.require(s.handlePins))
+	mux.HandleFunc("POST /api/pins", a.require(s.handlePinsSave))
 	mux.HandleFunc("GET /api/sessions", a.require(s.handleSessions))
 	mux.HandleFunc("GET /api/session", a.require(s.handleSession))
 	mux.HandleFunc("GET /api/session/tools", a.require(s.handleSessionTools))
@@ -98,6 +129,10 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /api/term/cleanup", a.require(s.handleTermCleanupSave))
 	mux.HandleFunc("GET /api/chat/auto-approve", a.require(s.handleAutoApprove))
 	mux.HandleFunc("POST /api/chat/auto-approve", a.require(s.handleAutoApproveSave))
+	mux.HandleFunc("GET /api/chat/archive-unused", a.require(s.handleChatArchive))
+	mux.HandleFunc("POST /api/chat/archive-unused", a.require(s.handleChatArchiveSave))
+	mux.HandleFunc("GET /api/chat/sleep-unused", a.require(s.handleChatSleep))
+	mux.HandleFunc("POST /api/chat/sleep-unused", a.require(s.handleChatSleepSave))
 	mux.HandleFunc("GET /api/catalog", a.require(s.handleCatalog))
 	mux.HandleFunc("GET /api/history", a.require(s.handleHistory))
 	mux.HandleFunc("GET /api/prefs", a.require(s.handlePrefs))
@@ -126,6 +161,8 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("GET /api/reclaude/orgs", a.require(s.handleReclaudeOrgs))
 	mux.HandleFunc("GET /api/reclaude/gateway", a.require(s.handleReclaudeGateway))
 	mux.HandleFunc("POST /api/reclaude/org", a.require(s.handleReclaudeOrg))
+	mux.HandleFunc("GET /api/reclaude/org/bind", a.require(s.handleReclaudeOrgBindState))
+	mux.HandleFunc("POST /api/reclaude/org/bind", a.require(s.handleReclaudeOrgBind))
 	mux.HandleFunc("POST /api/reclaude/gateway", a.require(s.handleReclaudeGatewaySet))
 	mux.HandleFunc("POST /api/reclaude/gateway/test", a.require(s.handleReclaudeGatewayTest))
 	mux.HandleFunc("POST /api/reclaude/gateway/reset", a.require(s.handleReclaudeGatewayReset))
@@ -151,8 +188,18 @@ func (s *Server) routes() http.Handler {
 		mux.HandleFunc("GET "+p, handleIcon)
 	}
 	mux.Handle("GET /", newStatic())
+	var root http.Handler = mux
+	if s.cfg.HubOnly {
+		root = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if !hubOnlyAllowed(r.URL.Path) {
+				writeErr(w, http.StatusNotFound, "这台只当网页主机，不跑对话：在页面上选一台机器")
+				return
+			}
+			mux.ServeHTTP(w, r)
+		})
+	}
 	if s.nodes == nil {
-		return securityHeaders(gzipAPI(mux))
+		return securityHeaders(gzipAPI(root))
 	}
 	// /n/<节点名>/… 什么方法都有，和 mux 里按方法登记的 "GET /" 放不到一起，单独分出去
 	proxy := a.require(s.nodes.handleProxy)
@@ -172,7 +219,7 @@ func (s *Server) routes() http.Handler {
 			proxy(w, r)
 			return
 		}
-		mux.ServeHTTP(w, r)
+		root.ServeHTTP(w, r)
 	})))
 }
 

@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from 'react'
-import { ChevronRightIcon, GaugeIcon, Loader2Icon, RefreshCwIcon, RotateCcwIcon, TriangleAlertIcon } from 'lucide-react'
+import { useCallback, useEffect, useEffectEvent, useId, useState, useSyncExternalStore, type ReactNode } from 'react'
+import { ChevronRightIcon, ExternalLinkIcon, GaugeIcon, Loader2Icon, RefreshCwIcon, RotateCcwIcon, TriangleAlertIcon } from 'lucide-react'
 import { toast } from 'sonner'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -7,43 +7,185 @@ import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/component
 import { Input } from '@/components/ui/input'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Switch } from '@/components/ui/switch'
+import { MachineIcon } from '@/components/machines'
 import { SettingsSection as Section } from '@/components/settings-section'
-import { api, type GatewayResult, type KV, type ReclaudeInfo, type ReclaudeOrg } from '@/lib/api'
-import { href } from '@/lib/route'
+import { useData } from '@/hooks/use-data'
+import { api, type GatewayResult, type KV, type Machine, type ReclaudeBind, type ReclaudeInfo, type ReclaudeOrg } from '@/lib/api'
+import { HOST, hostPath } from '@/lib/host'
+import { href, hrefOn } from '@/lib/route'
 import { cn } from '@/lib/utils'
 
 // 设置页的 reclaude 一页：开关（起 claude 的地方换成 reclaude）、状态、组织（reclaude org）、网关（reclaude config gateway）。
-// 都是 VPS 上的状态，后端每次现问 reclaude（见 ../../reclaude.go）。几块分开取：
+// 每台机器上的 reclaude 各是各的（登录、组织、网关、daemon），后端每次现问那台上的 reclaude（见 ../../reclaude.go）。
+// 连着节点时最上面一排列出每台的概况，点哪台就换到哪台，下面几块管的是现在看的这台（lib/host.ts）。几块分开取：
 // 网关那条要先同步配置，慢的时候四五十秒，不能让整页等它
 
 const get = (list: KV[] | undefined, key: string) => list?.find((x) => x.key === key)?.value
 
-// 还没登录 reclaude 时，引导去网页终端里 `reclaude login`（设备码登录，要开浏览器授权）
-const loginTerm = href.term('sh-reclaude', { mode: 'shell' })
-
 type Load<T> = { data: T | null; error: string; loading: boolean; reload: () => void; set: (data: T) => void }
 
-// path 为 null 时不取。连着 reload 时只认最后一次的结果
-function useLoad<T>(path: string | null): Load<T> {
-  const [data, setData] = useState<T | null>(null)
-  const [error, setError] = useState('')
-  const [loading, setLoading] = useState(false)
-  const seq = useRef(0)
+// 取回来的东西按「哪台机器 + 哪个接口」记在模块里，不跟着页面拆：机器那一排和下面几块用的是同一份
+// （切了组织、刷新了，两边一起变）；换了机器、离开设置页再回来，也先画上次的，同时再问一遍
+type Entry = { data: unknown; error: string; loading: boolean }
+const EMPTY: Entry = { data: null, error: '', loading: false }
+const entries = new Map<string, Entry>()
+const seqs = new Map<string, number>()
+const subs = new Set<() => void>()
+const subscribe = (cb: () => void) => {
+  subs.add(cb)
+  return () => {
+    subs.delete(cb)
+  }
+}
+
+function put(key: string, patch: Partial<Entry>) {
+  entries.set(key, { ...(entries.get(key) ?? EMPTY), ...patch })
+  subs.forEach((f) => f())
+}
+
+// 连着问时只认最后一次的结果
+function fetchEntry(key: string, host: string, path: string) {
+  const n = (seqs.get(key) ?? 0) + 1
+  seqs.set(key, n)
+  const latest = () => seqs.get(key) === n
+  put(key, { loading: true, error: '' })
+  api(hostPath(path, host), { hub: true })
+    .then((data) => latest() && put(key, { data, loading: false }))
+    .catch((e: Error) => latest() && put(key, { error: e.message, loading: false }))
+}
+
+// path 为 null 时不取。host：问哪台，默认现在看的这台
+function useLoad<T>(path: string | null, host = HOST): Load<T> {
+  const key = path ? `${host}\n${path}` : ''
+  const entry = useSyncExternalStore(subscribe, () => (key && entries.get(key)) || EMPTY)
   const reload = useCallback(() => {
-    if (!path) return
-    const n = ++seq.current
-    setLoading(true)
-    setError('')
-    api<T>(path)
-      .then((d) => n === seq.current && setData(d))
-      .catch((e) => n === seq.current && setError(e.message))
-      .finally(() => n === seq.current && setLoading(false))
-  }, [path])
-  useEffect(reload, [reload])
-  return { data, error, loading, reload, set: setData }
+    if (path) fetchEntry(key, host, path)
+  }, [key, host, path])
+  // 挂上时问一遍；机器那一排正在问同一个的话就等它那次
+  useEffect(() => {
+    if (!entries.get(key)?.loading) reload()
+  }, [key, reload])
+  const set = useCallback((data: T) => {
+    if (key) put(key, { data })
+  }, [key])
+  return { data: entry.data as T | null, error: entry.error, loading: entry.loading, reload, set }
 }
 
 export function ReclaudeSettings() {
+  return (
+    <>
+      <MachinePicker />
+      <HereSettings />
+    </>
+  )
+}
+
+// 有两台以上机器时最上面一排：每台的 reclaude 一眼看清，点哪台就管哪台。
+// 点了是换到那台机器（地址里的 @macs，和侧栏顶上选机器一样），所以下面几块、页头那句都跟着是它的
+function MachinePicker() {
+  const { machines } = useData()
+  if (machines.length < 2) return null
+  return (
+    <Section title="机器" desc="每台机器上的 reclaude 各管各的：登录、组织、网关、daemon 都分开">
+      <div className="grid gap-2.5 sm:grid-cols-2">
+        {machines.map((m) => (
+          <MachineCard key={m.host} m={m} />
+        ))}
+      </div>
+    </Section>
+  )
+}
+
+// daemon 加网关合成一句；没在跑不算坏：下次起 reclaude 时它自己会启动
+function daemonState(st: KV[] | undefined): { ok: boolean | undefined; text: string } {
+  const running = get(st, 'daemon_running')
+  if (running === 'false') return { ok: undefined, text: 'daemon 没在跑' }
+  if (running !== 'true') return { ok: undefined, text: '状态未知' }
+  if (get(st, 'daemon_reachable') === 'false') return { ok: false, text: 'daemon 连不上' }
+  if (get(st, 'gateway_healthy') === 'false') return { ok: false, text: '网关不通' }
+  return { ok: true, text: '运行中' }
+}
+
+function MachineCard({ m }: { m: Machine }) {
+  const info = useLoad<ReclaudeInfo>(m.online ? '/api/reclaude' : null, m.host)
+  const installed = m.online && !!info.data?.installed
+  const status = useLoad<{ status: KV[] }>(installed ? '/api/reclaude/status' : null, m.host)
+  const orgs = useLoad<{ orgs: ReclaudeOrg[] }>(installed ? '/api/reclaude/orgs' : null, m.host)
+  const here = m.host === HOST
+  const daemon = daemonState(status.data?.status)
+  const org = orgs.data?.orgs.find((o) => o.current)
+
+  let detail: ReactNode
+  if (!m.online) detail = <p className="text-muted-foreground">没连上，连上了才问得到</p>
+  else if (info.error && !info.data) detail = <p className="truncate text-destructive">读不到：{info.error}</p>
+  else if (!info.data) detail = <Skeleton className="h-4 w-3/4" />
+  else if (!installed) detail = <p className="text-muted-foreground">没装 reclaude{info.data.enabled && ' · 开关却开着，新终端起不来'}</p>
+  else
+    detail = (
+      <>
+        <div className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1">
+          {status.data ? (
+            <>
+              <Dot ok={daemon.ok} />
+              <span className={cn(daemon.ok === false && 'text-destructive')}>{daemon.text}</span>
+            </>
+          ) : status.error ? (
+            <span className="text-destructive">状态读不到</span>
+          ) : (
+            <Skeleton className="h-4 w-14" />
+          )}
+          {info.data.version && (
+            <span className="text-muted-foreground">
+              · <span className="font-mono">{info.data.version}</span>
+            </span>
+          )}
+          <span className="text-muted-foreground">· 新终端用 {info.data.enabled ? 'reclaude' : 'claude'}</span>
+        </div>
+        <div className="flex min-w-0 items-baseline gap-2">
+          <span className="shrink-0 text-muted-foreground">组织</span>
+          {org ? (
+            <span className="min-w-0 truncate">
+              {org.name}
+              {org.type && <span className="text-muted-foreground"> · {org.type}</span>}
+            </span>
+          ) : orgs.error ? (
+            <span className="min-w-0 truncate text-destructive">列不出来，多半还没登录</span>
+          ) : orgs.data ? (
+            <span className="text-muted-foreground">—</span>
+          ) : (
+            <Skeleton className="h-4 w-32" />
+          )}
+        </div>
+      </>
+    )
+
+  const body = (
+    <>
+      <div className="flex h-6 items-center gap-2.5">
+        <MachineIcon m={m} />
+        <span className={cn('min-w-0 flex-1 truncate text-sm font-medium', !m.online && 'text-muted-foreground')}>{m.name}</span>
+        {here && <Badge className="shrink-0">正在看</Badge>}
+      </div>
+      <div className="mt-2.5 space-y-1.5 text-xs">{detail}</div>
+    </>
+  )
+  const box = 'block min-w-0 rounded-xl border px-4 py-3.5'
+  if (here) return <div aria-current="true" className={cn(box, 'border-primary bg-primary/5')}>{body}</div>
+  if (!m.online) return <div className={cn(box, 'bg-muted/30')}>{body}</div>
+  return (
+    <a
+      href={hrefOn(m.host).settings('reclaude')}
+      title={`管理 ${m.name} 上的 reclaude`}
+      className={cn(box, 'outline-none transition-colors hover:bg-muted/50 focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50')}
+    >
+      {body}
+    </a>
+  )
+}
+
+function HereSettings() {
+  const { name } = useData()
+  const here = name || HOST || '这台机器'
   const base = useLoad<ReclaudeInfo>('/api/reclaude')
   const info = base.data
   const installed = !!info?.installed // 装了才去问下面几块
@@ -83,7 +225,7 @@ export function ReclaudeSettings() {
 
   return (
     <>
-      <EnableSwitch info={info} onChange={(enabled) => base.set({ ...info, enabled })} />
+      <EnableSwitch info={info} here={here} onChange={(enabled) => base.set({ ...info, enabled })} />
       {info.installed && (
         <>
           <Section title="状态" desc={<code>reclaude status</code>} action={refresh}>
@@ -96,6 +238,7 @@ export function ReclaudeSettings() {
               {(d) => (
                 <Orgs
                   orgs={d.orgs}
+                  here={here}
                   onChanged={() => {
                     orgs.reload()
                     status.reload()
@@ -154,7 +297,7 @@ function Problem({ children, className }: { children: ReactNode; className?: str
   )
 }
 
-function EnableSwitch({ info, onChange }: { info: ReclaudeInfo; onChange: (enabled: boolean) => void }) {
+function EnableSwitch({ info, here, onChange }: { info: ReclaudeInfo; here: string; onChange: (enabled: boolean) => void }) {
   const [saving, setSaving] = useState(false)
   const id = useId()
 
@@ -163,7 +306,7 @@ function EnableSwitch({ info, onChange }: { info: ReclaudeInfo; onChange: (enabl
     try {
       await api('/api/reclaude/enabled', { method: 'POST', body: { enabled } })
       onChange(enabled)
-      toast.success(enabled ? '之后新开的终端都用 reclaude' : '换回 claude 了，之后新开的终端用 claude')
+      toast.success(enabled ? `${here} 上之后新开的终端都用 reclaude` : `${here} 换回 claude 了，之后新开的终端用 claude`)
     } catch (e) {
       toast.error((e as Error).message)
     } finally {
@@ -186,7 +329,7 @@ function EnableSwitch({ info, onChange }: { info: ReclaudeInfo; onChange: (enabl
             )}
           </div>
           <p id={`${id}-desc`} className="text-xs text-muted-foreground">
-            网页终端、Remote Control 里起 claude 的地方都换成 <code>reclaude</code>，参数不变。
+            {here} 上的网页终端、Remote Control 里起 claude 的地方都换成 <code>reclaude</code>，参数不变。
             只影响之后新开的，已经在跑的终端不变。
           </p>
           {info.path && <p className="truncate font-mono text-2xs text-muted-foreground">{info.path}</p>}
@@ -202,7 +345,7 @@ function EnableSwitch({ info, onChange }: { info: ReclaudeInfo; onChange: (enabl
       </div>
       {!info.installed && (
         <Problem>
-          这台机器上没找到 reclaude（按 RCWEB_RECLAUDE_BIN、PATH、~/.local/bin 的顺序找）。在它上面装好后执行一次 <code>reclaude setup</code>，再回来刷新。
+          {here} 上没找到 reclaude（按 RCWEB_RECLAUDE_BIN、PATH、~/.local/bin 的顺序找）。在它上面装好后执行一次 <code>reclaude setup</code>，再回来刷新。
           {info.enabled && '\n开关还开着：现在新开的终端起不来 claude，关掉就换回 claude。'}
         </Problem>
       )}
@@ -266,13 +409,14 @@ function StatusCard({ status: st }: { status: KV[] }) {
   )
 }
 
+// 还没登录 reclaude 时，引导去这台机器的网页终端里 `reclaude login`（设备码登录，要开浏览器授权）
 function OrgsError({ error }: { error: string }) {
   return (
     <Problem>
       {error}
       {'\n'}
       还没登录的话，到
-      <a href={loginTerm} className="mx-1 underline underline-offset-2">
+      <a href={href.term('sh-reclaude', { mode: 'shell' })} className="mx-1 underline underline-offset-2">
         网页终端
       </a>
       里执行 <code>reclaude login</code>。
@@ -280,15 +424,19 @@ function OrgsError({ error }: { error: string }) {
   )
 }
 
-function Orgs({ orgs, onChanged }: { orgs: ReclaudeOrg[]; onChanged: () => void }) {
+// reclaude v1.5 起一台机器能绑好几个组织，只能切到绑定了的。没绑定的给「绑定」：后台跑 `reclaude org bind`，
+// 它给出授权链接后一直等，页面把链接摆出来，隔几秒问一次，授权完自己刷新（见 ../../reclaude.go 的 handleReclaudeOrgBind）
+function Orgs({ orgs, here, onChanged }: { orgs: ReclaudeOrg[]; here: string; onChanged: () => void }) {
   const [switching, setSwitching] = useState('')
+  const [binding, setBinding] = useState('') // 正在要授权链接的组织
+  const [bind, setBind] = useState<ReclaudeBind | null>(null) // 正在等授权的那一个
 
   // 点「切换」就是要换，换错了再点回去就行，不另外问；后果写在提示条上
   async function use(o: ReclaudeOrg) {
     setSwitching(o.id)
     try {
       const r = await api<{ output: string }>('/api/reclaude/org', { method: 'POST', body: { id: o.id } })
-      toast.success(r.output || `已切换到「${o.name}」`, { description: '之后新起的 reclaude 用这个组织的账号和额度' })
+      toast.success(r.output || `已切换到「${o.name}」`, { description: `${here} 上之后新起的 reclaude 用这个组织的账号和额度` })
       onChanged()
     } catch (e) {
       toast.error((e as Error).message)
@@ -297,34 +445,117 @@ function Orgs({ orgs, onChanged }: { orgs: ReclaudeOrg[]; onChanged: () => void 
     }
   }
 
+  async function startBind(o: ReclaudeOrg) {
+    setBinding(o.id)
+    try {
+      setBind(await api<ReclaudeBind>('/api/reclaude/org/bind', { method: 'POST', body: { id: o.id } }))
+    } catch (e) {
+      toast.error((e as Error).message)
+    } finally {
+      setBinding('')
+    }
+  }
+
+  // 刷新了页面、或者换了个浏览器打开：还在等授权的接着显示
+  useEffect(() => {
+    api<{ bind: ReclaudeBind | null }>('/api/reclaude/org/bind')
+      .then((r) => r.bind?.state === 'waiting' && setBind(r.bind))
+      .catch(() => {})
+  }, [])
+
+  // 绑完了（或者失败、被别的顶掉了）：收起链接，说一声
+  const settle = useEffectEvent((b: ReclaudeBind | null) => {
+    setBind(null)
+    if (!b) return
+    const name = orgs.find((o) => o.id === b.id)?.name ?? b.id
+    if (b.state === 'done') {
+      toast.success(`「${name}」绑定好了`, { description: b.output || '点「切换」就能用它' })
+      onChanged()
+    } else toast.error(b.output || `「${name}」没绑上`)
+  })
+
+  const waiting = bind?.state === 'waiting' ? bind.id : ''
+  useEffect(() => {
+    if (!waiting) return
+    const t = setInterval(() => {
+      api<{ bind: ReclaudeBind | null }>('/api/reclaude/org/bind')
+        .then(({ bind: b }) => {
+          if (b?.id === waiting && b.state === 'waiting') return
+          settle(b?.id === waiting ? b : null)
+        })
+        .catch(() => {})
+    }, 2500)
+    return () => clearInterval(t)
+  }, [waiting])
+
   if (orgs.length === 0) return <p className="text-xs text-muted-foreground">reclaude 没列出任何组织。</p>
   return (
     <div className="divide-y rounded-xl border">
       {orgs.map((o) => (
-        <div key={o.id} className={cn('flex items-center gap-3 px-4 py-3.5', o.current && 'bg-primary/5')}>
-          <div className="min-w-0 flex-1">
-            <div className="flex min-w-0 items-center gap-2">
-              <span className="truncate text-sm">{o.name}</span>
-              {o.type && (
-                <Badge variant="outline" className="shrink-0">
-                  {o.type}
-                </Badge>
-              )}
+        <div key={o.id} className={cn('px-4 py-3.5', o.current && 'bg-primary/5')}>
+          <div className="flex items-center gap-3">
+            <div className="min-w-0 flex-1">
+              <div className="flex min-w-0 items-center gap-2">
+                <span className="truncate text-sm">{o.name}</span>
+                {o.type && (
+                  <Badge variant="outline" className="shrink-0">
+                    {o.type}
+                  </Badge>
+                )}
+                {o.bound === false && (
+                  <Badge variant="secondary" className="shrink-0 text-muted-foreground">
+                    未绑定
+                  </Badge>
+                )}
+              </div>
+              <div className="truncate text-xs text-muted-foreground">
+                <span className="font-mono">{o.id}</span>
+                {o.email && ` · ${o.email}`}
+              </div>
             </div>
-            <div className="truncate text-xs text-muted-foreground">
-              <span className="font-mono">{o.id}</span>
-              {o.email && ` · ${o.email}`}
-            </div>
+            {o.current ? (
+              <Badge className="shrink-0">当前</Badge>
+            ) : o.bound === false ? (
+              <Button
+                size="sm"
+                variant="outline"
+                className="shrink-0"
+                disabled={!!binding || waiting === o.id}
+                title="在这台机器上加一个这个组织的绑定，要在浏览器里授权"
+                onClick={() => startBind(o)}
+              >
+                {binding === o.id && <Loader2Icon className="animate-spin" />} 绑定
+              </Button>
+            ) : (
+              <Button size="sm" variant="outline" className="shrink-0" disabled={!!switching} onClick={() => use(o)}>
+                {switching === o.id && <Loader2Icon className="animate-spin" />} 切换
+              </Button>
+            )}
           </div>
-          {o.current ? (
-            <Badge className="shrink-0">当前</Badge>
-          ) : (
-            <Button size="sm" variant="outline" className="shrink-0" disabled={!!switching} onClick={() => use(o)}>
-              {switching === o.id && <Loader2Icon className="animate-spin" />} 切换
-            </Button>
-          )}
+          {waiting === o.id && bind?.url && <BindPrompt url={bind.url} />}
         </div>
       ))}
+    </div>
+  )
+}
+
+function BindPrompt({ url }: { url: string }) {
+  return (
+    <div className="mt-3 space-y-2.5 rounded-lg bg-muted/60 px-3.5 py-3">
+      <p className="flex items-center gap-2 text-xs">
+        <Loader2Icon className="size-3.5 shrink-0 animate-spin text-muted-foreground" />
+        在浏览器里打开授权页，用 reclaude 账号确认；授权完这里会自己刷新
+      </p>
+      <div className="flex min-w-0 items-center gap-2.5">
+        <Button size="sm" variant="outline" className="shrink-0" asChild>
+          <a href={url} target="_blank" rel="noopener noreferrer">
+            <ExternalLinkIcon /> 打开授权页
+          </a>
+        </Button>
+        <span className="min-w-0 truncate font-mono text-2xs text-muted-foreground" title={url}>
+          {url}
+        </span>
+      </div>
     </div>
   )
 }
@@ -458,7 +689,7 @@ function Gateway({ load, live, onChanged }: { load: Load<{ gateway: KV[] }>; liv
             {busy === 'test-custom' && <Loader2Icon className="animate-spin" />} 测试
           </Button>
           <Button type="submit" className="shrink-0" disabled={!customValid || !!busy}>
-            {busy === custom.trim() && <Loader2Icon className="animate-spin" />} 使用
+            {busy !== '' && busy === custom.trim() && <Loader2Icon className="animate-spin" />} 使用
           </Button>
         </form>
       </div>

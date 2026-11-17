@@ -259,7 +259,8 @@ export function RewindCard({ dialog: d, target, onChoose, onCancel, onTerminal }
         </figure>
         <p className="flex flex-wrap items-center gap-x-1.5 text-xs text-muted-foreground">
           {!hasCode ? (
-            '这条之后没改过代码'
+            // 终端列表里写的「⚠ No code restore」：插在一轮中间的那种，代码恢复不了
+            d.changes?.startsWith('⚠') ? '这条只能恢复对话，代码恢复不了' : '这条之后没改过代码'
           ) : changes ? (
             <>
               恢复代码会撤掉 <span className="font-mono text-foreground">{changes.where}</span> 的改动 <DiffStat add={changes.add} del={changes.del} />

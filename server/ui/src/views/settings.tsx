@@ -26,11 +26,12 @@ import {
 } from '@/lib/appearance'
 import { useData } from '@/hooks/use-data'
 import { isTouch } from '@/lib/format'
-import { HOST } from '@/lib/host'
+import { HOST, HUB_NAME } from '@/lib/host'
 import { href, type SettingsTab } from '@/lib/route'
 import { swapTheme } from '@/lib/theme-transition'
 import { cn } from '@/lib/utils'
 import { ChatSettings } from '@/views/settings-chat'
+import { MachineSettings } from '@/views/settings-machines'
 import { NotifySettings } from '@/views/settings-notify'
 import { QuickCommandSettings } from '@/views/settings-quick'
 import { RemoteControlSettings } from '@/views/settings-rc'
@@ -48,11 +49,12 @@ const SAMPLE = `字号和字体改了马上生效，**整个页面**都跟着变
 const total = items.reduce((sum, x) => sum + x.price, 0)
 \`\`\``
 
-// 第三项：这一页的设置存在哪。here = 现在看的这台机器上
-const TABS: [SettingsTab, string, 'browser' | 'here' | 'hub'][] = [
+// 第三项：这一页的设置存在哪。here = 现在看的这台机器上；shared = 存在主机上、所有机器共用；machines = 主机上的机器登记
+const TABS: [SettingsTab, string, 'browser' | 'here' | 'hub' | 'shared' | 'machines'][] = [
   ['appearance', '外观', 'browser'],
+  ['machines', '机器', 'machines'],
   ['chat', '对话', 'here'],
-  ['quick', '快捷命令', 'here'],
+  ['quick', '快捷命令', 'shared'],
   ['term', '终端', 'here'],
   ['notify', '通知', 'hub'],
   ['reclaude', 'reclaude', 'here'],
@@ -62,12 +64,14 @@ const TABS: [SettingsTab, string, 'browser' | 'here' | 'hub'][] = [
 export function SettingsView({ tab }: { tab: SettingsTab }) {
   const { name, machines } = useData()
   const here = name || HOST || 'VPS'
-  const hub = machines.find((m) => m.host === '')?.name || 'VPS'
+  const hub = HUB_NAME || machines.find((m) => m.host === '')?.name || 'VPS'
   const where = {
     browser: '只对这个浏览器生效',
     here: `${here} 上的设置，所有浏览器共用`,
     // 看着节点时说明白：通知不分机器，都是主机发的
     hub: `推送到哪、通知哪些存在 ${hub} 上${HOST ? `（${here} 上的会话也由它发）` : ''}；这个浏览器收不收只管这个浏览器`,
+    shared: `存在 ${hub} 上，所有机器、所有浏览器共用一套`,
+    machines: `登记在 ${hub} 上；这里加的机器都连到它`,
   }[TABS.find(([t]) => t === tab)?.[2] ?? 'browser']
   return (
     <>
@@ -102,6 +106,8 @@ export function SettingsView({ tab }: { tab: SettingsTab }) {
             <ReclaudeSettings />
           ) : tab === 'rc' ? (
             <RemoteControlSettings />
+          ) : tab === 'machines' ? (
+            <MachineSettings />
           ) : (
             <AppearanceSettings />
           )}

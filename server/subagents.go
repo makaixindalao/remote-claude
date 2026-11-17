@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bufio"
+	"bytes"
 	"cmp"
 	"encoding/json"
 	"io"
@@ -73,6 +75,21 @@ func noteAgents(agents map[string]*Subagent, line []byte) {
 	if json.Unmarshal(line, &r) != nil || r.IsSidechain {
 		return
 	}
+	noteRecord(agents, &r, false)
+}
+
+// noteSideAgents：子代理自己那个文件里的一行（整份都是 sidechain，见 room.syncAgentFilesLocked）。
+// 只收它起的后台命令：子代理再派的子代理跟着它一起结束，用不着单独记
+func noteSideAgents(agents map[string]*Subagent, line []byte) {
+	var r agentRecord
+	if json.Unmarshal(line, &r) != nil {
+		return
+	}
+	noteRecord(agents, &r, true)
+}
+
+// noteRecord：shellsOnly = 只收后台命令
+func noteRecord(agents map[string]*Subagent, r *agentRecord, shellsOnly bool) {
 	if r.Type == "attachment" {
 		var text string
 		if r.Attachment != nil && r.Attachment.Type == "queued_command" && json.Unmarshal(r.Attachment.Prompt, &text) == nil {
@@ -109,10 +126,11 @@ func noteAgents(agents map[string]*Subagent, line []byte) {
 					Background  any    `json:"run_in_background"`
 				}
 				_ = json.Unmarshal(b.Input, &in)
-				if in.Background == true || in.Background == "true" {
-					agents[b.ID] = &Subagent{Kind: "shell", ToolUseID: b.ID, Description: in.Description, Step: oneLine(in.Command, 120),
-						Background: true, StartedAt: stampedAt("", r.Timestamp).t}
-				}
+				bg := in.Background == true || in.Background == "true"
+				// 前台的也记一条，但先标成结束（done）：claude 等不动的前台命令会挪到后台接着跑，
+				// 那时候才有 backgroundTaskId（见下面的 tool_result）。不记的话页面上只能说「认不出是哪条」
+				agents[b.ID] = &Subagent{Kind: "shell", ToolUseID: b.ID, Description: in.Description, Step: oneLine(in.Command, 120),
+					Background: bg, StartedAt: stampedAt("", r.Timestamp).t, done: !bg}
 			case "Monitor":
 				var in struct {
 					Command     string `json:"command"`
@@ -122,6 +140,9 @@ func noteAgents(agents map[string]*Subagent, line []byte) {
 				agents[b.ID] = &Subagent{Kind: "shell", Type: "monitor", ToolUseID: b.ID, Description: in.Description, Step: oneLine(in.Command, 120),
 					Background: true, StartedAt: stampedAt("", r.Timestamp).t}
 			case "Agent", "Task":
+				if shellsOnly {
+					continue
+				}
 				var in struct {
 					Description string `json:"description"`
 					Type        string `json:"subagent_type"`
@@ -159,7 +180,9 @@ func noteAgents(agents map[string]*Subagent, line []byte) {
 			}
 			_ = json.Unmarshal(r.ToolUseResult, &res)
 			if res.Resumed != "" {
-				resumeAgent(agents, res.Resumed, stampedAt("", r.Timestamp).t)
+				if !shellsOnly {
+					resumeAgent(agents, res.Resumed, stampedAt("", r.Timestamp).t)
+				}
 				continue
 			}
 			a := agents[b.ToolUseID]
@@ -170,6 +193,10 @@ func noteAgents(agents map[string]*Subagent, line []byte) {
 				// 真在后台跑起来了才有 task id；被拦下、出错的就没有
 				if a.AgentID = cmp.Or(res.TaskID, res.Monitor); a.AgentID == "" {
 					a.done = true
+				} else if a.done {
+					// 前台跑的，claude 等到超时就把它挪到后台（结果里带 backgroundTaskId）：从现在起是一条后台命令。
+					// StartedAt 不动 —— 它从发出那一刻就在跑，页面上要显示的是这个
+					a.done, a.Background = false, true
 				}
 				continue
 			}
@@ -221,6 +248,77 @@ func resumeAgent(agents map[string]*Subagent, id string, at int64) {
 	}
 	agents["agent:"+id] = &Subagent{AgentID: id, Background: true, StartedAt: at}
 }
+
+// syncAgentFilesLocked：子代理自己那些文件（subagents/agent-*.jsonl）里起的后台命令也收进同一张表。
+// 这些调用不写在主会话文件里，可子代理交完活结束以后它起的后台命令还在转，TUI 状态栏照样算在「N shells」里 ——
+// 不收的话页面上就是标着「后台运行中」却一条也列不出来。
+// 只在状态栏的数对不上时才来扫一遍（见 runningTasksLocked）：按文件记着读到哪儿了，之后每次只读新追加的那段。
+// 返回这次有没有认出新东西
+func (rm *room) syncAgentFilesLocked() bool {
+	if rm.path == "" {
+		return false
+	}
+	files, _ := filepath.Glob(filepath.Join(subagentDir(rm.path), "agent-*.jsonl"))
+	if len(files) == 0 {
+		return false
+	}
+	if rm.agentOff == nil {
+		rm.agentOff = map[string]int64{}
+	}
+	if rm.agents == nil {
+		rm.agents = map[string]*Subagent{}
+	}
+	noted := false
+	for _, p := range files {
+		fi, err := os.Stat(p)
+		if err != nil {
+			continue
+		}
+		off := rm.agentOff[p]
+		if fi.Size() < off { // 文件变短了（不该发生）：从头来
+			off = 0
+		}
+		if fi.Size() == off {
+			continue
+		}
+		if noteSideFile(rm.agents, p, &off) {
+			noted = true
+		}
+		rm.agentOff[p] = off
+	}
+	return noted
+}
+
+// noteSideFile 从 off 读到最后一个完整的行；行可能很长（几 MB），逐行读，不整份装进内存
+func noteSideFile(agents map[string]*Subagent, path string, off *int64) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	if _, err := f.Seek(*off, io.SeekStart); err != nil {
+		return false
+	}
+	noted := false
+	br := bufio.NewReaderSize(f, 64<<10)
+	for {
+		line, err := br.ReadBytes('\n')
+		if err != nil {
+			return noted // 最后一行还没写完：下次接着这儿读
+		}
+		*off += int64(len(line))
+		for _, k := range sideKeys {
+			if bytes.Contains(line, k) {
+				noteSideAgents(agents, line)
+				noted = true
+				break
+			}
+		}
+	}
+}
+
+// 子代理文件里只有这几种行要看：起后台命令 / 监视的，和报它们结束的
+var sideKeys = [][]byte{[]byte("run_in_background"), []byte(`"Monitor"`), []byte("backgroundTaskId"), []byte(`"taskId"`), []byte("task-notification")}
 
 // ---- 找子代理的文件 ----
 

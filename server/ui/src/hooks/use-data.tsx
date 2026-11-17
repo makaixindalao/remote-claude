@@ -3,9 +3,11 @@ import { toast } from 'sonner'
 import { AttentionSignals } from '@/components/attention'
 import { confirm } from '@/components/confirm'
 import { agentLabel, agentOf, type Agent } from '@/lib/agents'
-import { api, type Machine, type Project, type SessionInfo, type TmuxSession } from '@/lib/api'
+import { api, type Machine, type PinnedChat, type Project, type SessionInfo, type TmuxSession } from '@/lib/api'
 import { readLocal, writeLocal } from '@/lib/cache'
+import { prefetchChats } from '@/lib/chat-prefetch'
 import { HOST, hostKey } from '@/lib/host'
+import { prunePins, samePin } from '@/lib/pins'
 
 // 侧栏和首页共用的数据：项目、tmux 会话（带 claude 的状态），以及侧栏里展开了的项目各自的会话列表。
 // 页面可见时每 10 秒全刷一次；在后台时只拉 tmux 列表，好让标签页标题 / 通知知道有会话在等你。
@@ -38,6 +40,11 @@ type Data = {
   name: string // 这台机器叫什么（没问到之前是空的）
   machines: Machine[] // 打开的这台服务器 + 连在它上面的节点；只有一台时页面上不出现「机器」这回事
   offline: boolean // 现在看的是节点，而它没连着：这一页的数据都拿不到
+  // 置顶的对话（见 ../lib/pins.ts、../../../pins.go）：哪台机器上的都行，顺序是自己摆的。存在主机上，所有浏览器共用
+  pins: PinnedChat[]
+  // 置顶，或者把已经置顶的挪个位置。at = 摆在置顶那一组里的第几行（拖到两行之间就是下面那一行的号），不给 = 摆最前面
+  pinChat: (p: PinnedChat, at?: number) => void
+  unpinChat: (p: PinnedChat) => void
   archiveSession: (project: string, s: Pick<SessionInfo, 'id' | 'agent'>, archived: boolean) => Promise<void>
   deleteSession: (project: string, s: Pick<SessionInfo, 'id' | 'title' | 'agent'>) => Promise<boolean>
   // 手动改对话的名称（按会话 ID 记，见 ../../../titles.go）；title 为空 = 回到自动起的
@@ -79,6 +86,8 @@ type Cached = {
   machines?: Machine[]
 }
 const CACHE_KEY = 'data'
+// 置顶名单存在主机上、所有机器共用，所以缓存也不分机器（lib/cache.ts 的 host 给 ''）
+const PINS_KEY = 'pins'
 
 // 上一台机器的页面最后拿到的机器列表和它自己的 tmux 会话，换机器时留给下一台的页面。
 // 机器列表问的是主机，看哪台都是同一份，里面本来就带着别的机器上的 tmux 会话（最多旧一个轮询周期）——
@@ -117,6 +126,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
   const [machinesFresh, setMachinesFresh] = useState(!!seed)
   const [sessionFilter, setFilter] = useState<SessionFilter>('active')
   const [showHidden, setShowHidden] = useState(false)
+  const [pins, setPinList] = useState<PinnedChat[]>(() => readLocal<PinnedChat[]>(PINS_KEY, '') ?? [])
   const expandedRef = useRef(expanded)
   expandedRef.current = expanded
   const filterRef = useRef(sessionFilter)
@@ -148,17 +158,27 @@ export function DataProvider({ children }: { children: ReactNode }) {
     [],
   )
 
+  // 置顶名单问的也是主机（哪台机器上的对话都记在那一份里）
+  const refreshPins = useCallback(
+    () =>
+      api<PinnedChat[]>('/api/pins', { hub: true })
+        .then(setPinList)
+        .catch(() => {}),
+    [],
+  )
+
   const refresh = useCallback(async () => {
     const [p, t] = await Promise.allSettled([
       api<Project[]>('/api/projects'),
       api<TmuxSession[]>('/api/tmux'),
       loadSessions([...expandedRef.current]),
       refreshMachines(),
+      refreshPins(),
     ])
     if (p.status === 'fulfilled') setProjects(p.value)
     if (t.status === 'fulfilled') setTmux(t.value)
     setFresh(true)
-  }, [loadSessions, refreshMachines])
+  }, [loadSessions, refreshMachines, refreshPins])
 
   // 装了哪些 CLI、叫什么不会变，登录后问一次
   useEffect(() => {
@@ -261,6 +281,48 @@ export function DataProvider({ children }: { children: ReactNode }) {
     },
     [refresh],
   )
+
+  // 哪台机器上现在有哪些 tmux 会话，只放拿得准的（服务器答过了、那台机器连着、列表也到了）：
+  // 清置顶名单时用它分辨「对话结束了」和「这会儿问不到」（lib/pins.ts 的 prunePins）
+  const known = useMemo(() => {
+    const m = new Map<string, string[]>()
+    if (fresh && !offline) m.set(HOST, tmux.map((t) => t.name))
+    for (const x of machines) if (x.host !== HOST && x.online && x.sessions) m.set(x.host, x.sessions.map((t) => t.name))
+    return m
+  }, [fresh, offline, tmux, machines])
+
+  // 置顶名单整份存（置顶、取消、调顺序都是它，见 ../../../pins.go）。先在页面上改掉，服务器答了再按它那份摆；
+  // 顺手把确实结束了的对话从名单里清掉
+  const savePins = useCallback(
+    async (next: PinnedChat[]) => {
+      const list = prunePins(next, known)
+      setPinList(list)
+      try {
+        setPinList(await api<PinnedChat[]>('/api/pins', { method: 'POST', body: { pins: list }, hub: true }))
+      } catch (e) {
+        toast.error((e as Error).message)
+        void refreshPins() // 没存上：回到服务器那份，别让页面上摆着没存住的顺序
+      }
+    },
+    [known, refreshPins],
+  )
+
+  const pinChat = useCallback(
+    (p: PinnedChat, at?: number) => {
+      const was = pins.findIndex((x) => samePin(x, p))
+      const rest = was < 0 ? pins : [...pins.slice(0, was), ...pins.slice(was + 1)]
+      // 拖的那一行本来在落点上面：它一拿走，下面的都往上挪一格
+      let i = at ?? 0
+      if (was >= 0 && was < i) i--
+      i = Math.max(0, Math.min(i, rest.length))
+      const next = [...rest.slice(0, i), p, ...rest.slice(i)]
+      if (next.length === pins.length && next.every((x, k) => samePin(x, pins[k]))) return // 还是原来那个位置
+      void savePins(next)
+    },
+    [pins, savePins],
+  )
+
+  const unpinChat = useCallback((p: PinnedChat) => void savePins(pins.filter((x) => !samePin(x, p))), [pins, savePins])
 
   // 隐藏的都取消了，「显示隐藏的」也跟着关掉：不然下次再隐藏一个，它还摆在那儿
   const anyHidden = projects.some((p) => p.hidden)
@@ -372,10 +434,22 @@ export function DataProvider({ children }: { children: ReactNode }) {
     [refresh],
   )
 
+  // 每台机器上的对话都在后台预取一份进浏览器（lib/chat-prefetch.ts）：切过去第一屏是现成的，节点上的也不用等
+  useEffect(() => {
+    if (!fresh) return
+    prefetchChats([
+      ...liveTmux.map((session) => ({ host: HOST, session })),
+      ...machines.filter((m) => m.host !== HOST && m.online).flatMap((m) => (m.sessions ?? []).map((session) => ({ host: m.host, session }))),
+    ])
+  }, [fresh, liveTmux, machines])
+
   // 服务器的到了就记下来，下次打开先用它
   useEffect(() => {
     if (fresh) writeLocal(CACHE_KEY, { projects, tmux, sessions, agents, name, machines } satisfies Cached)
   }, [fresh, projects, tmux, sessions, agents, name, machines])
+  useEffect(() => {
+    if (fresh) writeLocal(PINS_KEY, pins, '')
+  }, [fresh, pins])
   // 也留一份给换机器之后的页面（见 carry）
   useEffect(() => {
     if (fresh && machinesFresh) carry = { host: HOST, at: Date.now(), machines, tmux }
@@ -395,6 +469,9 @@ export function DataProvider({ children }: { children: ReactNode }) {
       name,
       machines,
       offline,
+      pins,
+      pinChat,
+      unpinChat,
       refresh,
       toggleProject,
       showHidden,
@@ -419,6 +496,9 @@ export function DataProvider({ children }: { children: ReactNode }) {
       name,
       machines,
       offline,
+      pins,
+      pinChat,
+      unpinChat,
       refresh,
       toggleProject,
       showHidden,

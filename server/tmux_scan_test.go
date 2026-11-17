@@ -312,6 +312,40 @@ func TestScanAndReapRealTmux(t *testing.T) {
 			t.Errorf("%s: 还在=%v，应该是 %v", name, !alive, alive)
 		}
 	}
+	// 对话：停着的到时间自动归档（结束 tmux 会话，会话记录标成已归档）；有页面开着的不动
+	week := (defaultChatArchiveDays * 24 * time.Hour).Milliseconds()
+	for _, name := range []string{"cc-app", "cx-app"} {
+		if x := find(name); x.Used == 0 || x.ArchiveAt != x.Used+week {
+			t.Errorf("%s 该在 %d 天后归档: %+v", name, defaultChatArchiveDays, x)
+		}
+	}
+	for _, name := range []string{"busy", "job"} {
+		if x := find(name); x.ArchiveAt != 0 {
+			t.Errorf("%s 是终端，不归档: %+v", name, x)
+		}
+	}
+	// 报 hooks 的 claude（rcweb 起的那种）：有会话 ID，归档时记上
+	newSession("cc-hook", filepath.Join(bin, "claude")+" 300")
+	s.status.event("cc-hook", agentClaude, hookInput{Event: "SessionStart", SessionID: "hook-sid", Cwd: proj})
+	if x := find("cc-hook"); x.Status != "idle" || x.ArchiveAt != x.Used+week {
+		t.Fatalf("cc-hook: %+v", x)
+	}
+	s.status.watch("cc-app", true)
+	s.reapTerminals(time.Now().UnixMilli() + week + time.Hour.Milliseconds())
+	if s.tmuxHas("cx-app") || s.tmuxHas("cc-hook") || !s.archive.has("hook-sid") {
+		t.Errorf("没归档: cx-app 还在=%v cc-hook 还在=%v", s.tmuxHas("cx-app"), s.tmuxHas("cc-hook"))
+	}
+	if _, ok := s.status.get("cc-hook"); ok {
+		t.Error("cc-hook 的状态没清掉")
+	}
+	if !s.tmuxHas("cc-app") || s.archive.has(sid) {
+		t.Error("开着对话页的 cc-app 不该归档")
+	}
+	s.status.watch("cc-app", false)
+	if x := find("cc-app"); x.ArchiveAt < time.Now().UnixMilli()+week-time.Minute.Milliseconds() {
+		t.Errorf("看过以后重新计时: %+v", x)
+	}
+
 	// 关掉自动清理
 	newSession("idle2")
 	for i := 0; i < 100 && find("idle2").ExpiresAt == 0; i++ {

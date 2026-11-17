@@ -36,6 +36,7 @@ type agentState struct {
 	Name      string `json:"name,omitempty"`     // claude 自己给它起的名称（终端的标题，见 titles.go）；显示时比 Title 优先
 	Pending   string `json:"pending,omitempty"`  // 正在等批准的工具
 	Since     int64  `json:"since"`              // 进入当前状态的时间（毫秒）
+	Seen      int64  `json:"seen,omitempty"`     // 最后一次有页面开着它（对话页、终端页）的时间：算「多久没用了」（见 chat_archive.go）
 	Activity  string `json:"activity,omitempty"` // running 时在干嘛：thinking / tool:<工具名>
 
 	// 网页对话用（见 chat.go）
@@ -46,10 +47,17 @@ type agentState struct {
 	ModelAt    int64  `json:"modelAt,omitempty"`    // Model 是什么时候定的（毫秒）：和会话文件里 /model 的回显比谁新
 	EffortAt   int64  `json:"effortAt,omitempty"`   // 同上，Effort 的
 	Window     int    `json:"window,omitempty"`     // 上下文窗口多大（状态栏 JSON 的 context_window_size）；0 = 不知道
+	// ultracode：on / off，起的时候定的、网页上切的；空 = 没定过（扫出来的 claude），只看会话文件。
+	// 和会话文件里的回显、ultra_effort_enter/exit 比谁新（chat.go infoLocked）
+	Ultracode   string `json:"ultracode,omitempty"`
+	UltracodeAt int64  `json:"ultracodeAt,omitempty"`
 
 	// 没挂 hooks 的 claude：状态是扫出来的（tmux_scan.go），Pid 是那个 claude 进程
 	Scanned bool `json:"scanned,omitempty"`
 	Pid     int  `json:"pid,omitempty"`
+
+	// 休眠了（见 chat_sleep.go）：什么时候睡下的（毫秒）。tmux 会话结束了，这条留着，要用时原样接上；0 = 醒着
+	Asleep int64 `json:"asleep,omitempty"`
 }
 
 // hookInput：claude 传给 hook 的 JSON（stdin），只取用得到的字段
@@ -91,6 +99,7 @@ type statusStore struct {
 	onNotice func(Notice)
 	onChange func(name string)             // 状态变了（网页对话据此马上推给页面，见 chat.go）
 	onModel  func(model, effort string)    // 某个会话实际换了模型 / effort（状态栏报的）：记成「上次用的」，新对话默认用它
+	onSync   func(map[string]agentState)   // 扫完 tmux，还在的那些（记下开着哪些对话，开机续上用，见 boot_restore.go）
 	manual   func(sessionID string) string // 手动改的对话名称（titles.go）；通知里写是哪个会话时用
 }
 
@@ -219,8 +228,9 @@ func (st *statusStore) event(name, agent string, in hookInput) {
 			notice = &Notice{Kind: "error", Title: who + " 出错了"}
 		}
 	case "SessionEnd":
-		// /clear 和会话里 /resume 换会话也会先发 SessionEnd，紧跟着 SessionStart，不算结束
-		if in.Reason != "clear" && in.Reason != "resume" {
+		// /clear 和会话里 /resume 换会话也会先发 SessionEnd，紧跟着 SessionStart，不算结束；
+		// 休眠时结束 tmux 会话，claude 退出也会报，那条要留着
+		if in.Reason != "clear" && in.Reason != "resume" && a.Asleep == 0 {
 			delete(st.m, name)
 		}
 	}
@@ -293,17 +303,49 @@ func (st *statusStore) chat(name string) (agentState, bool) {
 	return a, ok && chatAgent(a.Agent)
 }
 
-// chats：现在所有的网页对话（tmux 会话名 → 状态）
+// chats：现在所有醒着的网页对话（tmux 会话名 → 状态）。睡着的没有 TUI 可看，见 asleep
 func (st *statusStore) chats() map[string]agentState {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	out := map[string]agentState{}
 	for name, a := range st.m {
-		if chatAgent(a.Agent) {
+		if chatAgent(a.Agent) && a.Asleep == 0 {
 			out[name] = *a
 		}
 	}
 	return out
+}
+
+// asleep：休眠着的网页对话（见 chat_sleep.go）
+func (st *statusStore) asleep() map[string]agentState {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	out := map[string]agentState{}
+	for name, a := range st.m {
+		if chatAgent(a.Agent) && a.Asleep > 0 {
+			out[name] = *a
+		}
+	}
+	return out
+}
+
+// dropAsleep：睡着的对话不要了（结束、归档、删除）。不是睡着的不动，返回 false
+func (st *statusStore) dropAsleep(name string) bool {
+	st.mu.Lock()
+	a := st.m[name]
+	if a == nil || a.Asleep == 0 {
+		st.mu.Unlock()
+		return false
+	}
+	delete(st.m, name)
+	delete(st.watchers, name)
+	st.saveLocked()
+	changed := st.onChange
+	st.mu.Unlock()
+	if changed != nil {
+		changed(name)
+	}
+	return true
 }
 
 // codexHeld：别的窗格里的 codex 现在认着的会话（会话 ID）。给 except 这个窗格认会话文件时不能抢它们的
@@ -396,11 +438,15 @@ func (st *statusStore) watch(name string, on bool) {
 		st.watchers[name]++
 		if a := st.m[name]; a != nil && a.Status == "done" {
 			st.setLocked(a, "idle")
-			st.saveLocked()
 			seen = true
 		}
 	} else if st.watchers[name]--; st.watchers[name] <= 0 {
 		delete(st.watchers, name)
+	}
+	// 打开、关掉（看到什么时候为止）都记一笔：光看不说话也算用着，不会被当成没人用的自动归档
+	if a := st.m[name]; a != nil {
+		a.Seen = time.Now().UnixMilli()
+		st.saveLocked()
 	}
 	changed := st.onChange
 	st.mu.Unlock()
@@ -424,6 +470,9 @@ func (st *statusStore) sync(list []TmuxSession, activity map[string]int64, bg ma
 	now := time.Now()
 	for name, a := range st.m {
 		if !alive[name] {
+			if a.Asleep > 0 {
+				continue // 睡着的本来就没有 tmux 会话（也不算「还在的」：开机不用续，见 boot_restore.go）
+			}
 			delete(st.m, name)
 			changed = true
 			continue
@@ -448,6 +497,9 @@ func (st *statusStore) sync(list []TmuxSession, activity map[string]int64, bg ma
 	}
 	if changed {
 		st.saveLocked()
+	}
+	if st.onSync != nil {
+		st.onSync(out)
 	}
 	return out
 }

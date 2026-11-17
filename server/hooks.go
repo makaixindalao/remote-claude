@@ -94,16 +94,33 @@ func (s *Server) hookHost() (host, port string, ok bool) {
 // claudeHookSettings：给 `claude --settings` 的 JSON。name 是这个 claude 所在的 tmux 会话，写进回调地址里。
 // 拿不到 token、找不到 curl 时返回空串（不挂 hooks，claude 照常跑，只是没有状态和通知）
 func (s *Server) claudeHookSettings(name string) string {
-	if s.hookToken == "" {
+	return settingsJSON(s.claudeHookMap(name))
+}
+
+// settingsJSON：给 --settings 的那一串；空的就是空串
+func settingsJSON(settings map[string]any) string {
+	if len(settings) == 0 {
 		return ""
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false) // 回调地址里的 & 别变成 &
+	_ = enc.Encode(settings)
+	return strings.TrimSpace(buf.String())
+}
+
+// claudeHookMap：claudeHookSettings 的那份设置，挂不了 hooks 时是 nil
+func (s *Server) claudeHookMap(name string) map[string]any {
+	if s.hookToken == "" {
+		return nil
 	}
 	if _, err := exec.LookPath("curl"); err != nil {
 		log.Printf("找不到 curl，终端里的 claude 不报状态")
-		return ""
+		return nil
 	}
 	host, port, ok := s.hookHost()
 	if !ok {
-		return ""
+		return nil
 	}
 	base := "http://" + net.JoinHostPort(host, port) + "/api/hook?a=claude&t=" + url.QueryEscape(name) + "&e="
 	hook := func(event string) []map[string]any {
@@ -135,11 +152,7 @@ func (s *Server) claudeHookSettings(name string) string {
 		"StopFailure":        plain("StopFailure"),
 		"SessionEnd":         plain("SessionEnd"),
 	}}
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false) // 回调地址里的 & 别变成 &
-	_ = enc.Encode(settings)
-	return strings.TrimSpace(buf.String())
+	return settings
 }
 
 // statusLineTap：claude 喂给状态栏命令的 JSON 里有它现在用的模型（model.id，带 [1m]）和 effort（effort.level），

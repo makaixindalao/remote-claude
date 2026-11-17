@@ -54,14 +54,17 @@ export function AgentsPanel({ agents, cwd }: { agents: Subagent[]; cwd?: string 
           if (a.kind === 'shell') {
             // 监视：后台盯着一条命令的输出，有动静了叫 Claude 一声
             const Icon = a.type === 'monitor' ? EyeIcon : TerminalIcon
+            // 状态栏说还有，可会话文件里认不出是哪条（rcweb 起来之前就在跑的）：只报个数，别空着
+            const unknown = !a.startedAt && !a.step
             return (
               <li key={key} className="flex min-w-0 items-start gap-2.5 px-3.5 py-2.5">
                 <Icon className="mt-0.5 size-3.5 shrink-0" style={{ color: shellTone }} />
                 <span className="min-w-0 flex-1">
                   <span className="block truncate font-medium">{a.description || (a.type === 'monitor' ? '监视' : '后台命令')}</span>
                   {a.step && <span className="mt-0.5 block truncate font-mono text-xs text-muted-foreground">{a.step}</span>}
+                  {unknown && <span className="mt-0.5 block truncate text-xs text-muted-foreground">认不出是哪条，在终端里 /tasks 能看</span>}
                 </span>
-                <span className="shrink-0 pt-px text-xs text-muted-foreground tabular-nums">{elapsed(now - a.startedAt)}</span>
+                {a.startedAt > 0 && <span className="shrink-0 pt-px text-xs text-muted-foreground tabular-nums">{elapsed(now - a.startedAt)}</span>}
               </li>
             )
           }

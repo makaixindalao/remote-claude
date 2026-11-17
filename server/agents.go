@@ -50,7 +50,7 @@ func (s *Server) agentHome(a string) string {
 	case agentGrok:
 		return s.cfg.GrokDir
 	}
-	return s.cfg.ClaudeDir
+	return s.claudeDir()
 }
 
 // availableAgents：VPS 上装了的才在页面上给选项。claude 是本项目的主角，一直算在内

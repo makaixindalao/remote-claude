@@ -52,6 +52,9 @@ type agentProbe struct {
 	Title  string
 	Doing  string // 在干什么，一句给人看的话：运行 sleep 8 / 思考中 / 正在回复
 	Health *AgentHealth
+	// codex：上一轮出错停了的话是什么错；最近一个一轮的头 / 尾是哪一刻。自动续接用（auto_retry.go 的 codexRetry）
+	fail   *codexFailure
+	turnAt int64
 }
 
 const (
@@ -121,9 +124,12 @@ type codexLive struct {
 	lastMsg string // 上一轮最后说的
 	abort   string // 上一轮是怎么断的（interrupted = 你按的 Esc，不算出错）
 	errMsg  string
-	kind    string      // 最近在：thinking / text
-	lastCmd string      // 这一轮里最近跑的那条命令：之后「等它跑完」的调用（write_stdin）靠它说明在等什么
-	calls   []codexCall // 发出去还没回来的工具调用，按先后
+	fail    *codexFailure // 上一轮是出错收的尾（task_complete 带着 error）：自动续接看它（auto_retry.go 的 codexRetry）
+	worked  bool          // 这一轮里跑完过工具、说完过一段话（模型那头至少整个回过一次）
+	turnAt  int64         // 最近一个一轮的头 / 尾是哪一刻（毫秒）：扫的结果谁新谁旧
+	kind    string        // 最近在：thinking / text
+	lastCmd string        // 这一轮里最近跑的那条命令：之后「等它跑完」的调用（write_stdin）靠它说明在等什么
+	calls   []codexCall   // 发出去还没回来的工具调用，按先后
 
 	model, effort   string
 	mode            string // 权限预设（见 chat_codex.go 的 codexModeOf）
@@ -135,6 +141,33 @@ type codexLive struct {
 }
 
 type codexCall struct{ id, name, desc string }
+
+// codexFailure：一轮出错停了。0.166 上 rollout 里只有这一处记着错（单独的 error 事件不落盘）：
+//
+//	{"type":"event_msg","payload":{"type":"task_complete","turn_id":"…","last_agent_message":null,
+//	  "error":{"message":"Selected model is at capacity. Please try a different model.","codex_error_info":"server_overloaded"}}}
+type codexFailure struct {
+	kind   string // codex_error_info：server_overloaded、usage_limit_exceeded……（见 codexErrorKind）
+	msg    string
+	at     int64 // 出错的那一刻（毫秒）：同一次错扫到好几遍，靠它认
+	worked bool  // 出错之前这一轮跑完过工具、说完过话
+}
+
+// codexErrorKind：codex_error_info 是哪一类。不带参数的是个字符串（"server_overloaded"），
+// 带参数的是只有一个键的对象（{"http_connection_failed":{"http_status_code":502}}）
+func codexErrorKind(raw json.RawMessage) string {
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return s
+	}
+	var m map[string]json.RawMessage
+	if json.Unmarshal(raw, &m) == nil && len(m) == 1 {
+		for k := range m {
+			return k
+		}
+	}
+	return ""
+}
 
 type codexLiveCache struct {
 	mu sync.Mutex
@@ -194,7 +227,11 @@ func parseCodexLive(lines [][]byte, truncated bool) codexLive {
 				LastMessage string `json:"last_agent_message"`
 				Reason      string `json:"reason"`
 				Message     string `json:"message"`
-				Info        *struct {
+				Error       *struct {
+					Message string          `json:"message"`
+					Kind    json.RawMessage `json:"codex_error_info"`
+				} `json:"error"`
+				Info *struct {
 					Last struct {
 						Input int `json:"input_tokens"`
 					} `json:"last_token_usage"`
@@ -248,10 +285,15 @@ func parseCodexLive(lines [][]byte, truncated bool) codexLive {
 			case "task_started":
 				live.open, live.abort, live.errMsg, live.kind, live.calls, live.lastCmd = true, "", "", "thinking", nil, ""
 				live.lastMsg = "" // 这一轮要是被打断了，就没有「最后说的」，别拿上一轮的顶
+				live.fail, live.worked, live.turnAt = nil, false, stampedAt("", l.Timestamp).t
 			case "task_complete":
-				live.open, live.lastMsg = false, p.LastMessage
+				live.open, live.lastMsg, live.turnAt = false, p.LastMessage, stampedAt("", l.Timestamp).t
+				if e := p.Error; e != nil && e.Message != "" {
+					live.errMsg = e.Message
+					live.fail = &codexFailure{kind: codexErrorKind(e.Kind), msg: e.Message, at: live.turnAt, worked: live.worked}
+				}
 			case "turn_aborted":
-				live.open, live.abort = false, p.Reason
+				live.open, live.abort, live.turnAt = false, p.Reason, stampedAt("", l.Timestamp).t
 			case "error", "stream_error":
 				live.errMsg = p.Message
 			case "token_count":
@@ -277,7 +319,7 @@ func parseCodexLive(lines [][]byte, truncated bool) codexLive {
 				live.kind = "thinking"
 			case "message":
 				if p.Role == "assistant" {
-					live.kind = "text"
+					live.kind, live.worked = "text", true
 				}
 			case "function_call", "custom_tool_call":
 				if p.CallID != "" {
@@ -285,7 +327,7 @@ func parseCodexLive(lines [][]byte, truncated bool) codexLive {
 				}
 			case "function_call_output", "custom_tool_call_output":
 				live.calls = slices.DeleteFunc(live.calls, func(c codexCall) bool { return c.id == p.CallID })
-				live.kind = "thinking"
+				live.kind, live.worked = "thinking", true
 			}
 		}
 	}
@@ -540,7 +582,7 @@ func (s *Server) probeCodex(pid int, t *TmuxSession, prev agentState, claimed ma
 // probeCodexFile：已经知道是哪份会话文件了，读它的最后一截
 func (s *Server) probeCodexFile(f codexFile, pid int, t *TmuxSession) agentProbe {
 	live := readCodexLive(f.path)
-	p := agentProbe{Title: s.codexTitle(f.path), Health: &AgentHealth{Level: "ok"}}
+	p := agentProbe{Title: s.codexTitle(f.path), Health: &AgentHealth{Level: "ok"}, fail: live.fail, turnAt: live.turnAt}
 	p.scanInfo = scanInfo{Agent: agentCodex, Pid: pid, SessionID: f.id, Cwd: f.cwd, Transcript: f.path,
 		Model: live.model, Effort: live.effort, Mode: live.mode, SettingsAt: live.settingsAt}
 	h := p.Health

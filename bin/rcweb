@@ -12,6 +12,12 @@
 #   rcweb node install     同上，装成登录后自启的服务（macOS）；另有 node uninstall | status | logs [-f]
 #   rcweb uninstall        停服务，删掉 VPS 上的二进制、服务和环境文件
 #
+# 主从部署（config 里设了 RCWEB_HUB_TARGET）：网页主机单独一台（比如公网那台），dev、Mac 都是节点：
+#   rcweb deploy           = rcweb hub deploy：构建各系统的版本，装 / 升级网页主机，新版本放上去，节点自己跟着升级
+#   rcweb hub status|logs [-f]|restart
+#   rcweb release          只构建各系统的版本（server/dist/release/）
+#   节点在网页「设置 → 机器」里加，拿到安装命令到那台机器上跑
+#
 # 密码等配置在 server/.env（从 server/.env.example 复制，已被 .gitignore 排除）。
 # 主机、路径、项目列表沿用 ~/.config/remote-claude/config，和 rcsync / scc 是同一份。
 # RCWEB_LISTEN 不是回环地址（如 0.0.0.0:7681）时，deploy 会顺带放行防火墙端口，直接开 http://<VPS IP>:7681。
@@ -35,7 +41,7 @@ info() { if [ -t 2 ]; then printf '\033[2m%s\033[0m\n' "$*" >&2; else printf '%s
 warn() { if [ -t 2 ]; then printf '\033[33m%s\033[0m\n' "$*" >&2; else printf '%s\n' "$*" >&2; fi; }
 ok()   { if [ -t 2 ]; then printf '\033[32m%s\033[0m\n' "$*" >&2; else printf '%s\n' "$*" >&2; fi; }
 
-usage() { sed -n '2,18p' "$self" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+usage() { sed -n '2,24p' "$self" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
 
 RC_HOME="${RC_HOME:-${XDG_CONFIG_HOME:-$HOME/.config}/remote-claude}"
 # shellcheck disable=SC1091
@@ -184,10 +190,15 @@ build_ui() {
     ) || die "前端构建失败"
 }
 
+# 版本号：构建时间（UTC，页面上换成本地时间显示）+ 提交号（节点据此判断要不要升级，见 server/node_upgrade.go）。
+# 同一次 release 的各系统共用一个
+BUILD_ID="${BUILD_ID:-$(date -u +%Y%m%d%H%M%S)-$(git -C "$REPO_DIR" rev-parse --short=7 HEAD 2>/dev/null || echo nogit)}"
+
 build_go() {
     command -v go >/dev/null 2>&1 || die "要 go 才能编译服务端（brew install go）"
-    info "编译服务端 → ${1#"$REPO_DIR"/}"
-    (cd "$SERVER_DIR" && CGO_ENABLED=0 GOOS="$2" GOARCH="$3" go build -trimpath -ldflags "-s -w" -o "$1" .) ||
+    info "编译服务端 → ${1#"$REPO_DIR"/}（$2/$3，版本 ${BUILD_ID}）"
+    (cd "$SERVER_DIR" && CGO_ENABLED=0 GOOS="$2" GOARCH="$3" go build -trimpath -buildvcs=false \
+        -ldflags "-s -w -X main.buildID=$BUILD_ID" -o "$1" .) ||
         die "Go 编译失败"
 }
 
@@ -220,7 +231,7 @@ trap 'rm -rf "$tmp"' EXIT
 curl -fsSL -m 30 "$raw/segments.sh" -o "$tmp/segments.sh" &&
     curl -fsSL -m 30 "$raw/settings.example.json" -o "$tmp/example.json" ||
     { say "没装上 zhima-statusline：从 GitHub 下载失败"; exit 0; }
-# ccstatusline 不展开 $HOME，换成真实路径
+# ccstatusline 不展开 ${HOME}，换成真实路径
 sed "s|\$HOME|$HOME|g" "$tmp/example.json" > "$tmp/new.json"
 stamp="$(date +%Y%m%d%H%M%S)"
 mkdir -p "$dir"
@@ -295,8 +306,16 @@ EOF
 }
 
 cmd_deploy() {
+    if [ -n "${RCWEB_HUB_TARGET:-}" ]; then
+        cmd_hub deploy
+        return
+    fi
     need_env
     remote_info
+    # 主从部署以后 RC_HOST（dev）是节点了：老的 deploy 会把它又装回主机、和节点抢端口
+    if ssh_ 'test -f /etc/rcweb-node.env -o -f "$HOME/.config/rcweb-node/env"'; then
+        die "$RC_HOST 已经是节点了（主从部署）。在 $RC_HOME/config 里设 RCWEB_HUB_TARGET（网页主机的 ssh 地址），rcweb deploy 就去部署主机"
+    fi
     local claude_bin rpath
     # 用登录 shell 找，和你 ssh 上去敲 claude 时的 PATH 一致
     claude_bin="$(ssh_ 'bash -lc "command -v claude"' 2>/dev/null)" || die "$RC_HOST 上找不到 claude"
@@ -449,6 +468,9 @@ node_plist() {
 
 cmd_node() {
     local bin line
+    if [ -n "${RCWEB_HUB_TARGET:-}" ] && [ "${1:-start}" != status ] && [ "${1:-start}" != logs ]; then
+        die "主从部署下节点用网页主机给的安装命令装：网页「设置 → 机器 → 添加机器」（已经装过的再跑一遍那条命令就是升级 / 换钥匙）"
+    fi
     case "${1:-start}" in
         start)
             command -v tmux >/dev/null 2>&1 || die "这台机器上没有 tmux"
@@ -497,6 +519,164 @@ EOF
     esac
 }
 
+# ---- 主从部署：网页主机（RCWEB_ROLE=hub）单独一台，各台执行机都是节点 ----
+#
+# 在 ~/.config/remote-claude/config 里：
+#   RCWEB_HUB_TARGET    网页主机的 ssh 地址（要 root），比如 root@203.0.113.10
+#   RCWEB_HUB_SSH_OPTS  另加的 ssh 参数，比如 "-F /dev/null -i $HOME/.ssh/id_ed25519_mac"
+#   RCWEB_HUB_NAME      主机在页面上叫什么（默认 hub）
+#   RCWEB_HUB_PORT      监听哪个端口（默认 7681，所有网卡；安全组要放行）
+# 主机上：程序 /usr/local/bin/rcweb-hub，状态 /var/lib/rcweb（用户 rcweb），配置 /etc/rcweb-hub.env，服务 rcweb-hub.service。
+# 给节点升级的各系统版本放在 /var/lib/rcweb/release/（server/node_upgrade.go）
+
+RELEASE_TARGETS="linux/amd64 linux/arm64 darwin/arm64 darwin/amd64"
+RELEASE_DIR="$SERVER_DIR/dist/release"
+
+hub_ssh() {
+    [ -n "${RCWEB_HUB_TARGET:-}" ] || die "没设 RCWEB_HUB_TARGET（网页主机的 ssh 地址），写在 $RC_HOME/config 里"
+    # shellcheck disable=SC2086
+    ssh ${RCWEB_HUB_SSH_OPTS:-} -o BatchMode=yes -o ConnectTimeout=15 "$RCWEB_HUB_TARGET" "$@"
+}
+
+sha256_of() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi; }
+size_of() { wc -c < "$1" | tr -d ' '; }
+
+# 各系统的版本 + release.json，都在 server/dist/release/
+cmd_release() {
+    local t os arch f first=1
+    build_ui
+    rm -rf "$RELEASE_DIR" && mkdir -p "$RELEASE_DIR" || die "建不了 $RELEASE_DIR"
+    {
+        printf '{"build":"%s","files":{' "$BUILD_ID"
+        for t in $RELEASE_TARGETS; do
+            os="${t%/*}" arch="${t#*/}" f="$RELEASE_DIR/rcweb-$os-$arch"
+            build_go "$f" "$os" "$arch" >&2
+            [ "$first" = 1 ] || printf ','
+            first=0
+            printf '"%s-%s":{"sha256":"%s","size":%s}' "$os" "$arch" "$(sha256_of "$f")" "$(size_of "$f")"
+        done
+        printf '}}\n'
+    } > "$RELEASE_DIR/release.json" || die "构建失败"
+    ok "版本 $BUILD_ID 构建好了（${RELEASE_DIR#"$REPO_DIR"/}）"
+}
+
+hub_unit() {
+    cat <<'EOF'
+# 由 rcweb hub deploy 生成。配置在 /etc/rcweb-hub.env
+[Unit]
+Description=rcweb 网页主机（只提供页面、转发到各台机器，自己不跑对话）
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=rcweb
+Group=rcweb
+EnvironmentFile=/etc/rcweb-hub.env
+Environment=RCWEB_ENV_FILE=/dev/null
+WorkingDirectory=/var/lib/rcweb
+ExecStart=/usr/local/bin/rcweb-hub
+Restart=always
+RestartSec=2
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/rcweb
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+}
+
+# 在主机上跑的那一段：备份、换上新的、重启、看健康检查，不对就换回去。参数：版本号 端口
+hub_swap_script() {
+    cat <<'EOS'
+set -u
+BUILD="$1" PORT="$2" STAGE=/var/lib/rcweb/release.new
+cd "$STAGE" || exit 1
+# 传上来的每个文件对一遍 release.json 里的校验和
+for f in rcweb-*; do
+    want=$(grep -o "\"${f#rcweb-}\":{\"sha256\":\"[0-9a-f]*\"" release.json | sed 's/.*"sha256":"//; s/"$//')
+    got=$(sha256sum "$f" | cut -d' ' -f1)
+    [ -n "$want" ] && [ "$want" = "$got" ] || { echo "校验和不对: $f"; exit 1; }
+done
+chmod 755 rcweb-*
+./rcweb-linux-$(uname -m | sed 's/x86_64/amd64/; s/aarch64/arm64/') version | grep -qx "$BUILD" || { echo "新版本在这台上跑不起来"; exit 1; }
+old=$(/usr/local/bin/rcweb-hub version 2>/dev/null || echo none)
+[ -f /usr/local/bin/rcweb-hub ] && cp -p /usr/local/bin/rcweb-hub "/usr/local/bin/rcweb-hub.bak-$old"
+install -m 755 "rcweb-linux-$(uname -m | sed 's/x86_64/amd64/; s/aarch64/arm64/')" /usr/local/bin/rcweb-hub.new
+mv -f /usr/local/bin/rcweb-hub.new /usr/local/bin/rcweb-hub
+rm -rf /var/lib/rcweb/release.prev
+[ -d /var/lib/rcweb/release ] && mv /var/lib/rcweb/release /var/lib/rcweb/release.prev
+mv "$STAGE" /var/lib/rcweb/release
+chown -R rcweb:rcweb /var/lib/rcweb/release
+systemctl daemon-reload
+systemctl enable rcweb-hub >/dev/null 2>&1
+systemctl restart rcweb-hub
+for i in 1 2 3 4 5 6 7 8 9 10; do
+    sleep 1
+    # 开了 https 的话明文的会被跳转（拿不到版本号），先试 https
+    for scheme in https http; do
+        v=$(curl -sk -m 3 -D - -o /dev/null "$scheme://127.0.0.1:$PORT/healthz" | tr -d '\r' | sed -n 's/^[Xx]-[Rr]cweb-[Vv]ersion: //p')
+        [ "$v" = "$BUILD" ] && { echo "OK $old -> $BUILD"; exit 0; }
+    done
+done
+echo "新版本没起来，换回 $old"
+journalctl -u rcweb-hub -n 20 --no-pager
+if [ -f "/usr/local/bin/rcweb-hub.bak-$old" ]; then
+    cp -p "/usr/local/bin/rcweb-hub.bak-$old" /usr/local/bin/rcweb-hub
+    rm -rf /var/lib/rcweb/release && [ -d /var/lib/rcweb/release.prev ] && mv /var/lib/rcweb/release.prev /var/lib/rcweb/release
+    systemctl restart rcweb-hub
+fi
+exit 1
+EOS
+}
+
+cmd_hub() {
+    local port="${RCWEB_HUB_PORT:-7681}" name="${RCWEB_HUB_NAME:-hub}" f pw
+    case "${1:-status}" in
+        deploy)
+            cmd_release
+            info "准备 ${RCWEB_HUB_TARGET}（用户 rcweb、/var/lib/rcweb、rcweb-hub 服务）"
+            hub_ssh 'id rcweb >/dev/null 2>&1 || useradd --system --home-dir /var/lib/rcweb --shell /usr/sbin/nologin rcweb
+                install -d -o rcweb -g rcweb -m 700 /var/lib/rcweb
+                rm -rf /var/lib/rcweb/release.new && install -d -m 755 /var/lib/rcweb/release.new' || die "连不上 ${RCWEB_HUB_TARGET}，或者没有 root"
+            if ! hub_ssh 'test -f /etc/rcweb-hub.env'; then
+                pw="$(envval RCWEB_PASSWORD)"
+                [ -n "$pw" ] && [ "$pw" != change-me ] || die "主机上还没有 /etc/rcweb-hub.env，要拿 server/.env 里的 RCWEB_PASSWORD 当登录密码，它没设"
+                printf 'RCWEB_ROLE=hub\nRCWEB_LISTEN=0.0.0.0:%s\nRCWEB_STATE_DIR=/var/lib/rcweb\nRCWEB_NAME=%s\nRCWEB_PASSWORD=%s\n' "$port" "$name" "$pw" |
+                    hub_ssh 'umask 077 && cat > /etc/rcweb-hub.env && chgrp rcweb /etc/rcweb-hub.env && chmod 640 /etc/rcweb-hub.env' ||
+                    die "写不了 /etc/rcweb-hub.env"
+                info "写了 /etc/rcweb-hub.env（登录密码 = server/.env 里的 RCWEB_PASSWORD）"
+            fi
+            hub_unit | hub_ssh 'cat > /etc/systemd/system/rcweb-hub.service' || die "写不了服务文件"
+            for f in "$RELEASE_DIR"/release.json "$RELEASE_DIR"/rcweb-*; do
+                info "上传 $(basename "$f")"
+                hub_ssh "cat > /var/lib/rcweb/release.new/$(basename "$f")" < "$f" || die "上传 $(basename "$f") 失败"
+            done
+            info "换上新版本、重启、健康检查"
+            hub_swap_script | hub_ssh "bash -s -- '$BUILD_ID' '$port'" || die "主机没升级成（上面是原因），已换回原来的版本"
+            ok "网页主机是 $BUILD_ID 了。连着的机器版本不一样的会自己升级（设置 → 机器 里看）"
+            ;;
+        status)
+            hub_ssh "systemctl --no-pager status rcweb-hub 2>&1 | head -n 12; echo; for s in https http; do curl -sk -m 5 -D - -o /dev/null \$s://127.0.0.1:$port/healthz | grep -i rcweb-version && break; done"
+            ;;
+        logs)
+            case "${2:-}" in
+                -f) hub_ssh "journalctl -u rcweb-hub -n 50 -f" ;;
+                *)  hub_ssh "journalctl -u rcweb-hub -n 200 --no-pager" ;;
+            esac
+            ;;
+        restart) hub_ssh "systemctl restart rcweb-hub" && ok "网页主机已重启" ;;
+        *) die "不认识 hub $1（deploy | status | logs [-f] | restart）" ;;
+    esac
+}
+
 cmd_uninstall() {
     remote_info
     printf '停掉 %s 上的 rcweb，并删除 %s、%s、%s？[y/N] ' "$RC_HOST" "$R_BIN" "$R_UNIT" "$R_ENV" >&2
@@ -515,6 +695,8 @@ case "${1:-}" in
     tunnel)            shift; cmd_tunnel "$@" ;;
     dev)               cmd_dev ;;
     node)              shift; cmd_node "$@" ;;
+    hub)               shift; cmd_hub "$@" ;;
+    release)           cmd_release ;;
     uninstall)         cmd_uninstall ;;
     ""|-h|--help|help) usage 0 ;;
     *)                 printf 'rcweb: 未知命令 %s\n\n' "$1" >&2; usage 1 ;;

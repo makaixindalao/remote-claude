@@ -23,7 +23,7 @@ type historyLine struct {
 
 var pastedRefs = regexp.MustCompile(`\[Pasted text #(\d+)(?: \+\d+ lines)?\]`)
 
-func (s *Server) historyPath() string { return filepath.Join(s.cfg.ClaudeDir, "history.jsonl") }
+func (s *Server) historyPath() string { return filepath.Join(s.claudeDir(), "history.jsonl") }
 
 // /api/history?project=  最新的在前，最多 200 条，连续重复的只留一条
 func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {

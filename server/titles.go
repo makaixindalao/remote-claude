@@ -101,6 +101,9 @@ func (s *Server) title(a agentState) string {
 
 // paneTitle：这个 tmux 会话活动窗格现在的标题
 func (s *Server) paneTitle(name string) (string, error) {
+	if t, ok := s.orca.term(name); ok {
+		return t.paneTitle(), nil
+	}
 	out, err := s.tmux("display-message", "-p", "-t", s.tmuxTarget(name), "#{pane_title}").Output()
 	return strings.TrimRight(string(out), "\n"), err
 }

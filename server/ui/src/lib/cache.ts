@@ -8,21 +8,23 @@ import { HOST } from '@/lib/host'
 
 const PREFIX = 'rcweb.cache.'
 // 每台机器各存各的（lib/host.ts）：两台机器上可以有同名的项目、同名的 tmux 会话。
-// 键要在调用的那一刻就定下来（下面 readBig / writeBig 等数据库之前）：等的时候可能换了机器
-const scoped = (key: string) => (HOST ? `@${HOST}/${key}` : key)
+// 键要在调用的那一刻就定下来（下面 readBig / writeBig 等数据库之前）：等的时候可能换了机器。
+// host 不给就是现在看的这台；后台预取（lib/chat-prefetch.ts）替别的机器存时给出是哪台
+const scoped = (key: string, host = HOST) => (host ? `@${host}/${key}` : key)
 
-export function readLocal<T>(key: string): T | undefined {
+// host：不分机器的（存在主机上、所有机器共用的，比如快捷命令）给 ''
+export function readLocal<T>(key: string, host = HOST): T | undefined {
   try {
-    const raw = localStorage.getItem(PREFIX + scoped(key))
+    const raw = localStorage.getItem(PREFIX + scoped(key, host))
     return raw ? (JSON.parse(raw) as T) : undefined
   } catch {
     return undefined
   }
 }
 
-export function writeLocal(key: string, value: unknown) {
+export function writeLocal(key: string, value: unknown, host = HOST) {
   try {
-    localStorage.setItem(PREFIX + scoped(key), JSON.stringify(value))
+    localStorage.setItem(PREFIX + scoped(key, host), JSON.stringify(value))
   } catch {
     /* 配额满了、隐私模式：这次记不住而已 */
   }
@@ -32,7 +34,7 @@ export function writeLocal(key: string, value: unknown) {
 
 const DB = 'rcweb'
 const STORE = 'kv'
-const MAX_BIG = 60 // 会话记录 + 对话快照一共留这么多条
+const MAX_BIG = 100 // 会话记录 + 对话快照一共留这么多条（所有机器加起来；后台会把每台上开着的对话都预取一份）
 
 type Row = { key: string; value: unknown; at: number }
 
@@ -59,8 +61,8 @@ const done = <T>(req: IDBRequest<T>) =>
     req.onerror = () => resolve(undefined)
   })
 
-export async function readBig<T>(key: string): Promise<T | undefined> {
-  const k = scoped(key)
+export async function readBig<T>(key: string, host?: string): Promise<T | undefined> {
+  const k = scoped(key, host)
   const d = await db()
   if (!d) return undefined
   try {
@@ -73,8 +75,8 @@ export async function readBig<T>(key: string): Promise<T | undefined> {
 
 let writes = 0
 
-export async function writeBig(key: string, value: unknown) {
-  const k = scoped(key)
+export async function writeBig(key: string, value: unknown, host?: string) {
+  const k = scoped(key, host)
   const d = await db()
   if (!d) return
   try {

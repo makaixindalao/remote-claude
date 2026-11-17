@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef } from 'react'
 import { useTheme } from 'next-themes'
 import { agentLabel, agentOf } from '@/lib/agents'
 import { api, isChat, type AgentStatus, type Machine, type TmuxSession } from '@/lib/api'
-import { CLAUDE_MARK, LOGO_MARK_TRANSFORM } from '@/lib/claude-logo'
+import { CLAUDE_COLOR, CLAUDE_MARK } from '@/lib/claude-logo'
 import { showLocal, useNotifyMode, type NoticeKind, type NotifyInfo } from '@/lib/notify'
 import { HOST } from '@/lib/host'
 import { hrefOn } from '@/lib/route'
@@ -80,11 +80,15 @@ function localNotice(was: AgentStatus | undefined, now: AgentStatus): NoticeKind
   if (now === 'done') return 'done'
 }
 
-// 和侧栏的标志（components/logo.tsx）同一个图形；等你回答时右上角加一个琥珀点。
+// 和侧栏的标志（components/logo.tsx）同一个图形：透明底、品牌色的官方标志。等你回答时右上角加一个琥珀点，
+// 点周围从标志上挖掉一圈，标签栏是深是浅都分得开（点的颜色比标志黄、亮，不和陶土色混）。
 // 不带点的那个在 index.html 里还写死了一份（脚本跑起来之前先用它），改这里记得一起改
 export function faviconSvg(dot: boolean) {
-  const badge = dot ? '<circle cx="25" cy="7" r="6.5" fill="#d97706" stroke="#fff" stroke-width="2"/>' : ''
-  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="7" fill="#b7522f"/><path fill="#fff" transform="${LOGO_MARK_TRANSFORM}" d="${CLAUDE_MARK}"/>${badge}</svg>`
+  const mark = `<path fill="${CLAUDE_COLOR}" d="${CLAUDE_MARK}"${dot ? ' mask="url(#m)"' : ''}/>`
+  const badge = dot
+    ? '<mask id="m"><rect width="24" height="24" fill="#fff"/><circle cx="19" cy="5" r="6.75" fill="#000"/></mask><circle cx="19" cy="5" r="5" fill="#f59e0b"/>'
+    : ''
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">${badge}${mark}</svg>`
 }
 
 function setFavicon(dot: boolean) {

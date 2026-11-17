@@ -11,7 +11,8 @@ import (
 
 // 快捷命令：输入框上方常驻的一排，点一下就把那条命令当一条消息发出去（页面那头见 ui/src/components/quick-commands.tsx）。
 // 栏里显示的是缩写（Label），发出去的是 Command。在设置 → 快捷命令里增删改、调顺序，存在 settings.json 的 quickCommands 下，
-// 手机和电脑是同一套。没设过用 defaultQuickCommands；删光了存的是空数组，那一排就不显示
+// 手机和电脑是同一套。连着几台机器时页面只问主机、只存到主机（所有机器共用一套），节点上的这份用不上。
+// 没设过用 defaultQuickCommands；删光了存的是空数组，那一排就不显示
 
 // QuickCommand 的 Label 空着 = 栏里直接显示命令本身
 type QuickCommand struct {

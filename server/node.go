@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -103,8 +104,11 @@ type linkMsg struct {
 }
 
 type nodeHub struct {
-	s     *Server
-	token string
+	s      *Server
+	token  string        // 旧方式（经 SSH）的节点共用的 token
+	reg    *nodeRegistry // 登记了的机器，各有各的钥匙（node_registry.go）
+	nonces nonceCache    // 收过的签名随机数（node_auth.go）
+	rel    releaseCache  // 放着给节点升级用的新版本（node_upgrade.go）
 
 	mu    sync.Mutex
 	links map[string]*nodeLink
@@ -116,6 +120,10 @@ type nodeLink struct {
 	name  string
 	inst  string // 节点那个进程自己报的号：同一个号再连上来是重连，不同的号是另一台机器（或者那台的 rcweb 重启了）
 	os    string
+	arch  string
+	build string // 节点跑的版本（自己报的）
+	addr  string // 从哪个地址连上来的
+	sess  string // 用钥匙签名连上来的：这一次连接的会话钥匙，数据连接拿它签（node_auth.go）；旧方式的是空
 	since int64
 	ctl   *websocket.Conn
 	ctx   context.Context // 控制连接断了就取消，数据连接跟着一起断
@@ -132,7 +140,7 @@ type nodeLink struct {
 }
 
 func newNodeHub(s *Server) *nodeHub {
-	h := &nodeHub{s: s, links: map[string]*nodeLink{}, seen: map[string]int64{}}
+	h := &nodeHub{s: s, links: map[string]*nodeLink{}, seen: map[string]int64{}, reg: newNodeRegistry(stateDir())}
 	tok, err := loadNodeToken(s.cfg.NodeToken)
 	if err != nil {
 		log.Printf("别的机器连不上来: %v", err)
@@ -141,6 +149,7 @@ func newNodeHub(s *Server) *nodeHub {
 	return h
 }
 
+// authed：旧方式的共用 token（Authorization: Bearer …）
 func (h *nodeHub) authed(r *http.Request) bool {
 	tok, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 	return ok && h.token != "" && subtle.ConstantTimeCompare([]byte(tok), []byte(h.token)) == 1
@@ -156,12 +165,23 @@ func (h *nodeHub) link(name string) *nodeLink {
 // 同名、不同进程的不收 —— 两台机器起了一样的名字的话，互相顶来顶去谁都用不了。那台的 rcweb 重启了也是不同进程，
 // 要等旧连接探活失败（半分钟以内）才连得上，它自己会一直重试
 func (h *nodeHub) handleLink(w http.ResponseWriter, r *http.Request) {
-	if !h.authed(r) {
-		writeErr(w, http.StatusUnauthorized, "token 不对")
-		return
-	}
 	q := r.URL.Query()
 	name := q.Get("name")
+	sess := ""
+	if !h.authed(r) {
+		sig, key, err := h.verifyNode(r, "link")
+		if err != nil {
+			writeErr(w, http.StatusUnauthorized, err.Error())
+			return
+		}
+		if sig.Name != name {
+			writeErr(w, http.StatusUnauthorized, "签名里的名字和连接的名字不一样")
+			return
+		}
+		// 回一句只有知道这把钥匙才算得出的话：节点据此确认连的真是主机
+		w.Header().Set(hubProofHeader, hubProof(key, sig))
+		sess = linkSessionKey(key, sig)
+	}
 	if !nodeNameRe.MatchString(name) {
 		writeErr(w, http.StatusBadRequest, "节点名只能是字母、数字、- 和 _（32 个以内）: "+name)
 		return
@@ -169,6 +189,9 @@ func (h *nodeHub) handleLink(w http.ResponseWriter, r *http.Request) {
 	if old := h.link(name); old != nil && old.inst != q.Get("inst") {
 		writeErr(w, http.StatusConflict, "已经有一台叫 "+name+" 的机器连着")
 		return
+	}
+	if rel := h.release(); rel.Build != "" {
+		w.Header().Set(releaseHeader, rel.Build) // 版本不一样的节点自己升级（node_upgrade.go）
 	}
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
 	if err != nil {
@@ -178,8 +201,10 @@ func (h *nodeHub) handleLink(w http.ResponseWriter, r *http.Request) {
 	conn.SetReadLimit(1 << 20)
 	ctx, stop := context.WithCancel(r.Context())
 	defer stop()
-	l := &nodeLink{name: name, inst: q.Get("inst"), os: oneLine(q.Get("os"), 20), since: time.Now().UnixMilli(), ctl: conn, ctx: ctx, stop: stop,
+	l := &nodeLink{name: name, inst: q.Get("inst"), os: oneLine(q.Get("os"), 20), arch: oneLine(q.Get("arch"), 20), build: oneLine(q.Get("build"), 80),
+		addr: clientIP(r), sess: sess, since: time.Now().UnixMilli(), ctl: conn, ctx: ctx, stop: stop,
 		waiting: map[string]chan net.Conn{}}
+	h.reg.touch(name, l.os, l.arch, l.build)
 	l.setup()
 
 	h.mu.Lock()
@@ -246,12 +271,16 @@ func (c *doneConn) Close() error {
 
 // GET /ws/node/conn?name=<节点名>&id=<号>：节点听到 dial 拨回来的数据连接
 func (h *nodeHub) handleConn(w http.ResponseWriter, r *http.Request) {
-	if !h.authed(r) {
-		writeErr(w, http.StatusUnauthorized, "token 不对")
-		return
-	}
 	q := r.URL.Query()
 	l := h.link(q.Get("name"))
+	if !h.authed(r) {
+		// 用钥匙连上来的节点：拿这一次控制连接的会话钥匙签主机给的那个一次性号
+		sig, ok := parseNodeAuth(r.Header.Get("Authorization"))
+		if !ok || l == nil || l.sess == "" || sig.ID != q.Get("id") || sig.Name != l.name || !macEqual(sig.Mac, nodeMAC(l.sess, "conn", sig.ID)) {
+			writeErr(w, http.StatusUnauthorized, "token 不对")
+			return
+		}
+	}
 	var ch chan net.Conn
 	if l != nil {
 		l.mu.Lock()
@@ -428,6 +457,7 @@ type Machine struct {
 	Name   string `json:"name"`
 	Online bool   `json:"online"`
 	OS     string `json:"os,omitempty"`
+	Build  string `json:"build,omitempty"`
 	Since  int64  `json:"since,omitempty"` // 节点：什么时候连上 / 掉线的
 	// 上面的 tmux 会话。没有（null）= 没取：页面正看着的那台（它自己另拉一份更全的）、掉线的、没问出来的
 	Sessions []TmuxSession `json:"sessions"`
@@ -440,11 +470,14 @@ func (s *Server) handleMachines(w http.ResponseWriter, r *http.Request) {
 	if v, ok := r.URL.Query()["at"]; ok && len(v) > 0 {
 		at, skip = v[0], true
 	}
-	self := Machine{Name: s.cfg.Name, Online: true}
-	if !skip || at != "" {
-		self.Sessions = s.tmuxSessions()
+	var out []Machine
+	if !s.cfg.HubOnly { // 只当网页主机的不算一台机器：它不跑对话
+		self := Machine{Name: s.cfg.Name, Online: true, OS: runtime.GOOS, Build: buildID}
+		if !skip || at != "" {
+			self.Sessions = s.tmuxSessions()
+		}
+		out = append(out, self)
 	}
-	out := []Machine{self}
 	if s.nodes == nil {
 		writeJSON(w, out)
 		return
@@ -455,14 +488,25 @@ func (s *Server) handleMachines(w http.ResponseWriter, r *http.Request) {
 	for _, l := range h.links {
 		links = append(links, l)
 	}
+	listed := map[string]bool{}
 	for name, gone := range h.seen {
 		out = append(out, Machine{Host: name, Name: name, Since: gone})
+		listed[name] = true
+	}
+	for _, l := range links {
+		listed[l.name] = true
 	}
 	h.mu.Unlock()
+	// 登记了、主机这次起来以后还没连上过的：也列出来，标着没连上
+	for _, e := range h.reg.list() {
+		if !listed[e.Name] {
+			out = append(out, Machine{Host: e.Name, Name: e.Name, OS: e.OS, Build: e.Build, Since: e.Seen})
+		}
+	}
 	ms := make([]Machine, len(links))
 	var wg sync.WaitGroup
 	for i, l := range links {
-		ms[i] = Machine{Host: l.name, Name: l.name, Online: true, OS: l.os, Since: l.since}
+		ms[i] = Machine{Host: l.name, Name: l.name, Online: true, OS: l.os, Build: l.build, Since: l.since}
 		if skip && at == l.name {
 			continue
 		}
@@ -474,7 +518,14 @@ func (s *Server) handleMachines(w http.ResponseWriter, r *http.Request) {
 	}
 	wg.Wait()
 	out = append(out, ms...)
-	slices.SortStableFunc(out[1:], func(a, b Machine) int { return strings.Compare(a.Name, b.Name) })
+	from := 1 // 主机自己（列着的话）排第一个，节点按名字
+	if s.cfg.HubOnly {
+		from = 0
+	}
+	slices.SortStableFunc(out[from:], func(a, b Machine) int { return strings.Compare(a.Name, b.Name) })
+	if out == nil {
+		out = []Machine{}
+	}
 	writeJSON(w, out)
 }
 

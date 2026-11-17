@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestWithDefaultEfforts(t *testing.T) {
@@ -122,5 +123,25 @@ func TestWithUserModel(t *testing.T) {
 	os.WriteFile(filepath.Join(dir, "settings.json"), []byte(`{"model":"sonnet"}`), 0o644)
 	if got := s.withUserModel(raw); string(got) != string(raw) {
 		t.Fatal("默认不是 1M 就不补")
+	}
+}
+
+// 正在起进程问目录（一问好几秒）的时候，缓存里有的照样给：以前抢不到锁就当没有，
+// 几个对话页一起跟着时模型名在别名和全名之间来回跳，状态每一拍重推一遍
+func TestCachedCatalogWhileFetching(t *testing.T) {
+	s := &Server{cfg: &Config{ClaudeDir: t.TempDir()}, catalogs: catalogCache{items: map[string]catalogItem{}}}
+	raw := json.RawMessage(`{"models":[{"value":"default","resolvedModel":"claude-opus-5-5"}]}`)
+	s.catalogs.items["/p"] = catalogItem{at: time.Now(), raw: raw}
+	s.catalogs.fetch.Lock() // 另一个目录正在问
+	defer s.catalogs.fetch.Unlock()
+	if got := s.cachedCatalog("/p"); string(got) != string(raw) {
+		t.Fatalf("问着别的目录时读不到缓存: %s", got)
+	}
+	if got, err := s.catalog("/p"); err != nil || string(got) != string(raw) {
+		t.Fatalf("缓存里有的不用等着问: %s %v", got, err)
+	}
+	s.catalogs.items["/old"] = catalogItem{at: time.Now().Add(-catalogTTL), raw: raw}
+	if got := s.cachedCatalog("/old"); got != nil {
+		t.Fatal("过期的不给")
 	}
 }
