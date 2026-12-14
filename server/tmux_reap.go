@@ -91,6 +91,7 @@ func (s *Server) watchTmux() {
 		<-tick.C
 		if i%4 == 0 {
 			s.reapTerminals(time.Now().UnixMilli())
+			s.shareNewBinding() // reclaude 在终端里换了新绑定：接到共用数据上（见 reclaude_share.go）
 		} else {
 			s.tmuxSessions()
 		}

@@ -78,8 +78,14 @@ func (s *Server) trashSession(project string, info SessionInfo) (string, error) 
 		return "", err
 	}
 	srcs := []string{info.path}
-	if info.Agent == agentClaude {
+	switch info.Agent {
+	case agentClaude:
 		srcs = append(srcs, filepath.Join(filepath.Dir(info.path), info.ID))
+	case agentAgy:
+		// 会话库连同 WAL，加上它的工作目录（brain/<id>：工具输出、草稿）和批注
+		home := s.agentHome(agentAgy)
+		srcs = append(srcs, info.path+"-wal", info.path+"-shm", filepath.Join(home, "brain", info.ID),
+			filepath.Join(home, "annotations", info.ID+".pbtxt"))
 	}
 	moved := []string{}
 	for _, src := range srcs {

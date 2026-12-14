@@ -172,8 +172,10 @@ func (s *Server) handleNodes(w http.ResponseWriter, r *http.Request) {
 		files = append(files, f)
 	}
 	slices.Sort(files)
+	nodes, byOrder := h.infos(), s.machineCmp()
+	slices.SortStableFunc(nodes, func(a, b NodeInfo) int { return byOrder(a.Name, b.Name) })
 	writeJSON(w, map[string]any{
-		"nodes":   h.infos(),
+		"nodes":   nodes,
 		"hub":     map[string]any{"name": s.cfg.Name, "build": buildID, "url": hubURL(r), "hubOnly": s.cfg.HubOnly},
 		"release": map[string]any{"build": rel.Build, "files": files},
 	})

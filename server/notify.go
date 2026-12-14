@@ -49,6 +49,8 @@ func agentName(a string) string {
 		return "Codex"
 	case agentGrok:
 		return "Grok"
+	case agentAgy:
+		return "Antigravity"
 	}
 	return "Claude"
 }

@@ -4,7 +4,12 @@ import type { AgentStatus } from '@/lib/api'
 // 有含义的颜色（值在 index.css 的 --rc-*，浅色 / 深色各一套）：底色、正文不变，颜色只落在状态、权限模式、agent、
 // 工具类型这些地方。给 style 用的是 var(...)，给 className 用的是 Tailwind 的 text-(--…)
 
-export const agentColor: Record<Agent, string> = { claude: 'var(--rc-spark)', codex: 'var(--rc-agent-codex)', grok: 'var(--rc-agent-grok)' }
+export const agentColor: Record<Agent, string> = {
+  claude: 'var(--rc-spark)',
+  codex: 'var(--rc-agent-codex)',
+  grok: 'var(--rc-agent-grok)',
+  agy: 'var(--rc-agent-agy)',
+}
 
 // 状态文字（「运行中」「等你回答」…）的颜色；空闲、后台保持中性
 export const statusText: Partial<Record<AgentStatus, string>> = {
@@ -27,6 +32,8 @@ export const modeColor: Record<string, string> = {
   'approve-for-me': 'var(--rc-mode-auto)',
   'read-only': 'var(--rc-mode-plan)',
   'full-access': 'var(--rc-error)',
+  // agy 的（lib/agents.ts）：auto、plan、default、bypassPermissions 和上面同名的同色
+  'accept-edits': 'var(--rc-mode-edits)',
 }
 
 // 工具按类型上色：只给图标和卡片左边线，正文保持中性

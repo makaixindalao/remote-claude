@@ -16,11 +16,14 @@ import (
 	"time"
 )
 
-// Orca 的对话：Orca 自己的聊天界面（标签页类型 agent-session，Orca 里叫 chat），底下是
-// claude --output-format stream-json，没有终端。rcweb 把它们也接成会话（orca.go 接的是 Orca 里的终端）：
+// Orca 的对话：Orca 自己的聊天界面（标签页类型 agent-session，Orca 里叫 chat），没有终端。底下 claude 是
+// claude --output-format stream-json，agy 是 agy acp（ACP 服务，走 stdio）。rcweb 把它们也接成会话（orca.go 接的是 Orca 里的终端）：
 //
-//	列出   session.tabs.listAll 里 type=agent-session、agent=claude 的标签页（codex 的以后再说）。
+//	列出   session.tabs.listAll 里 type=agent-session、agent=claude / antigravity 的标签页（codex 的以后再说）。
 //	       名字 orca-<Orca 会话 ID 的前 8 位>，和终端的 orca-<PTY 编号> 一个样子
+//	agy    agentSession.history 回的 providerSession.id 就是 agy 的会话 ID，会话库照常在 rcweb 读的 ~/.gemini/antigravity-cli 里，
+//	       状态和 tmux 里的 agy 一样看会话库（agy_scan.go 的 agyConvState），只是没有状态栏：模型 / effort / 权限问 Orca。
+//	       Orca 只给 agy 三档权限：ask（每次都问）、accept-edits、full-access（全都不问）。下面写 claude 的几条（进程、/clear）agy 没有
 //	会话   agentSession.history（tail 一条）回的 providerSession.id 就是 claude 的会话 ID，会话文件照常写在 rcweb 读的目录里，
 //	       所以对话记录、标题、子代理、上下文这些不用另外做
 //	进程   claude 照常写 <ClaudeDir>/sessions/<pid>.json（entrypoint=orca）：按会话 ID 认出进程号，之后状态（busy / idle / waiting）
@@ -42,8 +45,9 @@ var errOrcaChat = errors.New("这是 Orca 里的对话，没有终端：这个�
 
 // orcaChatMeta：一个 Orca 对话问到的东西，按 Orca 会话 ID 记着（只在 fetch 里用，fetchMu 管着）
 type orcaChatMeta struct {
-	sessionID string // claude 的会话 ID
-	pid       int    // 认出来的 claude 进程；0 = 没在跑（或者还没认出来）
+	agent     string // claude / agy（rcweb 的叫法）
+	sessionID string // claude / agy 的会话 ID
+	pid       int    // 认出来的 claude 进程；0 = 没在跑（或者还没认出来）。agy 不认进程，一直是 0
 	start     string // 那个进程的启动时间：进程号被别的进程重用了就对不上
 	model     string
 	effort    string
@@ -63,6 +67,17 @@ func orcaChatName(id string) string {
 	return "orca-" + hexID
 }
 
+// orcaChatAgent：Orca 标签页上写的 agent → rcweb 的叫法。不接的是空串
+func orcaChatAgent(agent string) string {
+	switch agent {
+	case agentClaude:
+		return agentClaude
+	case "antigravity":
+		return agentAgy
+	}
+	return ""
+}
+
 // fetchChats：问一遍 Orca 里有哪些对话，接进来的放进 terms（fetch 里调，拿着 fetchMu）
 func (o *orcaHub) fetchChats(terms map[string]*orcaTerm) error {
 	var res struct {
@@ -77,6 +92,9 @@ func (o *orcaHub) fetchChats(terms map[string]*orcaTerm) error {
 					State       string `json:"state"`
 					WorkingMode string `json:"workingMode"` // monitoring：这一轮完了，后台的命令 / 子代理还在跑
 					UpdatedAt   int64  `json:"updatedAt"`
+					MainAgent   *struct {
+						State string `json:"state"` // working / blocked / waiting / done
+					} `json:"mainAgent"`
 				} `json:"chatStatus"`
 			} `json:"tabs"`
 		} `json:"snapshots"`
@@ -103,13 +121,14 @@ func (o *orcaHub) fetchChats(terms map[string]*orcaTerm) error {
 			continue // 别的机器上的工作区（SSH、配对的服务器）：进程不在这台上
 		}
 		for _, tab := range snap.Tabs {
-			if tab.Type != "agent-session" || tab.Agent != agentClaude || tab.SessionID == "" {
+			agent := orcaChatAgent(tab.Agent)
+			if tab.Type != "agent-session" || agent == "" || tab.SessionID == "" {
 				continue
 			}
 			seen[tab.SessionID] = true
 			m := o.chats[tab.SessionID]
-			if m == nil {
-				m = &orcaChatMeta{}
+			if m == nil || m.agent != agent {
+				m = &orcaChatMeta{agent: agent}
 				o.chats[tab.SessionID] = m
 			}
 			// 认过的进程还是那个、还是 Orca 起的：会话 ID 以它的文件为准（/clear 以后换了的也跟得上）
@@ -126,7 +145,7 @@ func (o *orcaHub) fetchChats(terms map[string]*orcaTerm) error {
 			if m.sessionID == "" {
 				continue // 问不到它对应哪个 claude 会话：接进来也看不了记录
 			}
-			if m.pid == 0 {
+			if m.pid == 0 && agent == agentClaude {
 				if procs == nil {
 					procs = orcaClaudeProcs(dir)
 				}
@@ -135,11 +154,14 @@ func (o *orcaHub) fetchChats(terms map[string]*orcaTerm) error {
 				}
 			}
 			t := &orcaTerm{Name: orcaChatName(tab.SessionID), Chat: tab.SessionID, SessionID: m.sessionID,
-				Path: path, Title: tab.Title, Agent: agentClaude, pid: m.pid,
+				Path: path, Title: tab.Title, Agent: agent, pid: m.pid,
 				Model: m.model, Effort: m.effort, Mode: m.mode, SettingsAt: m.at.UnixMilli()}
 			if cs := tab.ChatStatus; cs != nil {
 				t.Output = cs.UpdatedAt
 				t.Background = cs.State == "working" && cs.WorkingMode == "monitoring"
+				if cs.MainAgent != nil {
+					t.Lead = cs.MainAgent.State
+				}
 			}
 			if terms[t.Name] != nil {
 				continue // 和终端撞了名（不该有）：终端先来的，留着它
@@ -174,6 +196,9 @@ func (o *orcaHub) refreshChat(id string, m *orcaChatMeta) {
 	if o.call("agentSession.options", map[string]any{"sessionId": id}, &res, 5*time.Second) == nil {
 		c := res.Current
 		m.model, m.effort, m.mode = c.Model, c.Effort, orcaToMode(c.PermissionMode, c.InteractionMode)
+		if m.agent == agentAgy {
+			m.mode = orcaToAgyMode(c.PermissionMode, c.InteractionMode)
+		}
 	}
 }
 
@@ -273,10 +298,16 @@ func (o *orcaHub) chat(name string) (*orcaTerm, bool) {
 }
 
 // scanOrcaChat：Orca 对话的状态。claude 在跑就和 tmux 里扫到的一样按它自己记的（adoptClaude）；
-// 没在跑的按 Orca 报的会话记成空闲。模型 / effort / 权限以 Orca 的为准
+// 没在跑的按 Orca 报的会话记成空闲。agy 看它的会话库（probeOrcaAgy）。模型 / effort / 权限以 Orca 的为准
 func (s *Server) scanOrcaChat(t *TmuxSession, a agentState, known bool) {
 	o, ok := s.orca.chat(t.Name)
 	if !ok {
+		return
+	}
+	if o.Agent == agentAgy {
+		p := s.probeOrcaAgy(o, t)
+		s.status.scanned(t.Name, p.scanInfo, p.Title)
+		t.Doing, t.Health = p.Doing, p.Health
 		return
 	}
 	if c, ok := s.claudeProc(t.pid); t.pid > 0 && ok {
@@ -290,6 +321,27 @@ func (s *Server) scanOrcaChat(t *TmuxSession, a agentState, known bool) {
 		s.status.scanned(t.Name, scanInfo{Agent: agentClaude, SessionID: o.SessionID, Cwd: o.Path, Status: "idle"}, title)
 	}
 	s.orcaSettings(t.Name, o)
+}
+
+// probeOrcaAgy：Orca 里的 agy 对话现在的样子。在干什么（哪个工具、思考中、最后一句回复）和 tmux 里的一样看会话库；
+// 在不在跑、等不等你以 Orca 报的为准：agy acp 在后台命令跑完后接着干活时不会把会话库里的状态改回 RUNNING，
+// Orca 那边从发出去到这一轮真的结束一直是 working。后台还有活也看 Orca 的（working + monitoring）。
+// 模型 / effort / 权限是 Orca 的（问到的那一刻算数，网页上刚切的比它新就先留着）
+func (s *Server) probeOrcaAgy(o *orcaTerm, t *TmuxSession) agentProbe {
+	p := agentProbe{Health: &AgentHealth{Level: "ok"}}
+	p.scanInfo = scanInfo{Agent: agentAgy, Status: "idle", Cwd: o.Path}
+	s.agyConvState(&p, o.SessionID, agyLive{tasks: o.Background, where: " Orca 里", lead: o.Lead})
+	p.Cwd = cmp.Or(p.Cwd, o.Path)
+	p.Title = cmp.Or(o.Title, p.Title) // Orca 标签页上的名字：和在 Orca 里看到的一样
+	if o.SettingsAt > 0 && o.Model != "" {
+		p.Model, p.Effort, p.Mode, p.SettingsAt = o.Model, o.Effort, o.Mode, o.SettingsAt
+		p.Health.Model = strings.TrimSpace(o.Model + " " + o.Effort)
+		if m, _, ok := s.agyResolve(o.Model); ok {
+			p.Health.Model = strings.TrimSpace(m.Name + " " + o.Effort)
+		}
+	}
+	p.finish(t)
+	return p
 }
 
 // orcaBackground：stream-json 的 claude 这一轮完了、后台命令 / 子代理还在跑时，自己记的还是 idle（TUI 记 shell），
@@ -400,8 +452,15 @@ func (o *orcaHub) chatSet(t *orcaTerm, key, value string) error {
 	return orcaWriteErr(err)
 }
 
-// chatMode：按 rcweb（claude）的权限模式名切
+// chatMode：按 rcweb 的权限模式名切（claude 的、agy 的叫法不一样）
 func (o *orcaHub) chatMode(t *orcaTerm, mode string) error {
+	if t.Agent == agentAgy {
+		pm, ok := agyModeToOrca[mode]
+		if !ok {
+			return fmt.Errorf("Orca 里的 agy 对话切不到 %s：Orca 只给 agy 三档（default 每次都问、accept-edits、bypassPermissions 全都不问）", mode)
+		}
+		return o.chatSet(t, "permissionMode", pm)
+	}
 	if mode == "plan" {
 		return o.chatSet(t, "interactionMode", "plan")
 	}
@@ -447,6 +506,24 @@ func orcaWriteErr(err error) error {
 // rcweb（claude）的权限模式 ↔ Orca 的。计划模式在 Orca 里是另一个开关（interactionMode）
 var modeToOrca = map[string]string{
 	"default": "ask", "acceptEdits": "accept-edits", "auto": "auto", "bypassPermissions": "full-access",
+}
+
+// agy 的权限模式（chat_agy.go 的 agyModes）↔ Orca 的。Orca 只给 agy 这三档
+var agyModeToOrca = map[string]string{"default": "ask", "accept-edits": "accept-edits", "bypassPermissions": "full-access"}
+
+func orcaToAgyMode(permission, interaction string) string {
+	if interaction == "plan" || permission == "plan" {
+		return "plan"
+	}
+	if permission == "auto" {
+		return "auto"
+	}
+	for k, v := range agyModeToOrca {
+		if v == permission {
+			return k
+		}
+	}
+	return ""
 }
 
 func orcaToMode(permission, interaction string) string {

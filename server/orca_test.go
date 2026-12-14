@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -43,6 +44,9 @@ type fakeOrcaTerm struct {
 	handle, ptyID, path string
 	pid                 int
 	screen              []string
+	draft               string // terminal.read 的 draft：Orca 从输入框里认出来的字
+	inputAt             *int64 // 列表里 attention.lastInputAt；nil = 老版本的 Orca，没有 attention
+	inputAsks           int    // 问了几次 attention
 }
 
 func newFakeOrca(t *testing.T) *fakeOrca {
@@ -112,9 +116,18 @@ func (f *fakeOrca) serve(c net.Conn) {
 	switch req.Method {
 	case "terminal.list":
 		var out []map[string]any
+		handles, filtered := req.Params["handles"].([]any)
 		for _, t := range f.terms {
-			out = append(out, map[string]any{"handle": t.handle, "ptyId": t.ptyID, "incarnationId": "inc", "worktreePath": t.path,
-				"connected": true, "lastOutputAt": 1000, "executionHostId": "local", "title": "修登录页"})
+			if filtered && !slices.Contains(handles, any(t.handle)) {
+				continue
+			}
+			r := map[string]any{"handle": t.handle, "ptyId": t.ptyID, "incarnationId": "inc", "worktreePath": t.path,
+				"connected": true, "lastOutputAt": 1000, "executionHostId": "local", "title": "修登录页"}
+			if req.Params["includeAttention"] == true && t.inputAt != nil {
+				t.inputAsks++
+				r["attention"] = map[string]any{"shownRemotely": false, "lastInputAt": *t.inputAt}
+			}
+			out = append(out, r)
 		}
 		reply(map[string]any{"terminals": out}, "")
 	case "terminal.inspectProcess":
@@ -125,7 +138,11 @@ func (f *fakeOrca) serve(c net.Conn) {
 		}
 	case "terminal.read":
 		if t := find(); t != nil {
-			reply(map[string]any{"terminal": map[string]any{"tail": t.screen, "status": "running", "source": "screen"}}, "")
+			r := map[string]any{"tail": t.screen, "status": "running", "source": "screen"}
+			if t.draft != "" {
+				r["draft"] = t.draft
+			}
+			reply(map[string]any{"terminal": r}, "")
 		} else {
 			reply(nil, "terminal_not_found")
 		}

@@ -31,8 +31,9 @@ import (
 //	名字   rcweb 开的用 rcweb 定的名字（cc-<目录>-<ID>，和 tmux 的一样），别的叫 orca-<PTY 编号>。
 //	       终端句柄（handle）Orca 一重启就换，PTY 编号（ptyId）不换（终端在 daemon 里）：名字按 ptyId 记
 //	       （orca-names.json），句柄每次列出时重新对上
-//	抓屏   terminal.read 的 screen：只有纯文字没有颜色。输入框里淡色的提示（claude 猜的下一句）认不出来，
-//	       所以 Orca 的会话一律当输入框是空的（captureStyled 给空的带色屏）
+//	抓屏   terminal.read 的 screen：只有纯文字没有颜色，分不出输入框里是真打了字还是淡色的提示，
+//	       所以 Orca 的会话一律当输入框是空的（captureStyled 给空的带色屏）。输入框里的字 Orca 另外给（draft，
+//	       淡色的提示也算在里面）：claude 猜的下一句靠它加上「之后有没有人输入过」认（chat.go 的 orcaSuggestion）
 //	打字   terminal.send 原样写进 PTY：粘贴自己包一层括号粘贴，按键按 tmux 的键名换成字节
 //	新建   新建对话时 Orca 开着就开在 Orca 里（createSession）：开在包含那个目录的 Orca 工作区里，
 //	       没有就先把仓库（不在 git 里就是那个目录）加进 Orca。命令写进脚本，终端里只敲一句 exec sh <脚本>：
@@ -82,7 +83,8 @@ type orcaTerm struct {
 	Chat, SessionID     string
 	Model, Effort, Mode string
 	SettingsAt          int64
-	Background          bool // Orca 说这一轮完了、后台还有活（orca_chat.go 的 orcaBackground）
+	Background          bool   // Orca 说这一轮完了、后台还有活（orca_chat.go 的 orcaBackground）
+	Lead                string // Orca 说的主代理状态：working / blocked（等批准）/ waiting（等回答）/ done；没报是空的
 }
 
 func orcaDataDir() string {
@@ -375,23 +377,63 @@ func (o *orcaHub) term(name string) (*orcaTerm, bool) {
 
 // screen：终端现在显示的样子（纯文字）
 func (o *orcaHub) screen(t *orcaTerm) (string, error) {
+	screen, _, err := o.screenDraft(t)
+	return screen, err
+}
+
+// screenDraft：screen，再加上 Orca 从输入框里认出来的字（draft）。认出来的字 Orca 从屏上拿掉了，那一行只剩 ❯。
+// 淡色的提示它也算进 draft（claude 猜的下一句），和真打的字分不出来；只有 Try "…" 这种它不算，留在屏上
+func (o *orcaHub) screenDraft(t *orcaTerm) (screen, draft string, err error) {
 	if t.Chat != "" {
-		return "", errOrcaChat
+		return "", "", errOrcaChat
 	}
 	var res struct {
 		Terminal struct {
 			Tail   []string `json:"tail"`
 			Status string   `json:"status"`
+			Draft  string   `json:"draft"`
 		} `json:"terminal"`
 	}
 	if err := o.call("terminal.read", map[string]any{"terminal": t.Handle, "screen": true}, &res, 5*time.Second); err != nil {
-		return "", err
+		return "", "", err
 	}
 	if res.Terminal.Status == "exited" {
-		return "", errors.New("Orca 的终端已经退出")
+		return "", "", errors.New("Orca 的终端已经退出")
 	}
 	// Orca 把一些空格画成不换行空格（U+00A0）：换回来，不然按文字认的那些（输入框、状态栏、对话框）都对不上
-	return strings.ReplaceAll(strings.Join(res.Terminal.Tail, "\n"), " ", " ") + "\n", nil
+	nbsp := func(s string) string { return strings.ReplaceAll(s, "\u00a0", " ") }
+	return nbsp(strings.Join(res.Terminal.Tail, "\n")) + "\n", nbsp(res.Terminal.Draft), nil
+}
+
+// lastInput：最后一次有人往这个终端里输入（毫秒，0 = 没有过）：Orca 记的「驱动输入」，键盘、粘贴、terminal.send 都算，
+// 终端自己回的查询应答不算。现问（按句柄只问这一个），不用列表里缓存的：刚打下第一个字就要分得出来。
+// 老版本的 Orca 没有这项：报错
+func (o *orcaHub) lastInput(t *orcaTerm) (int64, error) {
+	var res struct {
+		Terminals []struct {
+			Handle    string `json:"handle"`
+			Attention *struct {
+				LastInputAt *int64 `json:"lastInputAt"`
+			} `json:"attention"`
+		} `json:"terminals"`
+	}
+	params := map[string]any{"handles": []string{t.Handle}, "includeAttention": true, "includePreview": false, "includeVisualLayouts": false}
+	if err := o.call("terminal.list", params, &res, 5*time.Second); err != nil {
+		return 0, err
+	}
+	for _, r := range res.Terminals {
+		if r.Handle != t.Handle {
+			continue
+		}
+		if r.Attention == nil {
+			return 0, errors.New("Orca 没给最后输入的时间")
+		}
+		if r.Attention.LastInputAt == nil {
+			return 0, nil
+		}
+		return *r.Attention.LastInputAt, nil
+	}
+	return 0, errors.New("Orca 里没有这个终端了")
 }
 
 // write 把这些字节原样写进终端（不带 --enter：Orca 不替它判断是不是一条提示词）

@@ -96,7 +96,7 @@ export function useOtherChats() {
     .filter((g) => g.chats.length > 0)
 }
 
-// 侧栏、首页里的对话，一台机器一组。位置固定，不跟着「现在看的是哪台」换：节点在上（按名字），主机（VPS）在最下面；
+// 侧栏、首页里的对话，一台机器一组。位置固定，不跟着「现在看的是哪台」换：节点在上（照设置 → 机器里排的顺序，没排过按名字），主机（VPS）在最下面；
 // 有两台以上时每一组都写着是哪台的，现在看的这台也写。here：这台的对话（调用方排好的那份，改名、开菜单时会停着不挪）。
 // host：别的机器的组才有 —— 那几组只是过去的入口（见 components/app-sidebar.tsx 的 TmuxItem）
 export function useChatGroups(here: TmuxSession[]) {

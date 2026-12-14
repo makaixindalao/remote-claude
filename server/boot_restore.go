@@ -72,13 +72,15 @@ func newOpenChats(dir string) *openChats {
 }
 
 // restorable：能按原样再起一遍的对话。claude 要是挂着 hooks 的（rcweb 起的），没挂的是别人在 tmux 里开的；
-// codex 要是 rcweb 起的网页对话（cx-）、已经有会话 ID（还没说过话的没东西可续）
+// codex / agy 要是 rcweb 起的网页对话（cx- / ag-）、已经有会话 ID（还没说过话的没东西可续）
 func restorable(name string, a agentState) bool {
 	switch normAgent(a.Agent) {
 	case agentClaude:
 		return !a.Scanned && a.Cwd != ""
 	case agentCodex:
 		return strings.HasPrefix(name, "cx-") && a.SessionID != "" && a.Cwd != ""
+	case agentAgy:
+		return strings.HasPrefix(name, "ag-") && a.SessionID != "" && a.Cwd != ""
 	}
 	return false
 }
@@ -215,7 +217,7 @@ func (s *Server) restoreChat(name string, c openChat) error {
 	if o.SessionID != "" {
 		path, _ := s.projectPath(project)
 		if _, ok := s.findSession(path, o.Agent, o.SessionID); !ok {
-			if o.Agent == agentCodex {
+			if scannedAgent(o.Agent) {
 				return errors.New("找不到会话记录")
 			}
 			o.SessionID = "" // 还没说过话，没有会话记录：起个空的

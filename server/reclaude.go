@@ -51,6 +51,8 @@ type Settings struct {
 	PinnedChats []PinnedChat `json:"pinnedChats,omitempty"`
 	// 在页面上从 git 地址克隆到这台机器上的项目（相对 Root，见 projects_git.go），和 RCWEB_PROJECTS 一样列出来
 	ExtraProjects []string `json:"extraProjects,omitempty"`
+	// 机器的排列顺序（只存在主机上，见 machine_order.go）：侧栏、机器菜单、设置 → 机器都照它摆，名单外的排后面按名字
+	MachineOrder []string `json:"machineOrder,omitempty"`
 }
 
 type settingsStore struct {
@@ -187,33 +189,48 @@ type reclaudeOrg struct {
 	Current bool   `json:"current"`
 	// 在这台机器上绑定了没有（v1.5 起一台机器可以绑好几个组织，只能切到绑定了的）。nil = 老版本，没有这一列
 	Bound *bool `json:"bound,omitempty"`
+	// 分给你的账号上次读到的 7 天用量，原样如「7d 27%」「7d -」（v1.8 起才有，不是实时的）
+	Usage string `json:"usage,omitempty"`
 }
 
-var orgLineRe = regexp.MustCompile(`^([* ]) (\S+)\t(.*)$`)
+// 列之间 v1.8 以前是 Tab，v1.8 起改成空格对齐（至少两个空格）。名字里可以有单个空格（「System Carpool 2026…」）
+var (
+	orgLineRe  = regexp.MustCompile(`^([* ]) (\S+)(?:\t| {2,})(.*)$`)
+	orgColSep  = regexp.MustCompile(`\t| {2,}`)
+	orgUsageRe = regexp.MustCompile(`^\d+d \S`)
+)
 
-// parseOrgs 解析 `reclaude org`，v1.5 起多了最后一列 bound / not bound：
+// parseOrgs 解析 `reclaude org`。v1.5 起多了最后一列 bound / not bound，v1.8 起列间改成空格对齐、
+// 倒数第二列多了 7 天用量：
 //
 //	Available organizations:
-//	* 4216	name	personal	me@example.com	bound
-//	  1694	Team X	team	boss@example.com	not bound
+//	* 4216	name	personal	me@example.com	bound                         （v1.5–v1.7）
+//	* 100     me@example.com    personal  me@example.com       7d 1%    bound   （v1.8）
+//	  26265   Team X            team      boss@example.com     7d 27%   not bound
 func parseOrgs(out string) []reclaudeOrg {
 	orgs := []reclaudeOrg{}
 	for _, line := range strings.Split(out, "\n") {
-		m := orgLineRe.FindStringSubmatch(strings.TrimRight(line, "\r"))
+		m := orgLineRe.FindStringSubmatch(strings.TrimRight(line, "\r \t"))
 		if m == nil {
 			continue
 		}
-		f := strings.Split(m[3], "\t")
-		o := reclaudeOrg{ID: m[2], Name: f[0], Current: m[1] == "*"}
+		f := orgColSep.Split(m[3], -1)
+		o := reclaudeOrg{ID: m[2], Current: m[1] == "*"}
+		if last := f[len(f)-1]; len(f) > 1 && (last == "bound" || last == "not bound") {
+			bound := last == "bound"
+			o.Bound = &bound
+			f = f[:len(f)-1]
+		}
+		if last := f[len(f)-1]; len(f) > 1 && orgUsageRe.MatchString(last) {
+			o.Usage = last
+			f = f[:len(f)-1]
+		}
+		o.Name = f[0]
 		if len(f) > 1 {
 			o.Type = f[1]
 		}
 		if len(f) > 2 {
 			o.Email = f[2]
-		}
-		if len(f) > 3 {
-			bound := f[3] == "bound"
-			o.Bound = &bound
 		}
 		orgs = append(orgs, o)
 	}
@@ -299,8 +316,150 @@ func (s *Server) reclaudeRead(w http.ResponseWriter, key string, parse func(stri
 	writeJSON(w, map[string]any{key: parse(out)})
 }
 
+// GET /api/reclaude/status：status 是页面认的几个键（daemon_running、gateway_url…），raw 是全部输出。
+// v1.8 起 `reclaude status` 默认只给本地快照（「记录为运行中（未验证）」），人读的格式也不再是 key: value，
+// 所以用 `status --check --json`：现查一遍 daemon、登录、网关，只查不改，一两秒。
+// 老版本不认 --json，退回去解析老的 key: value 输出
 func (s *Server) handleReclaudeStatus(w http.ResponseWriter, r *http.Request) {
+	out, _, err := s.runReclaude(reclaudeTimeout, "status", "--check", "--json")
+	// 查出有毛病时可能以非 0 退出，但 JSON 照样打出来了，先认 JSON
+	if st, raw, ok := parseStatusJSON(out); ok {
+		writeJSON(w, map[string]any{"status": st, "raw": raw})
+		return
+	} else if err == nil {
+		writeErr(w, http.StatusInternalServerError, "reclaude status --json 的输出看不懂："+firstLine(out))
+		return
+	}
 	s.reclaudeRead(w, "status", func(out string) any { return parseKV(out) }, "status")
+}
+
+func firstLine(s string) string {
+	s, _, _ = strings.Cut(s, "\n")
+	if len(s) > 200 {
+		s = s[:200] + "…"
+	}
+	return s
+}
+
+// reclaude status --json 里用到的部分（schema_version 1，v1.8.12）。state 的取值：
+// daemon / 网关 reachable、unreachable、unverified（没带 --check）；登录 valid、invalid、expired、missing、unverified
+type recStatus struct {
+	SchemaVersion int `json:"schema_version"`
+	Global        struct {
+		Version string `json:"version"`
+		Daemon  struct {
+			Status          struct{ State string } `json:"status"`
+			RecordedRunning bool                   `json:"recorded_running"`
+			PID             int                    `json:"pid"`
+			Version         string                 `json:"version"`
+			Port            int                    `json:"port"`
+			StartedAtMs     int64                  `json:"started_at_ms"`
+		} `json:"daemon"`
+	} `json:"global"`
+	Claude struct {
+		Current *struct {
+			OrgID   int64  `json:"org_id"`
+			OrgName string `json:"org_name"`
+		} `json:"current"`
+		Login           struct{ State string } `json:"login"`
+		GatewayURL      string                 `json:"gateway_url"`
+		Gateway         struct{ State string } `json:"gateway"`
+		RecordedGateway struct {
+			URL           string `json:"url"`
+			Healthy       bool   `json:"healthy"`
+			LastCheckAtMs int64  `json:"last_check_at_ms"`
+		} `json:"recorded_gateway"`
+		CLI struct {
+			Path    string `json:"path"`
+			Version string `json:"version"`
+		} `json:"cli"`
+	} `json:"claude"`
+}
+
+// parseStatusJSON 把 `reclaude status --check --json` 换成页面认的键（和老版本 key: value 输出同名），
+// 外加整份 JSON 摊平成「global.daemon.pid: 1887」这样的一行一项，给「全部输出」
+func parseStatusJSON(out string) (st, raw []kv, ok bool) {
+	var j recStatus
+	if json.Unmarshal([]byte(out), &j) != nil || j.SchemaVersion == 0 {
+		return nil, nil, false
+	}
+	add := func(k, v string) {
+		if v != "" {
+			st = append(st, kv{k, v})
+		}
+	}
+	bools := map[string]string{"reachable": "true", "unreachable": "false"}
+	d := j.Global.Daemon
+	running := d.RecordedRunning || d.Status.State == "reachable"
+	add("daemon_running", fmt.Sprint(running))
+	if running {
+		add("daemon_reachable", bools[d.Status.State])
+		add("daemon_version", d.Version)
+		if d.StartedAtMs > 0 {
+			add("daemon_started_at", time.UnixMilli(d.StartedAtMs).Local().Format("2006-01-02 15:04:05"))
+		}
+	}
+	c := j.Claude
+	add("login", c.Login.State)
+	if c.Current != nil {
+		add("org", fmt.Sprintf("%s (#%d)", c.Current.OrgName, c.Current.OrgID))
+	}
+	// daemon 自动选的那条（auto 模式下和配置里的 url 不是一回事）；daemon 没在跑时那是旧记录，看配置的
+	if g := c.RecordedGateway; running && g.URL != "" && g.LastCheckAtMs > 0 {
+		add("gateway_url", g.URL)
+		add("gateway_healthy", fmt.Sprint(g.Healthy))
+	} else {
+		add("gateway_url", c.GatewayURL)
+		add("gateway_healthy", bools[c.Gateway.State])
+	}
+	add("claude_path", c.CLI.Path)
+	add("claude_version", c.CLI.Version)
+	return st, flattenJSON(out), true
+}
+
+// flattenJSON 按原顺序把 JSON 摊成「a.b.0.c: 值」一行一项；空对象、空数组不出现
+func flattenJSON(src string) []kv {
+	list := []kv{}
+	dec := json.NewDecoder(strings.NewReader(src))
+	dec.UseNumber()
+	var walk func(prefix string) error
+	walk = func(prefix string) error {
+		tok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		join := func(k string) string {
+			if prefix == "" {
+				return k
+			}
+			return prefix + "." + k
+		}
+		switch t := tok.(type) {
+		case json.Delim:
+			for i := 0; dec.More(); i++ {
+				k := fmt.Sprint(i)
+				if t == '{' {
+					kt, err := dec.Token()
+					if err != nil {
+						return err
+					}
+					k = fmt.Sprint(kt)
+				}
+				if err := walk(join(k)); err != nil {
+					return err
+				}
+			}
+			_, err = dec.Token() // 收尾的 } 或 ]
+			return err
+		case nil:
+			list = append(list, kv{prefix, "null"})
+		default:
+			list = append(list, kv{prefix, fmt.Sprint(t)})
+		}
+		return nil
+	}
+	_ = walk("")
+	return list
 }
 
 func (s *Server) handleReclaudeGateway(w http.ResponseWriter, r *http.Request) {

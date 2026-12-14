@@ -104,3 +104,19 @@ func machineBootID() string {
 	data, _ := os.ReadFile("/proc/sys/kernel/random/boot_id")
 	return strings.TrimSpace(string(data))
 }
+
+// procFiles：进程开着的文件里路径满足 match 的（agy 拿着哪个会话的锁，见 agy_scan.go）
+func procFiles(pid int, match func(string) bool) []string {
+	dir := "/proc/" + strconv.Itoa(pid) + "/fd"
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	var files []string
+	for _, e := range entries {
+		if p, err := os.Readlink(dir + "/" + e.Name()); err == nil && strings.HasPrefix(p, "/") && match(p) {
+			files = append(files, p)
+		}
+	}
+	return files
+}

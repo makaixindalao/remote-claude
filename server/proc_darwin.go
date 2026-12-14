@@ -137,3 +137,18 @@ func machineBootID() string {
 	id, _ := syscall.Sysctl("kern.bootsessionuuid")
 	return strings.TrimSpace(id)
 }
+
+// procFiles：进程开着的文件里路径满足 match 的（agy 拿着哪个会话的锁，见 agy_scan.go）。问 lsof，几十毫秒
+func procFiles(pid int, match func(string) bool) []string {
+	out, err := exec.Command("/usr/sbin/lsof", "-a", "-Fn", "-d", "0-65535", "-p", strconv.Itoa(pid)).Output()
+	if err != nil && len(out) == 0 {
+		return nil
+	}
+	var files []string
+	for _, line := range strings.Split(string(out), "\n") {
+		if p, ok := strings.CutPrefix(line, "n"); ok && filepath.IsAbs(p) && match(p) {
+			files = append(files, p)
+		}
+	}
+	return files
+}

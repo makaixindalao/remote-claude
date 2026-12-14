@@ -518,11 +518,12 @@ func (s *Server) handleMachines(w http.ResponseWriter, r *http.Request) {
 	}
 	wg.Wait()
 	out = append(out, ms...)
-	from := 1 // 主机自己（列着的话）排第一个，节点按名字
+	from := 1 // 主机自己（列着的话）排第一个，节点按设置 → 机器里排的顺序（machine_order.go）
 	if s.cfg.HubOnly {
 		from = 0
 	}
-	slices.SortStableFunc(out[from:], func(a, b Machine) int { return strings.Compare(a.Name, b.Name) })
+	byOrder := s.machineCmp()
+	slices.SortStableFunc(out[from:], func(a, b Machine) int { return byOrder(a.Name, b.Name) })
 	if out == nil {
 		out = []Machine{}
 	}

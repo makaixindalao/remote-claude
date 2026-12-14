@@ -236,6 +236,11 @@ func (s *Server) handleCatalog(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		_, _ = w.Write(s.codexCatalog())
 		return
+	case agentAgy: // 模型表是问 `agy models` 要的，存在状态目录里（见 chat_agy.go）
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		_, _ = w.Write(s.agyCatalogWait(10 * time.Second))
+		return
 	default:
 		writeErr(w, http.StatusBadRequest, agentName(agent)+" 没有网页对话")
 		return

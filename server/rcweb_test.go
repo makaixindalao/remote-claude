@@ -307,3 +307,12 @@ func TestBuildOf(t *testing.T) {
 		t.Fatalf("没有前端时 = %q", got)
 	}
 }
+
+// systemd 系统服务没写 User= 时没有 HOME：按当前账号补上（不然找不到 ~/.rec，见 ensureHome）
+func TestEnsureHome(t *testing.T) {
+	t.Setenv("HOME", "")
+	ensureHome()
+	if h, err := os.UserHomeDir(); err != nil || h == "" {
+		t.Fatalf("HOME 没补上：%q %v", h, err)
+	}
+}

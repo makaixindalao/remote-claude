@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from 'react'
-import { CheckIcon, CopyIcon, EllipsisVerticalIcon, KeyRoundIcon, Loader2Icon, PlusIcon, Trash2Icon, XIcon } from 'lucide-react'
+import { ArrowDownIcon, ArrowUpIcon, CheckIcon, CopyIcon, EllipsisVerticalIcon, KeyRoundIcon, Loader2Icon, PlusIcon, Trash2Icon, XIcon } from 'lucide-react'
 import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
@@ -7,6 +7,7 @@ import { Input } from '@/components/ui/input'
 import { confirm } from '@/components/confirm'
 import { MachineIcon } from '@/components/machines'
 import { SettingsSection as Section } from '@/components/settings-section'
+import { useData } from '@/hooks/use-data'
 import { api, type NodeInfo, type NodeKey, type NodesInfo } from '@/lib/api'
 import { copyText } from '@/lib/clipboard'
 import { timeAgo } from '@/lib/format'
@@ -17,6 +18,7 @@ import { cn } from '@/lib/utils'
 // 设置页的「机器」：执行对话的机器登记在主机上（../../../node_registry.go），每台一把钥匙。
 // 加一台 = 起名字 → 拿到一条安装命令 → 在那台机器的终端里跑 → 这里看着它连上来。换钥匙、删除，那台马上断开。
 // 版本：主机上放着新版本时，连上来的机器版本不一样会自己升级（../../../node_upgrade.go），这里标「升级中」。
+// 顺序：侧栏里一台一组、机器菜单都照这个列表的顺序摆，每台 ⋯ 里上移、下移（存在主机上，../../../machine_order.go）。
 // FirstMachine 是只当网页主机、一台机器都还没有时的整页引导，用的是同一个添加面板
 
 const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$/
@@ -47,11 +49,12 @@ function useNodes(intervalMs: number) {
     const t = window.setInterval(() => document.visibilityState === 'visible' && void load(), intervalMs)
     return () => window.clearInterval(t)
   }, [load, intervalMs])
-  return { info, error, load }
+  return { info, error, load, setInfo }
 }
 
 export function MachineSettings() {
-  const { info, error, load } = useNodes(3000)
+  const { info, error, load, setInfo } = useNodes(3000)
+  const { refresh } = useData()
   // 正在加的那台（或者刚换了钥匙的）：面板摆在列表上面，拿到命令以后看着它连上来
   const [adding, setAdding] = useState<{ key?: NodeKey } | null>(null)
   const hub = info?.hub.name || HUB_NAME || '主机'
@@ -93,6 +96,23 @@ export function MachineSettings() {
     }
   }
 
+  // 上移 / 下移：列表先换过来，再存到主机；侧栏跟着重拿一次机器列表
+  async function move(n: NodeInfo, by: -1 | 1) {
+    const list = [...(info?.nodes ?? [])]
+    const i = list.findIndex((x) => x.name === n.name)
+    const j = i + by
+    if (i < 0 || j < 0 || j >= list.length) return
+    ;[list[i], list[j]] = [list[j], list[i]]
+    setInfo((cur) => cur && { ...cur, nodes: list })
+    try {
+      await api('/api/machines/order', { method: 'POST', body: { order: list.map((x) => x.name) }, hub: true })
+      void refresh()
+    } catch (e) {
+      toast.error(`没挪成：${(e as Error).message}`)
+    }
+    void load()
+  }
+
   // 旧方式连着的：登记一下、拿钥匙，在那台上跑安装命令就换成签名连接（原来的配置都留着）
   async function upgradeLegacy(n: NodeInfo) {
     try {
@@ -117,7 +137,7 @@ export function MachineSettings() {
   return (
     <>
       <p className="text-sm text-muted-foreground">
-        页面开在 {hub} 上，对话、终端、项目都在这些机器上跑。每台用自己的钥匙连上来；删掉或换钥匙，那台马上断开。
+        页面开在 {hub} 上，对话、终端、项目都在这些机器上跑。每台用自己的钥匙连上来；删掉或换钥匙，那台马上断开。侧栏照这里的顺序摆，⋯ 里能上移、下移。
       </p>
       <Section
         title="机器"
@@ -145,8 +165,17 @@ export function MachineSettings() {
         ) : (
           nodes.length > 0 && (
             <ul className="divide-y rounded-xl border">
-              {nodes.map((n) => (
-                <MachineRow key={n.name} n={n} release={release?.build} onRekey={rekey} onRemove={remove} onUpgradeLegacy={upgradeLegacy} />
+              {nodes.map((n, i) => (
+                <MachineRow
+                  key={n.name}
+                  n={n}
+                  release={release?.build}
+                  onMoveUp={i > 0 ? () => void move(n, -1) : undefined}
+                  onMoveDown={i < nodes.length - 1 ? () => void move(n, 1) : undefined}
+                  onRekey={rekey}
+                  onRemove={remove}
+                  onUpgradeLegacy={upgradeLegacy}
+                />
               ))}
             </ul>
           )
@@ -190,12 +219,16 @@ function Row({ label, children }: { label: string; children: ReactNode }) {
 function MachineRow({
   n,
   release,
+  onMoveUp,
+  onMoveDown,
   onRekey,
   onRemove,
   onUpgradeLegacy,
 }: {
   n: NodeInfo
   release?: string
+  onMoveUp?: () => void // 已经在最上面 / 最下面就不给
+  onMoveDown?: () => void
   onRekey: (n: NodeInfo) => void
   onRemove: (n: NodeInfo) => void
   onUpgradeLegacy: (n: NodeInfo) => void
@@ -282,6 +315,17 @@ function MachineRow({
             <DropdownMenuItem onClick={() => onUpgradeLegacy(n)}>
               <KeyRoundIcon /> 改用钥匙连接
             </DropdownMenuItem>
+          )}
+          {(onMoveUp || onMoveDown) && (
+            <>
+              <DropdownMenuSeparator />
+              <DropdownMenuItem disabled={!onMoveUp} onClick={onMoveUp}>
+                <ArrowUpIcon /> 上移
+              </DropdownMenuItem>
+              <DropdownMenuItem disabled={!onMoveDown} onClick={onMoveDown}>
+                <ArrowDownIcon /> 下移
+              </DropdownMenuItem>
+            </>
           )}
           <DropdownMenuSeparator />
           <DropdownMenuItem variant="destructive" onClick={() => onRemove(n)}>

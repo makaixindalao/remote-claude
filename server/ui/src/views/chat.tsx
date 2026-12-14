@@ -403,8 +403,8 @@ export function ChatView({ id }: { id: string }) {
                     <p className="mt-1">发条消息开始吧</p>
                   </div>
                 )}
-                {/* 子代理自己的过程只有 claude 记了（subagents/agent-*.jsonl） */}
-                <SubagentSource.Provider value={agent === 'claude' ? `/api/chats/${encodeURIComponent(id)}/agent?` : undefined}>
+                {/* 子代理自己的过程：claude 记在 subagents/agent-*.jsonl，agy 的各是一个会话库（../../agy_agents.go） */}
+                <SubagentSource.Provider value={agent === 'claude' || agent === 'agy' ? `/api/chats/${encodeURIComponent(id)}/agent?` : undefined}>
                   <RewindContext.Provider value={rewindCtx}>
                     <PinContext.Provider value={pins}>
                       <Transcript
@@ -421,7 +421,7 @@ export function ChatView({ id }: { id: string }) {
                       />
                     </PinContext.Provider>
                   </RewindContext.Provider>
-                  <AgentsPanel agents={chat.agents} cwd={info?.cwd} />
+                  <AgentsPanel agents={chat.agents} cwd={info?.cwd} agent={agent} />
                 </SubagentSource.Provider>
                 {live && (
                   <div className="animate-in text-sm leading-relaxed whitespace-pre-wrap duration-300 fade-in">

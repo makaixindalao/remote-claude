@@ -279,6 +279,12 @@ func (s *Server) readDialog(name string) (TUIDialog, bool) {
 		}
 		return TUIDialog{}, false
 	}
+	if s.chats != nil && s.chats.agentOf(name) == agentAgy {
+		if _, d := agyScreen(pane); d != nil {
+			return *d, true
+		}
+		return TUIDialog{}, false
+	}
 	if inputReady(pane) {
 		return TUIDialog{}, false
 	}
@@ -321,6 +327,8 @@ func (h *chatHub) chooseDialog(name, id string, n int) (*rewound, error) {
 		return h.rewindChoose(rm, name, d, n)
 	case "rewind-list":
 		return nil, errors.New("回退列表里选消息：在对话里那条消息下面点「回退」，或者到终端里选")
+	case agySubKind:
+		return nil, h.chooseAgySub(name, d, n)
 	}
 	return nil, h.chooseOption(name, id, d, n)
 }

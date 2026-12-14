@@ -89,9 +89,18 @@ func (h *chatHub) acceptSwitch(name string, d TUIDialog) bool {
 	return true
 }
 
-// watchSwitch：没人开着对话页时也替你选（后台每隔几秒看一眼，见 watchDialogs）
+// watchSwitch：没人开着对话页时也替你选（后台每隔几秒看一眼，见 watchDialogs）。
+// 顺带看一眼是不是起来时问要不要加上传目录（add_dir_confirm.go，那个框没有编号，readDialog 认不出）
 func (h *chatHub) watchSwitch(name string) {
-	if d, ok := h.s.readDialog(name); ok {
+	pane, err := h.s.capturePane(name)
+	if err != nil || inputReady(pane) {
+		return
+	}
+	if addDirPrompt(pane, addDirDirs()) != addDirNone {
+		go h.acceptAddDir(name)
+		return
+	}
+	if d, ok := h.s.dialogOf(name, pane); ok {
 		h.acceptSwitch(name, d)
 	}
 }

@@ -15,7 +15,7 @@ import { cn } from '@/lib/utils'
 import { ArchiveUnusedSetting } from '@/views/settings-archive'
 import { Field } from '@/views/settings-rc'
 
-// 设置页的「对话」一页：新对话一开始用什么模型 / effort / 权限模式，claude 和 codex 各一份（装了 codex 才有它那份；grok 只开终端）。
+// 设置页的「对话」一页：新对话一开始用什么模型 / effort / 权限模式，claude、codex、agy 各一份（装了才有它那份；grok 只开终端）。
 // 每一项都可以选「和上次一致」—— 跟着上次在输入框里选的走。都存在 VPS 上（见 ../../prefs.go），手机和电脑共用。
 // 下面还有两项：权限确认等多久没人处理就自动同意（见 ../../tui_dialog.go），停着的对话多久没人用就自动归档（views/settings-archive.tsx）
 
@@ -35,6 +35,7 @@ export function ChatSettings() {
       </p>
       <AgentDefaults agent="claude" prefs={prefs?.claude} loaded={!!prefs} />
       {agents.includes('codex') && <AgentDefaults agent="codex" prefs={prefs?.codex} loaded={!!prefs} />}
+      {agents.includes('agy') && <AgentDefaults agent="agy" prefs={prefs?.agy} loaded={!!prefs} />}
       <AutoApproveSetting />
       <ArchiveUnusedSetting />
     </>
@@ -71,7 +72,7 @@ function AutoApproveSetting() {
   return (
     <Section
       title="超时自动同意"
-      desc="Claude / Codex 要用工具、等你批准时，等够这么久没人处理就替你同意（网页上的权限卡片回「允许」，终端里的确认框选 Yes），不让对话一直卡着。对话页上有倒计时，可以点「先别自动同意」；正开着终端页时不数。提问、审批计划、/model 这类选择不会自动选。"
+      desc="Claude / Codex / Antigravity 要用工具、等你批准时，等够这么久没人处理就替你同意（网页上的权限卡片回「允许」，终端里的确认框选 Yes），不让对话一直卡着。对话页上有倒计时，可以点「先别自动同意」；正开着终端页时不数。提问、审批计划、/model 这类选择不会自动选。"
     >
       <div className="divide-y rounded-xl border">
         <Field label="等多久" hint="从请求出现算起">

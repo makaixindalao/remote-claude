@@ -52,6 +52,109 @@ func TestParseOrgsBound(t *testing.T) {
 	}
 }
 
+// v1.8.12：列间改成空格对齐，倒数第二列多了 7 天用量
+func TestParseOrgsAligned(t *testing.T) {
+	out := "Available organizations:\n" +
+		"* 100     me@example.com    personal  me@example.com               7d 1%    bound\n" +
+		"  26265   System Carpool X  team      boss@example.com             7d 27%   not bound\n" +
+		"  59215   aqiu2             team      x@example.com                7d 100%  bound\n" +
+		"  274610  aqiu3             team      no account assigned          7d -     not bound\n" +
+		"Switch organization: reclaude org use <org_id>\n"
+	got := parseOrgs(out)
+	if len(got) != 4 {
+		t.Fatalf("got %+v", got)
+	}
+	if o := got[0]; o.ID != "100" || !o.Current || o.Name != "me@example.com" || o.Type != "personal" || o.Email != "me@example.com" || o.Usage != "7d 1%" || o.Bound == nil || !*o.Bound {
+		t.Fatalf("org0 = %+v", o)
+	}
+	if o := got[1]; o.ID != "26265" || o.Current || o.Name != "System Carpool X" || o.Type != "team" || o.Usage != "7d 27%" || o.Bound == nil || *o.Bound {
+		t.Fatalf("org1 = %+v", o)
+	}
+	if o := got[3]; o.ID != "274610" || o.Email != "no account assigned" || o.Usage != "7d -" || *o.Bound {
+		t.Fatalf("org3 = %+v", o)
+	}
+}
+
+// 照 v1.8.12 `reclaude status --check --json` 实际输出删减的（换掉了邮箱）
+const statusJSONSample = `{
+  "schema_version": 1,
+  "checked": true,
+  "global": {
+    "version": "v1.8.12",
+    "daemon": {
+      "status": {"state": "reachable"},
+      "recorded_running": true,
+      "pid": 1887,
+      "version": "v1.8.12",
+      "port": 57652,
+      "started_at_ms": 1796808053227
+    },
+    "capture": {"enabled": false, "exchanges": 0}
+  },
+  "claude": {
+    "bindings": [{"device_id": 10001, "org_id": 100, "org_name": "me@example.com"}],
+    "current": {"device_id": 10001, "org_id": 100, "org_name": "me@example.com"},
+    "login": {"state": "valid"},
+    "gateway_url": "https://www.reclaude.ai",
+    "gateway": {"state": "reachable"},
+    "recorded_gateway": {"url": "https://la.route.reclaude.ai", "healthy": true, "last_check_at_ms": 1796981035861},
+    "cli": {"state": "present", "path": "/Users/me/.local/bin/claude", "version": "2.1.345"}
+  },
+  "chatgpt": {"bindings": [], "login": {"state": "missing"}}
+}`
+
+func TestParseStatusJSON(t *testing.T) {
+	st, raw, ok := parseStatusJSON(statusJSONSample)
+	if !ok {
+		t.Fatal("没认出来")
+	}
+	get := func(list []kv, k string) string {
+		for _, x := range list {
+			if x.Key == k {
+				return x.Value
+			}
+		}
+		return "<none>"
+	}
+	want := map[string]string{
+		"daemon_running": "true", "daemon_reachable": "true", "daemon_version": "v1.8.12",
+		"login": "valid", "org": "me@example.com (#100)",
+		// auto 模式下 daemon 自己选的那条，不是配置里兜底的 www
+		"gateway_url": "https://la.route.reclaude.ai", "gateway_healthy": "true",
+		"claude_path": "/Users/me/.local/bin/claude",
+	}
+	for k, v := range want {
+		if got := get(st, k); got != v {
+			t.Errorf("%s = %q, want %q", k, got, v)
+		}
+	}
+	if get(st, "daemon_started_at") == "<none>" {
+		t.Error("没有 daemon_started_at")
+	}
+	if raw[0] != (kv{"schema_version", "1"}) || get(raw, "global.daemon.pid") != "1887" ||
+		get(raw, "claude.bindings.0.org_id") != "100" || get(raw, "global.capture.enabled") != "false" {
+		t.Errorf("raw = %+v", raw)
+	}
+
+	// 没带 --check 的快照、daemon 没在跑：不说连得上连不上，网关看配置的
+	snap := strings.NewReplacer(`"reachable"`, `"unverified"`, `"recorded_running": true`, `"recorded_running": false`).Replace(statusJSONSample)
+	st, _, _ = parseStatusJSON(snap)
+	if get(st, "daemon_running") != "false" || get(st, "daemon_reachable") != "<none>" ||
+		get(st, "gateway_url") != "https://www.reclaude.ai" || get(st, "gateway_healthy") != "<none>" {
+		t.Errorf("snapshot = %+v", st)
+	}
+	// daemon 记着在跑但连不上
+	down := strings.Replace(statusJSONSample, `"status": {"state": "reachable"}`, `"status": {"state": "unreachable"}`, 1)
+	st, _, _ = parseStatusJSON(down)
+	if get(st, "daemon_running") != "true" || get(st, "daemon_reachable") != "false" {
+		t.Errorf("down = %+v", st)
+	}
+	// 老版本的 key: value 输出不是 JSON
+	if _, _, ok := parseStatusJSON("daemon_running: true\n"); ok {
+		t.Error("老输出不该当成 JSON")
+	}
+}
+
 func TestReclaudeHint(t *testing.T) {
 	use := "reclaude org use: organization 1107 is not bound on this machine yet; run reclaude org bind 1107 first"
 	if got := reclaudeHint(use); !strings.Contains(got, "绑定") {

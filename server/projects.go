@@ -63,7 +63,7 @@ type SessionInfo struct {
 	Archived bool   `json:"archived,omitempty"`
 	Status   string `json:"status,omitempty"` // 正在终端里跑时的状态（hooks 报的，见 agent_status.go）
 	Tmux     string `json:"tmux,omitempty"`   // 跑在哪个 tmux 会话里
-	path     string // claude / codex：会话文件；grok：会话目录
+	path     string // claude / codex：会话文件；grok：会话目录；agy：会话库（<id>.db）
 }
 
 type sessDir struct {
@@ -222,6 +222,9 @@ func (s *Server) projects() []Project {
 	for _, g := range s.grokAll() {
 		count(agentGrok, g.id, g.cwd, g.mtime)
 	}
+	for _, a := range s.agyAll() {
+		count(agentAgy, a.id, a.cwd, a.mtime)
+	}
 	return out
 }
 
@@ -269,7 +272,7 @@ func (s *Server) sessionDirs(projectPath string) []sessDir {
 	return out
 }
 
-// listSessions：这个项目下三种 CLI 的会话，最近活动的在前。
+// listSessions：这个项目下各个 CLI 的会话，最近活动的在前。
 // codex 的标题要读文件才知道，这里先空着，由 withTitles 只给真要显示的那几条补上
 func (s *Server) listSessions(projectPath string) []SessionInfo {
 	out := s.claudeSessions(projectPath)
@@ -284,6 +287,13 @@ func (s *Server) listSessions(projectPath string) []SessionInfo {
 	for _, g := range s.grokAll() {
 		if p, wt := s.owner(g.cwd, paths); p == projectPath {
 			info := s.grokInfo(g)
+			info.Worktree = wt
+			out = append(out, info)
+		}
+	}
+	for _, a := range s.agyAll() {
+		if p, wt := s.owner(a.cwd, paths); p == projectPath {
+			info := s.agyInfo(a)
 			info.Worktree = wt
 			out = append(out, info)
 		}
@@ -366,6 +376,17 @@ func (s *Server) findSession(projectPath, agent, id string) (info SessionInfo, o
 				return info, true
 			}
 		}
+	case agentAgy:
+		for _, a := range s.agyAll() {
+			if a.id != id {
+				continue
+			}
+			if p, wt := s.owner(a.cwd, refPaths(s.projectList())); p == projectPath {
+				info := s.agyInfo(a)
+				info.Worktree = wt
+				return info, true
+			}
+		}
 	}
 	return SessionInfo{}, false
 }
@@ -377,6 +398,8 @@ func sessionEntries(info SessionInfo, limit int) ([]Entry, bool, error) {
 		return readCodexEntries(info.path, limit)
 	case agentGrok:
 		return readGrokEntries(info.path, limit)
+	case agentAgy:
+		return readAgyEntries(info.path, limit)
 	}
 	return readEntries(info.path, limit)
 }
