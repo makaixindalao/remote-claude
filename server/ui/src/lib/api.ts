@@ -324,7 +324,7 @@ export type ChatPrefs = { defaults: ChatChoice; last?: ChatChoice }
 export type KV = { key: string; value: string }
 
 // bound：在这台机器上绑定了没有（reclaude v1.5 起只能切到绑定了的）；没有这一项 = 老版本，不分
-export type ReclaudeOrg = { id: string; name: string; type?: string; email?: string; current: boolean; bound?: boolean }
+export type ReclaudeOrg = { id: string; name: string; type?: string; email?: string; current: boolean; bound?: boolean; usage?: string }
 
 // 正在绑定的组织（reclaude org bind 在后台等人去浏览器里授权）。output：绑完它说的话，失败了是原因
 export type ReclaudeBind = { id: string; state: 'waiting' | 'done' | 'failed'; url?: string; output?: string }

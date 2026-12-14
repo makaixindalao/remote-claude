@@ -21,7 +21,7 @@ func (s *Server) handleInstallScript(w http.ResponseWriter, r *http.Request) {
 // hubOnlyPaths：只当网页主机（RCWEB_ROLE=hub）时还开着的接口。别的（项目、对话、终端……）都是各台机器自己的，
 // 页面经 /n/<机器名>/… 找它们；直接找主机的说清楚
 var hubOnlyPaths = []string{
-	"/api/login", "/api/logout", "/api/me", "/api/machines", "/api/pins", "/api/quick-commands",
+	"/api/login", "/api/logout", "/api/me", "/api/machines", "/api/machines/order", "/api/pins", "/api/quick-commands",
 	"/api/notify", "/api/notify/test", "/api/push/subscribe", "/api/push/unsubscribe",
 	"/api/nodes", "/ws/node/link", "/ws/node/conn",
 }

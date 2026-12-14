@@ -1,25 +1,28 @@
-// 三种 CLI 在页面上的差异：名字、有没有网页对话、权限模式、终端会话名前缀。协议上的差异都在后端
-// （../../chat.go、../../chat_codex.go），到了页面上会话、对话、Entry 都是同一个形状，只剩这几项要按 agent 区分
+// 各 CLI 在页面上的差异：名字、有没有网页对话、权限模式、终端会话名前缀。协议上的差异都在后端
+// （../../chat.go、../../chat_codex.go、../../chat_agy.go），到了页面上会话、对话、Entry 都是同一个形状，只剩这几项要按 agent 区分。
+// agy 是 Google 的 Antigravity CLI（命令叫 agy），页面上写它的产品名
 
-export type Agent = 'claude' | 'codex' | 'grok'
+export type Agent = 'claude' | 'codex' | 'grok' | 'agy'
 
-export const AGENTS: Agent[] = ['claude', 'codex', 'grok']
+export const AGENTS: Agent[] = ['claude', 'codex', 'grok', 'agy']
 
-export const agentLabel: Record<Agent, string> = { claude: 'Claude', codex: 'Codex', grok: 'Grok' }
+export const agentLabel: Record<Agent, string> = { claude: 'Claude', codex: 'Codex', grok: 'Grok', agy: 'Antigravity' }
 
 // 接口里没写 agent 的一律是 claude（老数据、老链接）
-export const agentOf = (a?: string | null): Agent => (a === 'codex' || a === 'grok' ? a : 'claude')
+export const agentOf = (a?: string | null): Agent => (a === 'codex' || a === 'grok' || a === 'agy' ? a : 'claude')
 
-// 有网页对话的：claude 和 codex（新对话里选，默认 claude）。grok 没有能跟着读的会话记录，只在终端里用
+// 有网页对话的：claude、codex、agy（新对话里选，默认 claude）。grok 没有能跟着读的会话记录，只在终端里用
 export const hasChat = (a?: Agent | string | null) => agentOf(a) !== 'grok'
 
 // 权限模式用各自 CLI 的名字，不翻译。codex 没有权限模式，是审批 × 沙箱的四档预设，就是它 TUI 里 /permissions 列的那四项
 // （Ask for approval / Approve for me / Full Access / Read Only，见 ../../chat_codex.go 的 codexModes）；
-// grok 开会话时能选 ask / auto / always-approve，之后只能开关 always-approve
+// grok 开会话时能选 ask / auto / always-approve，之后只能开关 always-approve；
+// agy 用它状态栏上的写法（auto / accept-edits / plan，什么都不写的那档叫 default），bypassPermissions 只能开对话时选
 export const agentModes: Record<Agent, readonly string[]> = {
   claude: ['default', 'acceptEdits', 'plan', 'auto', 'bypassPermissions'],
   codex: ['ask-for-approval', 'approve-for-me', 'read-only', 'full-access'],
   grok: ['default', 'auto', 'bypassPermissions'],
+  agy: ['auto', 'accept-edits', 'plan', 'default', 'bypassPermissions'],
 }
 
 // 名字不翻译，下拉项里配一句白话说明（没把握的就不写）
@@ -38,12 +41,19 @@ export const modeHint: Record<Agent, Record<string, string>> = {
     'full-access': '全都不问',
   },
   grok: { default: '每次都问', bypassPermissions: '全都不问' },
+  agy: {
+    auto: '改文件和安全的命令不问',
+    'accept-edits': '改文件不问，跑命令还问',
+    plan: '只研究、出计划',
+    default: '每次都问',
+    bypassPermissions: '全都不问（只能开对话时选）',
+  },
 }
 
-export const defaultMode: Record<Agent, string> = { claude: 'default', codex: 'ask-for-approval', grok: 'default' }
+export const defaultMode: Record<Agent, string> = { claude: 'default', codex: 'ask-for-approval', grok: 'default', agy: 'auto' }
 
 // 不再逐个确认的那一档，界面上标红
-export const dangerMode: Record<Agent, string> = { claude: 'bypassPermissions', codex: 'full-access', grok: 'bypassPermissions' }
+export const dangerMode: Record<Agent, string> = { claude: 'bypassPermissions', codex: 'full-access', grok: 'bypassPermissions', agy: 'bypassPermissions' }
 
 // tmux 会话名前缀：claude 和 scc 一样是 cc-
-export const termPrefix: Record<Agent, string> = { claude: 'cc', codex: 'cx', grok: 'gk' }
+export const termPrefix: Record<Agent, string> = { claude: 'cc', codex: 'cx', grok: 'gk', agy: 'ag' }

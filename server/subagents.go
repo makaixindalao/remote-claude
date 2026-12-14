@@ -7,9 +7,11 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -518,8 +520,12 @@ func readAgentEntries(path string) ([]Entry, error) {
 
 // writeAgent：?tool=<派它的 tool_use id>（或 agent=<agentId>）给一页（before= 往上翻）；再带 ids= 就是取那几个工具的全文
 func (s *Server) writeAgent(w http.ResponseWriter, r *http.Request, sessionFile, cwd string) {
+	if strings.HasSuffix(sessionFile, ".db") {
+		s.writeAgyAgent(w, r, sessionFile, cwd) // agy 的子代理各是一个会话库
+		return
+	}
 	q := r.URL.Query()
-	id := q.Get("agent")
+	id := subagentParam(q)
 	if id == "" {
 		id = agentByTool(sessionFile, q.Get("tool"))
 	}
@@ -543,6 +549,18 @@ func (s *Server) writeAgent(w http.ResponseWriter, r *http.Request, sessionFile,
 	writeJSON(w, map[string]any{"agentId": id, "page": pageOf(entries, 0, before, limit)})
 }
 
+// subagentParam：要看哪个子代理（agent=）。会话记录页的查询串里本来就带着 agent=claude / agy（是哪种 CLI 的会话），
+// 那个不算：取最后一个不是 CLI 名字的
+func subagentParam(q url.Values) string {
+	vals := q["agent"]
+	for i := len(vals) - 1; i >= 0; i-- {
+		if v := vals[i]; v != "" && !slices.Contains([]string{agentClaude, agentCodex, agentGrok, agentAgy}, v) {
+			return v
+		}
+	}
+	return ""
+}
+
 // GET /api/chats/{id}/agent?tool=
 func (s *Server) handleChatAgent(w http.ResponseWriter, r *http.Request) {
 	a, ok := s.status.chat(r.PathValue("id"))
@@ -553,7 +571,7 @@ func (s *Server) handleChatAgent(w http.ResponseWriter, r *http.Request) {
 	s.writeAgent(w, r, s.transcriptPath(a), a.Cwd)
 }
 
-// GET /api/session/agent?project=&id=&tool=（会话记录页，只有 claude 的会话有子代理文件）
+// GET /api/session/agent?project=&id=&tool=&agent=（会话记录页；claude 的子代理文件、agy 的子代理会话库，agent 不写是 claude）
 func (s *Server) handleSessionAgent(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	path, ok := s.projectPath(q.Get("project"))
@@ -561,7 +579,11 @@ func (s *Server) handleSessionAgent(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "没有这个项目")
 		return
 	}
-	info, ok := s.findSession(path, agentClaude, q.Get("id"))
+	kind := agentClaude
+	if normAgent(q.Get("agent")) == agentAgy {
+		kind = agentAgy
+	}
+	info, ok := s.findSession(path, kind, q.Get("id"))
 	if !ok {
 		writeErr(w, http.StatusNotFound, "没有这个会话")
 		return

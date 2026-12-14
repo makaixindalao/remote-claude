@@ -3,6 +3,7 @@ import { ChevronRightIcon, EyeIcon, Loader2Icon, TerminalIcon } from 'lucide-rea
 import { PinContext } from '@/components/pin'
 import { Spark } from '@/components/spark'
 import { Transcript } from '@/components/transcript'
+import { agentLabel, type Agent } from '@/lib/agents'
 import { api, type Page, type Subagent } from '@/lib/api'
 import { toolColor } from '@/lib/palette'
 import { useSubagentSource } from '@/lib/subagent-source'
@@ -35,7 +36,7 @@ function useNow(ms: number) {
   return now
 }
 
-export function AgentsPanel({ agents, cwd }: { agents: Subagent[]; cwd?: string }) {
+export function AgentsPanel({ agents, cwd, agent = 'claude' }: { agents: Subagent[]; cwd?: string; agent?: Agent }) {
   const now = useNow(1000)
   const [open, setOpen] = useState<string>()
   if (!agents.length) return null
@@ -46,13 +47,13 @@ export function AgentsPanel({ agents, cwd }: { agents: Subagent[]; cwd?: string 
       <h3 className="flex flex-wrap items-center gap-x-1.5 border-b px-3.5 py-2 text-xs text-muted-foreground">
         <span className="font-medium text-foreground">{nAgents && !nShells ? '子代理' : '后台'}</span>
         {[nAgents > 0 && `${nAgents} 个子代理`, nShells > 0 && `${nShells} 条命令`].filter(Boolean).join(' · ')}在跑
-        {agents.every((a) => a.background) && <span>· 跑完 Claude 会接着处理</span>}
+        {agents.every((a) => a.background) && <span>· 跑完 {agentLabel[agent]} 会接着处理</span>}
       </h3>
       <ul className="divide-y">
         {agents.map((a) => {
           const key = a.toolUseId || a.agentId || ''
           if (a.kind === 'shell') {
-            // 监视：后台盯着一条命令的输出，有动静了叫 Claude 一声
+            // 监视：后台盯着一条命令的输出，有动静了叫 Claude 一声。agy 的后台命令 description 是它的说明、step 是命令
             const Icon = a.type === 'monitor' ? EyeIcon : TerminalIcon
             // 状态栏说还有，可会话文件里认不出是哪条（rcweb 起来之前就在跑的）：只报个数，别空着
             const unknown = !a.startedAt && !a.step

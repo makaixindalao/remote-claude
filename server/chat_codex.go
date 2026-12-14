@@ -204,15 +204,21 @@ func codexPromptText(styled string) string {
 
 // inputReadyFor / promptTextFor：各 CLI 的输入框长得不一样
 func inputReadyFor(agent, pane string) bool {
-	if agent == agentCodex {
+	switch agent {
+	case agentCodex:
 		return codexInputReady(pane)
+	case agentAgy:
+		return agyInputReady(pane)
 	}
 	return inputReady(pane)
 }
 
 func promptTextFor(agent, styled string) string {
-	if agent == agentCodex {
+	switch agent {
+	case agentCodex:
 		return codexPromptText(styled)
+	case agentAgy:
+		return agyPromptText(styled)
 	}
 	return promptText(styled)
 }

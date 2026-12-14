@@ -116,7 +116,7 @@ func TestStatusLineLimitsStale(t *testing.T) {
 	}
 	pct := func() float64 {
 		t.Helper()
-		if w := s.limits.get().SevenDay; w != nil {
+		if w := s.limits.get("").SevenDay; w != nil {
 			return w.Pct
 		}
 		return -1
@@ -133,13 +133,15 @@ func TestStatusLineLimitsStale(t *testing.T) {
 		t.Fatalf("涨了要跟上: %v", pct())
 	}
 	// 陈快照不刷新 updatedAt（前端靠它提示「X 前的数据」）；报的和手里一样算确认过，要刷新
-	s.limits.v.UpdatedAt = 1
+	l := s.limits.v[""]
+	l.UpdatedAt = 1
+	s.limits.v[""] = l
 	report("38", week)
-	if s.limits.get().UpdatedAt != 1 {
+	if s.limits.get("").UpdatedAt != 1 {
 		t.Fatal("陈快照不该刷新 updatedAt")
 	}
 	report("93", week)
-	if s.limits.get().UpdatedAt == 1 {
+	if s.limits.get("").UpdatedAt == 1 {
 		t.Fatal("确认了手里这份就该刷新 updatedAt")
 	}
 	// 窗口重置：resetsAt 往后挪了就从新窗口重新计，百分比掉下来是对的
@@ -151,6 +153,99 @@ func TestStatusLineLimitsStale(t *testing.T) {
 	report("93", week) // 还冻在旧窗口的会话继续报，不能把新窗口顶回去
 	if pct() != 4 {
 		t.Fatalf("旧窗口的陈快照: %v", pct())
+	}
+}
+
+// 开着 reclaude 时额度按绑定（组织）分开记：切到额度刚重置的新组织以后，还开着的老对话报的旧组织 100%
+// 不能顶掉新组织的数，新组织窗口重置得比旧组织早也不能被当成陈快照（2026-12-11 macs 换组织后 7d 一直显示 99%）
+func TestLimitsPerBinding(t *testing.T) {
+	s := hookServer(t, "127.0.0.1:7681")
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	s.cfg.ClaudeDir = filepath.Join(home, ".claude")
+	s.settings = newSettingsStore(t.TempDir())
+	must(t, s.settings.update(func(v *Settings) { v.UseReclaude = true }))
+	s.limits = newStatusLimitStore(stateDir())
+	rec := filepath.Join(home, ".rec", "claude")
+	for _, id := range []string{"10002", "10001"} {
+		must(t, os.MkdirAll(filepath.Join(rec, "accounts", id, "config"), 0o700))
+	}
+	writeFiles(t, rec, map[string]string{"current": "10002\n"})
+	report := func(binding string, pct float64, resetsAt int64) {
+		t.Helper()
+		body := `{"transcript_path":"` + filepath.Join(rec, "accounts", binding, "config", "projects", "-p", "x.jsonl") +
+			`","rate_limits":{"seven_day":{"used_percentage":` + strconv.FormatFloat(pct, 'f', -1, 64) + `,"resets_at":` + itoa(resetsAt) + `}}}`
+		r := httptest.NewRequest("POST", "/api/hook?a=claude&t=cc-x&e=StatusLine", strings.NewReader(body))
+		r.RemoteAddr = "127.0.0.1:5555"
+		r.Header.Set(hookHeaderName, s.hookToken)
+		rec := httptest.NewRecorder()
+		s.handleHook(rec, r)
+		if rec.Code != http.StatusNoContent {
+			t.Fatalf("hook: %d", rec.Code)
+		}
+	}
+	seven := func() float64 {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		s.handleLimits(rec, httptest.NewRequest("GET", "/api/limits", nil))
+		var v limits
+		if err := json.Unmarshal(rec.Body.Bytes(), &v); err != nil {
+			t.Fatal(err)
+		}
+		if v.SevenDay == nil {
+			return -1
+		}
+		return v.SevenDay.Pct
+	}
+	oldReset := time.Now().Add(4 * 24 * time.Hour).Unix()
+	newReset := time.Now().Add(3 * 24 * time.Hour).Unix() // 新组织的窗口比旧的早重置
+	report("10002", 99, oldReset)
+	if got := seven(); got != 99 {
+		t.Fatalf("旧组织: %v", got)
+	}
+
+	// 切组织：还没有新组织的状态栏上报时，用 reclaude 刚给新绑定抓的 usage.json
+	writeFiles(t, rec, map[string]string{
+		"current": "10001\n",
+		"accounts/10001/usage.json": `{"fetched_at_ms":` + itoa(time.Now().UnixMilli()) + `,"usage":{"five_hour":{"utilization":0,"resets_at":null},` +
+			`"seven_day":{"utilization":1,"resets_at":"` + time.Unix(newReset, 0).UTC().Format(time.RFC3339Nano) + `"},"limits":[{"kind":"session"}]}}`,
+	})
+	if got := seven(); got != 1 {
+		t.Fatalf("切过去以后该显示新组织的: %v", got)
+	}
+	// 老对话接着报旧组织的，新对话报新组织的：各记各的，页面上只看当前绑定
+	time.Sleep(2 * time.Millisecond) // 状态栏这份要比 usage.json 新
+	report("10001", 2, newReset)
+	report("10002", 100, oldReset)
+	if got := seven(); got != 2 {
+		t.Fatalf("老对话报的旧组织额度不该顶掉新组织的: %v", got)
+	}
+	if got := s.limits.get("10002").SevenDay.Pct; got != 100 {
+		t.Fatalf("旧组织那份: %v", got)
+	}
+	// 落盘、重启读回来
+	s.limits = newStatusLimitStore(stateDir())
+	if s.limits.get("10001").SevenDay.Pct != 2 || s.limits.get("10002").SevenDay.Pct != 100 {
+		t.Fatalf("重启后: %+v", s.limits.v)
+	}
+	// 以前不分账号的 limits.json：读不出来就从空的记起，不能把那份当成哪个绑定的
+	must(t, os.WriteFile(filepath.Join(stateDir(), "limits.json"), []byte(`{"sevenDay":{"pct":99,"resetsAt":1},"updatedAt":1}`), 0o600))
+	if st := newStatusLimitStore(stateDir()); len(st.v) != 0 {
+		t.Fatalf("旧格式: %+v", st.v)
+	}
+}
+
+func TestBindingOf(t *testing.T) {
+	for in, want := range map[string]string{
+		"/Users/a/.rec/claude/accounts/10001/config/projects/-p/x.jsonl": "10001",
+		"/Users/a/.rec/claude/accounts/10001/config":                     "10001",
+		"/Users/a/.claude/projects/-p/x.jsonl":                           "",
+		"/Users/a/.rec/claude/accounts/10001/configx/projects":           "",
+		"": "",
+	} {
+		if got := bindingOf(in); got != want {
+			t.Errorf("bindingOf(%q) = %q, want %q", in, got, want)
+		}
 	}
 }
 

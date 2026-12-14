@@ -127,6 +127,7 @@
     --rc-mode-auto: oklch(0.5 0.12 245);
     --rc-agent-codex: oklch(0.5 0.1 235);
     --rc-agent-grok: oklch(0.5 0.15 295);
+    --rc-agent-agy: oklch(0.5 0.15 355);
     --rc-tool-bash: oklch(0.51 0.14 355);
     --rc-tool-edit: oklch(0.51 0.09 175);
     --rc-tool-read: oklch(0.51 0.09 240);
@@ -185,6 +186,7 @@
     --rc-mode-auto: oklch(0.76 0.1 245);
     --rc-agent-codex: oklch(0.77 0.1 235);
     --rc-agent-grok: oklch(0.76 0.11 295);
+    --rc-agent-agy: oklch(0.76 0.12 355);
     --rc-tool-bash: oklch(0.76 0.11 355);
     --rc-tool-edit: oklch(0.77 0.09 175);
     --rc-tool-read: oklch(0.77 0.09 240);

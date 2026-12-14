@@ -68,14 +68,7 @@ func shareBindings(accounts string) error {
 	if len(ids) < 2 {
 		return nil
 	}
-	var main string
-	for _, id := range ids {
-		cfg := filepath.Join(accounts, id, "config")
-		if fi, err := os.Lstat(filepath.Join(cfg, "projects")); err == nil && fi.IsDir() {
-			main = cfg
-			break
-		}
-	}
+	main := mainBinding(accounts, ids)
 	if main == "" {
 		return nil
 	}
@@ -94,6 +87,39 @@ func shareBindings(accounts string) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// mainBinding：主目录 = 最早的、projects 是真目录（不是接过去的链接）的那个绑定的配置目录
+func mainBinding(accounts string, ids []string) string {
+	for _, id := range ids {
+		cfg := filepath.Join(accounts, id, "config")
+		if fi, err := os.Lstat(filepath.Join(cfg, "projects")); err == nil && fi.IsDir() {
+			return cfg
+		}
+	}
+	return ""
+}
+
+// shareNewBinding：reclaude 在终端里重新登录（设备被解绑后要重新跑 reclaude）或者绑了新组织，都不经过页面，
+// current 就指到一个空的新配置目录上，要等 rcweb 下次重启才接。这期间新对话起的 claude 没有原来的设置
+// （Bypass 模式的警告框又弹出来，见 bypass_confirm.go；2026-11-17 dev 上新对话因此一直连不上），
+// 页面上也看不到原来的对话。所以起对话前、后台巡检时都看一眼：当前绑定不是主目录、又还没接上，就接一次
+func (s *Server) shareNewBinding() {
+	dir, ok := s.reclaudeConfigDir()
+	if !ok {
+		return
+	}
+	if fi, err := os.Lstat(filepath.Join(dir, "projects")); err == nil && fi.Mode()&fs.ModeSymlink != 0 {
+		return // 接好了
+	}
+	accounts := filepath.Dir(filepath.Dir(dir))
+	if main := mainBinding(accounts, bindingIDs(accounts)); main == "" || main == dir {
+		return // 它自己就是主目录，或者还没有主目录
+	}
+	if liveSession(dir) != 0 {
+		return // 终端里正用着（刚登录完多半就在用）：先不动，等它退了下次再接，也省得每次巡检都记一行日志
+	}
+	s.shareReclaudeData()
 }
 
 // bindingIDs：有 config 目录的绑定，按编号从小到大（编号是 reclaude 发的，越早越小）

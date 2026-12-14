@@ -46,6 +46,9 @@ func validMode(agent, mode string) bool {
 		_, _, ok := codexMode(mode)
 		return ok
 	}
+	if agent == agentAgy {
+		return validAgyMode(mode)
+	}
 	return agent == agentClaude && permissionModes[mode]
 }
 
@@ -57,6 +60,9 @@ func validEffort(agent, effort string) bool {
 func defaultMode(agent string) string {
 	if agent == agentCodex {
 		return codexDefaultMode
+	}
+	if agent == agentAgy {
+		return agyDefaultMode
 	}
 	return "default"
 }
@@ -152,6 +158,7 @@ type chatHub struct {
 	defaults settingsGuard
 	retries  retrier     // 连接断了自动重试，各个对话数到第几次了（见 auto_retry.go）
 	switches switchState // 切模型 / effort 的确认框，正在替你选是（见 switch_confirm.go）
+	addDirs  addDirState // 起来时问要不要加上传目录，正在替你选是（见 add_dir_confirm.go）
 }
 
 type room struct {
@@ -171,11 +178,17 @@ type room struct {
 	entries []Entry
 	base    int         // entries[0] 在整个会话里是第几条
 	codex   codexReader // codex 的会话文件读到哪了、这一轮开没开着（见 chat_codex.go 的 syncCodexLocked）
-	usage   *ContextUsage
-	peak    int    // 换到现在这个模型以后，上下文最多用到过多少（见 contextLocked）
-	actual  string // 最近一条回复的模型
-	actualT string // 那条回复的时间
-	dialog  bool   // 上次看窗格时没有输入框
+	// agy 的会话库读到哪一步了、库上次是什么样（没变就不读）、这一轮从什么时候开着（见 chat_agy.go 的 syncAgyLocked）
+	agy       agyReader
+	agyStamp  string
+	agyTurnAt int64
+	agyRun    []Subagent // agy：还在跑的子代理和后台命令（agy_agents.go 的 agyTasks），隔一会儿重算一次；nil = 不是 agy 的对话
+	agyRunAt  time.Time
+	usage     *ContextUsage
+	peak      int    // 换到现在这个模型以后，上下文最多用到过多少（见 contextLocked）
+	actual    string // 最近一条回复的模型
+	actualT   string // 那条回复的时间
+	dialog    bool   // 上次看窗格时没有输入框
 	// 没有输入框时终端里弹着的选择列表（认得出来的话），页面上显示成一张卡（见 tui_dialog.go）
 	tui        *TUIDialog
 	lastDialog string
@@ -194,7 +207,12 @@ type room struct {
 	turnOpen bool
 	// 输入框空着时 TUI 淡色显示的「猜你下一句要说的」，原样给页面的输入框（见 lookAtPane）
 	suggestion string
-	shells     int // TUI 状态栏上的「N shells」：还在跑的后台命令数，-1 = 还没看过
+	// Orca 的终端：输入框里上次看到的字、它是不是 claude 猜的下一句、上次看到输入框空着和上次看是什么时候（毫秒，见 orcaSuggestion）
+	orcaDraft   string
+	orcaHint    bool
+	orcaEmptyAt int64
+	orcaLookAt  int64
+	shells      int // TUI 状态栏上的「N shells」：还在跑的后台命令数，-1 = 还没看过
 	// 会话里现在用的模型、effort、ultracode（on / off），按会话文件里出现的顺序记最新的（见 syncLocked）
 	model     stamped
 	effort    stamped
@@ -454,6 +472,19 @@ func (h *chatHub) syncRoomLocked(rm *room, a agentState) (added []Entry, reset b
 	if normAgent(a.Agent) == agentCodex {
 		return rm.syncCodexLocked(h.s.transcriptPath(a))
 	}
+	if normAgent(a.Agent) == agentAgy {
+		sum, _ := h.s.agyLookup(a.SessionID)
+		added, reset, turns = rm.syncAgyLocked(h.s.transcriptPath(a), agyRunning(sum.status))
+		// 子代理、后台命令：会话库变了马上重算，没变也隔两秒看一眼（子代理写的是它自己的库）
+		switch {
+		case rm.path == "":
+			rm.agyRun = []Subagent{}
+		case reset || len(added) > 0 || rm.agyRun == nil || time.Since(rm.agyRunAt) > 2*time.Second:
+			rm.agyRun, rm.agyRunAt = h.s.agyTasks(&rm.agy, a.SessionID, a.Pid), time.Now()
+		}
+		return added, reset, turns
+	}
+	rm.agyRun = nil
 	return rm.syncLocked(h.s.transcriptPath(a))
 }
 
@@ -470,6 +501,9 @@ func (h *chatHub) agentOf(name string) string {
 func (s *Server) chatCatalog(a agentState) json.RawMessage {
 	if normAgent(a.Agent) == agentCodex {
 		return s.codexCatalog()
+	}
+	if normAgent(a.Agent) == agentAgy {
+		return s.agyCatalog()
 	}
 	if a.Cwd == "" {
 		return nil
@@ -501,6 +535,16 @@ func (s *Server) transcriptPath(a agentState) string {
 			if a.SessionID != "" && f.id == a.SessionID {
 				return f.path
 			}
+		}
+		return ""
+	}
+	if normAgent(a.Agent) == agentAgy {
+		// agy 的会话库按 ID 放；还没说过话的没有
+		if a.SessionID == "" || !sessionIDRe.MatchString(a.SessionID) {
+			return ""
+		}
+		if p := s.agyDBPath(a.SessionID); isFile(p) {
+			return p
 		}
 		return ""
 	}
@@ -695,6 +739,21 @@ func (s *Server) chatInfo(name string, a agentState, pending int, tm, te stamped
 		c.ResolvedModel = slug
 		if c.Effort == "" {
 			c.Effort = defEffort
+		}
+		return c, model.t
+	}
+	if agent == agentAgy {
+		// 模型、effort 是扫的时候从状态栏上读的；default / 状态栏上的名字在模型表里查出是哪个
+		if m, defEffort, ok := s.agyResolve(c.Model); ok {
+			c.ResolvedModel = m.Slug
+			if c.Model != "default" {
+				c.Model = m.Slug
+			}
+			if c.Effort == "" {
+				c.Effort = defEffort
+			}
+		} else {
+			c.ResolvedModel = c.Model
 		}
 		return c, model.t
 	}
@@ -956,7 +1015,20 @@ func (h *chatHub) lookAtPane(rm *room, a agentState) {
 		h.lookAtCodexPane(rm)
 		return
 	}
-	styled, pane, err := h.s.captureStyled(rm.name)
+	if normAgent(a.Agent) == agentAgy {
+		h.lookAtAgyPane(rm)
+		return
+	}
+	// Orca 的终端：抓屏没有颜色（styled 是空的），输入框里的字另外给（draft）。at：抓屏之前的时间
+	ot, viaOrca := h.s.orca.term(rm.name)
+	at := time.Now().UnixMilli()
+	var styled, pane, draft string
+	var err error
+	if viaOrca {
+		pane, draft, err = h.s.orca.screenDraft(ot)
+	} else {
+		styled, pane, err = h.s.captureStyled(rm.name)
+	}
 	if err != nil {
 		return
 	}
@@ -970,9 +1042,12 @@ func (h *chatHub) lookAtPane(rm *room, a agentState) {
 	suggestion := ""
 	var dlg *TUIDialog
 	alone := !ready // 终端里弹着框，而且网页上没有它的卡片：得在页面上那张卡里选，或者去终端处理
-	if ready {
+	switch {
+	case ready && viaOrca:
+		suggestion = h.orcaSuggestion(rm, a, ot, draft, at)
+	case ready:
 		suggestion = promptSuggestion(styled)
-	} else {
+	default:
 		d, ok := h.s.dialogOf(rm.name, pane) // 认不出来的 d.ID 是空的
 		switch {
 		case ok && d.Kind != "":
@@ -1058,6 +1133,9 @@ func paneShells(pane string) (int, bool) {
 // 比这个数少的，去子代理自己的文件里再认一遍，还差的补占位 —— 状态标着「后台运行中」，
 // 页面上就得说得出是什么在跑
 func (rm *room) runningTasksLocked() []Subagent {
+	if rm.agyRun != nil {
+		return rm.agyRun // agy 的另算（syncRoomLocked）
+	}
 	agents, shells := rm.tasksLocked()
 	if rm.shells > len(shells) && rm.syncAgentFilesLocked() {
 		agents, shells = rm.tasksLocked()
@@ -1446,26 +1524,96 @@ func promptSuggestion(styled string) string {
 		if strings.TrimSpace(strings.TrimPrefix(withoutDim(lines[i]), "❯")) != "" {
 			return ""
 		}
-		out := strings.TrimSpace(strings.TrimPrefix(plain, "❯"))
+		var more []string
 		for _, l := range lines[i+1:] {
-			more := strings.TrimSpace(ansiRe.ReplaceAllString(l, ""))
-			if more == "" || borderRe.MatchString(more) {
+			m := strings.TrimSpace(ansiRe.ReplaceAllString(l, ""))
+			if m == "" || borderRe.MatchString(m) {
 				break
 			}
-			// 折行处：英文是在空格上折的，补回一个；中文直接接上
-			if last, _ := utf8.DecodeLastRuneInString(out); last < utf8.RuneSelf || more[0] < utf8.RuneSelf {
-				out += " "
-			}
-			out += more
+			more = append(more, m)
 		}
-		for _, hint := range []string{`Try "`, "Press up to ", "Press Enter to edit ", "Message @"} {
-			if strings.HasPrefix(out, hint) {
-				return ""
-			}
-		}
-		return out
+		return joinSuggestion(strings.TrimSpace(strings.TrimPrefix(plain, "❯")), more)
 	}
 	return ""
+}
+
+// joinSuggestion：折成几行的提示接回一句；是使用提示（Try "…"、排着队时的 Press up to…）不是猜的下一句的，给空的
+func joinSuggestion(out string, more []string) string {
+	for _, m := range more {
+		// 折行处：英文是在空格上折的，补回一个；中文直接接上
+		if last, _ := utf8.DecodeLastRuneInString(out); last < utf8.RuneSelf || m[0] < utf8.RuneSelf {
+			out += " "
+		}
+		out += m
+	}
+	for _, hint := range []string{`Try "`, "Press up to ", "Press Enter to edit ", "Message @"} {
+		if strings.HasPrefix(out, hint) {
+			return ""
+		}
+	}
+	return out
+}
+
+// orcaSuggestion：Orca 终端里 claude 猜的下一句。Orca 的屏没有颜色，输入框里的字它单独给（draft），
+// 淡色的提示也算在里面，和真打的字分不出来。分法：上次看到输入框空着以后没人往这个终端里输入过，
+// 字就是 claude 自己放进去的提示；有人输入过就当是打的字，不提示。中间有一阵没在看（对话页关着、弹着框）的话，
+// 那时看到的「空着」不作数，换成这一轮做完的时间。at 是抓屏之前的时间。
+// 同一句只问一次「最后输入」：在终端里按 Tab 采纳了、一个字没改的，页面上接着当提示显示，反正是同一句
+func (h *chatHub) orcaSuggestion(rm *room, a agentState, t *orcaTerm, draft string, at int64) string {
+	draft = strings.TrimSpace(draft)
+	rm.mu.Lock()
+	if at-rm.orcaLookAt > orcaLookGap {
+		rm.orcaEmptyAt = 0
+	}
+	rm.orcaLookAt = at
+	if draft == "" {
+		rm.orcaDraft, rm.orcaHint, rm.orcaEmptyAt = "", false, at
+		rm.mu.Unlock()
+		return ""
+	}
+	if draft == rm.orcaDraft {
+		hint := rm.orcaHint
+		rm.mu.Unlock()
+		if !hint {
+			return ""
+		}
+		return orcaDraftSuggestion(draft)
+	}
+	ref := rm.orcaEmptyAt
+	rm.mu.Unlock()
+	// 刚开始看、还没看到过空的输入框：用这一轮做完的时间（之后没人输入过就是提示）。还在做着就没有：多半是边等边打的字
+	if ref == 0 && a.Status != "running" && a.Status != "waiting" {
+		ref = a.Since
+	}
+	input, err := h.s.orca.lastInput(t)
+	if err != nil {
+		return "" // 问不到（老版本的 Orca）：和以前一样不提示，下次再问
+	}
+	hint := input <= ref
+	rm.mu.Lock()
+	rm.orcaDraft, rm.orcaHint = draft, hint
+	rm.mu.Unlock()
+	if !hint {
+		return ""
+	}
+	return orcaDraftSuggestion(draft)
+}
+
+// 对话页开着时每 1.2 秒看一次（follow）：隔得比这久就是中间没在看
+const orcaLookGap = 5000
+
+// orcaDraftSuggestion：Orca 给的 draft 按行分开（输入框里折的行），接成一句
+func orcaDraftSuggestion(draft string) string {
+	var lines []string
+	for _, l := range strings.Split(draft, "\n") {
+		if l = strings.TrimSpace(l); l != "" {
+			lines = append(lines, l)
+		}
+	}
+	if len(lines) == 0 {
+		return ""
+	}
+	return joinSuggestion(lines[0], lines[1:])
 }
 
 // withoutDim：去掉淡色的字和所有控制序列。
@@ -1721,15 +1869,15 @@ func (h *chatHub) interrupt(name string) (*rewound, error) {
 		// Orca 的停止按钮：这一轮停下，发出去的那句留在对话里。状态等 claude 自己记的变过来（扫的时候跟上）
 		return nil, h.s.orca.chatCancel(t)
 	}
-	codex := h.agentOf(name) == agentCodex
+	codex := scannedAgent(h.agentOf(name))
 	if !codex {
 		h.waitTyped(rm, typedWait)
 	}
 	rm.sendMu.Lock()
 	defer rm.sendMu.Unlock()
 	if codex {
-		// codex 按一下 Esc 就停，发出去的那句留在对话里，不会退回输入框。闲着的时候不按：
-		// 它那边 Esc 是「再按一下改上一条消息」，这一轮刚好自己做完的话别误进去
+		// codex / agy 按一下 Esc 就停，发出去的那句留在对话里，不会退回输入框。闲着的时候不按：
+		// codex 那边 Esc 是「再按一下改上一条消息」，这一轮刚好自己做完的话别误进去
 		if a, _ := h.s.status.get(name); a.Status != "running" && a.Status != "waiting" {
 			return nil, nil
 		}
@@ -1868,6 +2016,12 @@ func (h *chatHub) setModel(name, model string) error {
 	if h.agentOf(name) == agentCodex {
 		return h.setCodexModel(name, model, "")
 	}
+	if h.agentOf(name) == agentAgy {
+		if t, ok := h.s.orca.chat(name); ok {
+			return h.setOrcaAgyModel(name, t, model, "")
+		}
+		return h.setAgyModel(name, model, "")
+	}
 	if t, ok := h.s.orca.chat(name); ok {
 		// Orca 认全名和 opus 这类别名，不认 default、不带 [1m]（它的 Opus 5.5 本来就是 100 万上下文）：别名在目录里查成全名
 		id := model
@@ -1902,6 +2056,12 @@ func (h *chatHub) setEffort(name, effort string) error {
 	}
 	if h.agentOf(name) == agentCodex {
 		return h.setCodexModel(name, "", effort)
+	}
+	if h.agentOf(name) == agentAgy {
+		if t, ok := h.s.orca.chat(name); ok {
+			return h.setOrcaAgyModel(name, t, "", effort)
+		}
+		return h.setAgyModel(name, "", effort)
 	}
 	if t, ok := h.s.orca.chat(name); ok {
 		if err := h.s.orca.chatSet(t, "effort", effort); err != nil {
@@ -1948,6 +2108,30 @@ func (h *chatHub) setUltracode(name string, on bool) error {
 	return nil
 }
 
+// setOrcaAgyModel：Orca 里的 agy 对话换模型 / effort（空的那项不变）。Orca 的模型是去掉 effort 的那截
+// （gemini-4-neon，和 agy 模型表里的 Slug 一样），effort 是另一项
+func (h *chatHub) setOrcaAgyModel(name string, t *orcaTerm, model, effort string) error {
+	if model != "" {
+		id := model
+		if m, _, ok := h.s.agyResolve(model); ok {
+			id = m.Slug // default、状态栏上的名字：查成具体的
+		}
+		if err := h.s.orca.chatSet(t, "model", id); err != nil {
+			return err
+		}
+		h.s.status.update(name, false, func(a *agentState) { a.Model, a.ModelAt = id, time.Now().UnixMilli() })
+	}
+	if effort != "" {
+		if err := h.s.orca.chatSet(t, "effort", effort); err != nil {
+			return err
+		}
+		// 扫到的 agy 设置按 ModelAt 比新旧（statusStore.scanned）：只换 effort 也得记，不然 Orca 那边还没重问时会被旧的盖回去
+		now := time.Now().UnixMilli()
+		h.s.status.update(name, false, func(a *agentState) { a.Effort, a.EffortAt, a.ModelAt = effort, now, now })
+	}
+	return nil
+}
+
 // confirmSwitch：对话里已经有缓存时，TUI 换模型 / effort 会先问一句，替你选是（见 switch_confirm.go）。
 // claude 正忙时命令排在后面，框要等它忙完才弹：这里看到的还是输入框，先回去，后台的轮询看到了照样替你选
 func (h *chatHub) confirmSwitch(name string) error {
@@ -1974,6 +2158,19 @@ func (h *chatHub) setMode(name, mode string) error {
 	}
 	if h.agentOf(name) == agentCodex {
 		return h.setCodexMode(name, mode)
+	}
+	if h.agentOf(name) == agentAgy {
+		if t, ok := h.s.orca.chat(name); ok {
+			if !validAgyMode(mode) {
+				return fmt.Errorf("不认识的权限模式 %q", mode)
+			}
+			if err := h.s.orca.chatMode(t, mode); err != nil {
+				return err
+			}
+			h.s.status.update(name, false, func(a *agentState) { a.Mode, a.ModelAt = mode, time.Now().UnixMilli() })
+			return nil
+		}
+		return h.setAgyMode(name, mode)
 	}
 	if !validMode(agentClaude, mode) {
 		return fmt.Errorf("不认识的权限模式 %q", mode)
@@ -2063,8 +2260,11 @@ func chatNameFor(agent, projectPath, id string) string {
 	base := strings.TrimLeft(filepath.Base(projectPath), ".")
 	base = strings.NewReplacer(".", "-", ":", "-").Replace(base)
 	name := "cc"
-	if agent == agentCodex {
+	switch agent {
+	case agentCodex:
 		name = "cx"
+	case agentAgy:
+		name = "ag"
 	}
 	if base != "" && base != "/" {
 		name += "-" + base
@@ -2113,6 +2313,19 @@ func (s *Server) waitReady(name string, timeout time.Duration) error {
 			}
 			time.Sleep(400 * time.Millisecond)
 			continue
+		case bypassPrompt(pane) != bypassNone:
+			// 网页上选的就是 bypassPermissions：那个警告框替你选「Yes, I accept」（见 bypass_confirm.go）
+			switch bypassPrompt(pane) {
+			case bypassOnYes:
+				_ = s.keys(name, "Enter")
+			case bypassOnNo:
+				_ = s.keys(name, "Down")
+			}
+			time.Sleep(400 * time.Millisecond)
+			continue
+		case s.chats != nil && addDirPrompt(pane, addDirDirs()) != addDirNone:
+			// 接着问要不要加上传目录（--add-dir）：也替你选是。后台巡检那一路正在按的话这里先不动，等它按完
+			s.chats.acceptAddDir(name)
 		case inputReady(pane):
 			return nil
 		}
@@ -2202,6 +2415,35 @@ func (s *Server) startChat(o ChatStart) (ChatInfo, error) {
 		}
 		return s.chatAfterStart(name, o)
 	}
+	if o.Agent == agentAgy {
+		if _, err := exec.LookPath(s.agentBin(agentAgy)); err != nil {
+			return ChatInfo{}, errors.New("这台机器上没装 agy")
+		}
+		if err := s.createSession(name, dir, s.agyChatCommand(resume, o), 120, 40); err != nil {
+			return ChatInfo{}, errors.New("建 tmux 会话失败: " + err.Error())
+		}
+		// agy 也没有 hooks，状态是扫出来的（Scanned）；新会话的 ID 要等它说了第一句话、建了会话库才知道
+		_, pid := paneAgent(s.panePid(name))
+		s.status.update(name, true, func(a *agentState) {
+			*a = agentState{Agent: agentAgy, Scanned: true, Pid: pid, SessionID: resume, Cwd: dir, Status: "idle",
+				Model: o.Model, Effort: o.Effort, Mode: o.PermissionMode, Since: now, ModelAt: now, EffortAt: now}
+			if a.Model == "default" {
+				a.Model = ""
+			}
+			a.Title = resumeTitle
+		})
+		if err := s.waitAgyReady(name, agyLaunchMode(o.PermissionMode), 60*time.Second); err != nil {
+			return s.chatInfoOf(name), err
+		}
+		// 「每次都问」没有对应的 --mode：起来以后 Shift+Tab 转过去，再发第一条消息
+		if o.PermissionMode == "default" {
+			if err := s.chats.setAgyMode(name, "default"); err != nil {
+				return s.chatInfoOf(name), fmt.Errorf("agy 起来了，但权限模式没切到 default：%v", err)
+			}
+		}
+		return s.chatAfterStart(name, o)
+	}
+	s.shareNewBinding() // reclaude 在终端里换了新绑定：先接到共用数据上，不然起来的 claude 没有原来的设置（见 reclaude_share.go）
 	if err := s.createSession(name, dir, s.chatCommand(name, resume, newID, o), 120, 40); err != nil {
 		return ChatInfo{}, errors.New("建 tmux 会话失败: " + err.Error())
 	}
@@ -2305,6 +2547,9 @@ func (s *Server) handleCloseChat(w http.ResponseWriter, r *http.Request) {
 		if pid == 0 {
 			pid = s.panePid(name) // rcweb 起的：窗格里直接就是 claude
 		}
+		if normAgent(a.Agent) == agentAgy && a.Transcript == "" {
+			a.Transcript = s.transcriptPath(a)
+		}
 		if normAgent(a.Agent) == agentCodex {
 			if a.Transcript == "" {
 				a.Transcript = s.transcriptPath(a) // 会话没了以后就按 ID 找不到是哪个窗格的了，先记下
@@ -2359,6 +2604,23 @@ func (s *Server) panePid(name string) int {
 // 先等 claude 真退了：它退出时还会往会话文件里写几行，挪早了原地又会生出一个文件
 func (s *Server) trashChat(a agentState, pid int) (string, error) {
 	path := s.transcriptPath(a)
+	if normAgent(a.Agent) == agentAgy {
+		// agy 退出时会把 -wal 并回主库：等它真退了再挪
+		if a.SessionID == "" || path == "" || !underDir(s.agyConvDir(), path) {
+			return "", nil
+		}
+		for i := 0; i < 30 && pid > 0 && procAlive(pid); i++ {
+			time.Sleep(100 * time.Millisecond)
+		}
+		if _, err := os.Stat(path); err != nil {
+			return "", nil
+		}
+		dest, err := s.trashSession(s.projectOf(a.Cwd), SessionInfo{ID: a.SessionID, Agent: agentAgy, Title: s.title(a), path: path})
+		if err == nil {
+			_ = s.archive.set(a.SessionID, false)
+		}
+		return dest, err
+	}
 	if normAgent(a.Agent) == agentCodex {
 		// codex 的会话文件是它的常驻服务写的，TUI 退了就不会再动
 		if a.SessionID == "" || path == "" || !underDir(s.codexSessionsDir(), path) {

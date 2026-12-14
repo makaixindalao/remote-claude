@@ -187,8 +187,10 @@ export function StatusBar() {
   const here = chatId ? tmux.find((t) => t.name === chatId) : undefined
   const codex = here?.agent === 'codex'
   const codexLimit = codex && here.health?.limit ? { pct: here.health.limit, resetsAt: here.health.resets ?? 0 } : undefined
-  const five = codex ? undefined : limits?.fiveHour
-  const seven = codex ? undefined : limits?.sevenDay
+  // 5h / 7d 是 Claude 账号的限额：开着 codex / agy 的对话时不显示（agy 的额度在它终端里的 /credits）
+  const other = !!here?.agent && here.agent !== 'claude'
+  const five = other ? undefined : limits?.fiveHour
+  const seven = other ? undefined : limits?.sevenDay
   if (!chatId && !five && !seven) return null
 
   return (

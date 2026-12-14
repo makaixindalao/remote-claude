@@ -63,6 +63,8 @@ rcweb deploy                         # 构建前端 + Linux 二进制 → 上传
   macOS 装成登录后自启的 launchd 服务，Linux 装成 systemd 服务（root 装系统服务）；要有 `curl`、`tmux`，装了 claude / codex 才能开对话。
   配置在一个环境文件里（macOS `~/.config/rcweb-node/env`，Linux root `/etc/rcweb-node.env`），再跑一遍命令只改主机地址、名字、钥匙，别的留着。
   卸掉：同一条命令换成 `--uninstall`。
+- **顺序**：侧栏里一台机器一组、机器下拉菜单，都照「设置 → 机器」列表的顺序摆；每台的 ⋯ 里有上移、下移（存在主机 `settings.json` 的
+  `machineOrder`，所有浏览器共用）。新加的、没排过的排在最后，互相按名字。
 - **钥匙**：每台一把，只在添加 / 重新生成时显示一次。连的时候只发拿钥匙算的签名（带时间和一次性随机数，见 `server/node_auth.go`），
   主机也回一句只有知道钥匙才算得出的话，节点据此确认对面真是主机。「重新生成安装命令」/「删除」，那台马上断开。
 - **升级**：在 Mac 上 `rcweb deploy`（`~/.config/remote-claude/config` 里设了 `RCWEB_HUB_TARGET`，deploy 就是部署网页主机）：
@@ -106,7 +108,7 @@ VPS 上的 rcweb 得是支持这个的版本（先 `rcweb deploy` 升级一次�
 - 侧栏顶上多一个**机器**下拉：VPS 自己，加上接进来的每一台。选哪台，下面的项目、会话记录、终端、新对话、设置就是哪台的；
   每一页页头上标着是哪台。别的机器上有会话在等你时，下拉旁边有个琥珀色的数字。
 - 别的机器上**在跑的对话**不用切过去也看得见：侧栏和首页里一台机器一组，每组都写着是哪台的（「对话 · macs」「对话 · dev」，
-  现在看的这台也写），别的机器上的点一下就换到那台上打开。组的位置固定，不跟着现在看哪台换：节点在上（按名字排），
+  现在看的这台也写），别的机器上的点一下就换到那台上打开。组的位置固定，不跟着现在看哪台换：节点在上（按「设置 → 机器」里排的顺序），
   主机（VPS）在最下面。要紧的那几个可以钉到侧栏最上面（见下面「置顶对话」），哪台机器上的都行。
   标签页标题上的「● 等你回答」、通知，哪台机器上的会话都算。
 - 换到那台机器以后和 VPS 上完全一样：网页对话、终端、批准命令、传文件（传到那台机器上）、会话记录、改动记录。
@@ -295,6 +297,12 @@ rcweb 重启、页面关了、网断了都不影响它（见下面「终端」�
   老会话没有就看模型带不带 `[1m]`；换到这个模型以后用到过 20 万以上的（压缩过回落了也算）只能是 1M 窗口。
 - 对话的 ID 就是 tmux 会话名。rcweb 起的、挂着 hooks 的 claude 都算对话 —— 会话记录页「终端里继续」开的也一样，侧栏「对话」里都有。
 - 新对话第一次进某个目录时 claude 会问信不信任，在网页上选了这个项目就是信任，rcweb 替你选「是」。
+- claude 2.1.326 起，每次起来还会问要不要加 `--add-dir` 的网页上传目录（「Adding a new directory: … ❯ No, exit / Yes, add it」，
+  答案只管这一个进程），rcweb 也替你选「Yes, add it」：起对话时、后台巡检时都管，tmux 里、Orca 里一样（`add_dir_confirm.go`）。
+  光标默认在「No, exit」、列表绕圈，所以一步一看：看见光标到了 Yes 才回车。问的是别的目录不碰。
+- 选了 bypassPermissions 的新对话，设置里没记着 `skipDangerousModePermissionPrompt` 时 claude 起来先弹 Bypass 模式的警告框
+  （「WARNING: Claude Code running in Bypass Permissions mode … ❯ No, exit / Yes, I accept」），rcweb 替你选「Yes, I accept」，
+  同样一步一看（`bypass_confirm.go`）。平常不会弹；reclaude 换了新绑定、还没接到共用数据上时会（见下面「reclaude 的多组织目录」）。
 
 **终端**：xterm.js 接 `tmux attach`，里面跑的是完整的 Claude TUI（Codex / Grok 同理），所有交互命令都能用。
 tmux 会话是用 `systemd-run --scope` 起的，不在 rcweb 服务的 cgroup 里：页面关了、手机锁屏、rcweb 重启了，
@@ -488,20 +496,23 @@ rcweb 起的 Claude 会报自己的状态：起的时候用 `--settings` 额外�
 - **终端页**：传完把服务器上的路径打进终端（空格之类用反斜杠转义，和把文件拖进本地终端一样），跟着写你要它干什么就行。
   Claude 看到图片路径会直接当成图片附上（`[Image #1]`）。
 
-## Codex 和 Grok
+## Codex、Grok 和 Antigravity
 
-VPS 上装了 `codex`（OpenAI Codex CLI）或 `grok`（Grok Build），新对话里就能选它们，会话记录里也有它们的会话，
-没装的在页面上不出现。Codex 有网页对话（见下面），Grok 只有终端。列表里 Codex / Grok 的会话带个小标签，项目页可以按 CLI 筛。
+VPS 上装了 `codex`（OpenAI Codex CLI）、`grok`（Grok Build）或 `agy`（Google 的 Antigravity CLI），新对话里就能选它们，
+会话记录里也有它们的会话，没装的在页面上不出现。Codex 和 Antigravity 有网页对话（见下面），Grok 只有终端。
+列表里它们的会话带个小标签，项目页可以按 CLI 筛。
 
 | | 会话记录从哪读 | 终端里跑 |
 |---|---|---|
 | Codex | `~/.codex/sessions/年/月/日/rollout-*.jsonl`，按记录里的 cwd 归到项目 | `codex [resume <ID>]`，会话名 `cx-<目录名>` |
 | Grok | `~/.grok/sessions/<编码过的 cwd>/<ID>/updates.jsonl` | `grok [--session-id <ID>] [--resume <ID>]`，会话名 `gk-<目录名>` |
+| Antigravity | `~/.gemini/antigravity-cli/conversations/<ID>.db`（SQLite），目录在同一处的 `conversation_summaries.db` | `agy [--conversation <ID>]`，会话名 `ag-<目录名>` |
 
-- 在项目子目录里开的 Codex / Grok 会话也算这个项目；子代理的内部线程不单列。
+- 在项目子目录里开的会话也算这个项目；子代理的内部线程不单列。
 - 工具调用按 Claude 的样子显示（命令是 Bash、改文件是 Edit / Patch 的 diff）。
-- 删除挪进 `~/.codex/.rcweb-trash/`、`~/.grok/.rcweb-trash/`。rcsync 只同步 Claude 的会话，Codex / Grok 的记录只在 VPS 上。
-- 网页终端开关 `RCWEB_TERM_SKIP_PERMISSIONS` 对三者都生效：Claude 补 `--dangerously-skip-permissions`，
+- 删除挪进 `~/.codex/.rcweb-trash/`、`~/.grok/.rcweb-trash/`、`~/.gemini/antigravity-cli/.rcweb-trash/`。
+  rcsync 只同步 Claude 的会话，别的记录只在 VPS 上。
+- 网页终端开关 `RCWEB_TERM_SKIP_PERMISSIONS` 对四者都生效：Claude、Antigravity 补 `--dangerously-skip-permissions`，
   Codex 补 `--dangerously-bypass-approvals-and-sandbox`，Grok 补 `--always-approve`。
 - 运行状态和通知是扫出来的（见上面「扫 tmux」）。
 
@@ -530,6 +541,47 @@ VPS 上装了 `codex`（OpenAI Codex CLI）或 `grok`（Grok Build），新对�
 
 窗格的样子（输入框、选择列表、确认框）是在 Codex 0.162 上量的；它的界面改了认不出来时，对话页会提示去终端处理。
 
+### Antigravity 的网页对话
+
+新对话里选 Antigravity，或者在它的会话记录底下接着说，就是网页对话，底下是 tmux 里的 `agy` TUI，做法和 Codex 一样。
+手动在 tmux / Orca 里开的 agy 扫到了也一样能当网页对话打开（认法：agy 开着哪个会话就拿着 `presence/<ID>.lock`）。
+
+- **看**：会话记录是 SQLite，一步一行、内容是 protobuf（字段号从 agy 二进制里带的描述符抽的，1.5.14，1.5.30 上又对过），rcweb 只读打开。
+  一步是原地更新的（命令先是在跑、跑完改成完成），所以按步骤号跟着读：人说的话一进来就出，回复整段写完才出（agy 不逐字落盘），
+  命令一开始就出、跑完再出结果。命令结果去掉了写给模型看的那段头（老版本的时间、`Duration`、`Command exited with code`），
+  只留输出和非零的退出码；被终止的、沙箱里报错的、输出太长被截断的（说明全文在哪个文件）各标一句。
+  改文件（`edit_file`）显示成 Edit / MultiEdit，带改动的行；计划的几步（`update_steps`）显示成勾选清单。
+  后台命令跑完、子代理交回的话、主代理派给子代理的活是一行小字。agy 自己正在重试的错（`API error (attempt 1)…`，
+  `should_show_user` 没设）不显示，只显示它重试完了还不行、给人看的那种。
+- **子代理**：`invoke_subagent` 派出去的子代理各有自己的会话库。工具卡片显示成「子代理」（名字是 Role，类型是 TypeName），
+  点「子代理的过程」看它自己的记录（会话记录页里也能点）。还在跑的子代理和转到后台的命令列在对话页「后台在跑的」那一栏，
+  写着它最近在干嘛 / 在等你批准什么。子代理还在跑、主代理这一轮完了，是「后台运行中」。
+  认法：会话目录里 `parent_conversation_id` 指着这个会话、状态还是 RUNNING，而且是这个 agy 进程起来以后动过的库
+  （agy 被杀掉时子代理的 RUNNING 不会改回来）；Orca 的对话不知道进程，看库一刻钟内动没动过。
+- **说**：这一轮开着时发的话 agy 自己排着，这一轮完了接着做。打断是按一下 Esc。
+- **批准**：和 Codex 一样，TUI 弹的批准框（`Run this command?`）显示成卡片，点哪项就在终端里选哪项；第一项是 Yes 的归「超时自动同意」管。
+  子代理要批准的不是选择框，是输入框上面的一张卡（`self needs approval for Bash`，一次只摆一张），状态一样是「等你回答」
+  （写着是哪个子代理、要跑什么），网页上一样显示成卡片、一样超时自动同意：同意是按 ctrl+k；拒绝是按 alt+j 进子代理的详情页、
+  选「No, deny」再 Esc 回来（要批准的得还是卡上那一条才选）。输入框里有打了一半的字时同意也走详情页，打的字不受影响。
+- **模型和 effort**：模型表是问 `agy models` 要的（几秒，要登录），存在状态目录的 `agy-models.txt`，六小时问一次；
+  一个模型的几档 effort 合成一项（`gemini-4-neon` 的 low / medium / high / xhigh），`default` 是 agy 的 `settings.json` 里那个。
+  新对话用 `--model <模型>-<effort>` 起；对话里切是替你打 `/model`（只换 effort 打 `/effort`），上下键选模型、左右键挪 effort。
+  agy 会把选的存成默认值，切完 rcweb 把 `settings.json` 里的 `model` 改回去。
+- **权限模式**：用它状态栏上的写法：`auto`（agy 的默认：改文件和安全的命令不问）、`accept-edits`、`plan`，
+  状态栏上什么都不写的那档叫 `default`（每次都问）。对话里切是按 Shift+Tab 转到那一档。
+  `bypassPermissions` 是起的时候带 `--dangerously-skip-permissions`，之后切不了（状态栏上照样写 auto），要换得结束对话重开。
+- **状态**：会话目录里记着这一轮开没开着；最后一步在等批准、或者有子代理在等批准是「等你回答」；这一轮完了、转到后台的命令或者子代理
+  还在跑（状态栏上 `1 task(s)` / `1 subagent(s)`）是「后台运行中」。状态栏上的模型、effort、模式跟着读（agy 刚起的那几秒状态栏还没画全，不读）。
+- **自动续接**：和 Codex 一样，这一轮因为一会儿就可能好的错停下（服务端 5xx / UNAVAILABLE、连接断了、模型满载），替你发一句「继续」，
+  10 秒起、翻倍、最多等 10 分钟一次、十次为止。agy 自己对 429 / 5xx / 断网会先重试几次，看得见的错已经是它重试完了的；
+  额度用完（quota、usage limit）、内容被拦、404、登录的错不续接。只管 tmux / Orca 终端里的 agy，Orca 自己的 agy 对话不管。
+- **状态栏**：开着 Antigravity 的对话时不显示 Claude 的 5h / 7d（agy 的额度在终端里打 `/credits` 看）。
+- 没有的：回退、上下文用量、思考过程以外的流式输出。
+- 第一次进某个目录时 agy 会问信不信任，替你选「是」（它会记进 `settings.json` 的 `trustedWorkspaces`）。
+
+窗格的样子是在 agy 1.5.14 上量的，子代理的卡片、详情页、状态栏上的子代理数是 1.5.30 上量的。
+agy 起来以后先画出输入框，过三四秒状态栏才出模式，rcweb 等到那时候才算起好。
+
 ## Orca
 
 机器上开着 [Orca](https://github.com/stablyai/orca)（管 coding agent 的桌面应用，终端由它自己托管）时，rcweb 把 Orca 里的终端
@@ -553,8 +605,9 @@ VPS 上装了 `codex`（OpenAI Codex CLI）或 `grok`（Grok Build），新对�
 
 ### Orca 的对话
 
-Orca 除了终端，还有它自己的聊天界面（标签页类型 `agent-session`，Orca 里叫 chat）：底下是 `claude --output-format stream-json`，
-没有终端，所以 `terminal.list` 里没有它们。rcweb 也把它们接进来当网页对话，代码在 `server/orca_chat.go`。目前只接 claude 的。
+Orca 除了终端，还有它自己的聊天界面（标签页类型 `agent-session`，Orca 里叫 chat）：底下 claude 是 `claude --output-format stream-json`，
+agy 是 `agy acp`（ACP 服务，走 stdio），都没有终端，所以 `terminal.list` 里没有它们。rcweb 也把它们接进来当网页对话，
+代码在 `server/orca_chat.go`。接 claude 和 agy（标签页上写 `antigravity`）的，codex 等别的还没接。下面几条先说 claude，agy 的不同在最后一条。
 
 - **列出**：`session.tabs.listAll` 里 `type=agent-session` 的标签页（只收这台机器上的工作区），叫 `orca-<Orca 会话 ID 前 8 位>`，
   列表和对话信息里带 `via: "orca-chat"`。标题用 Orca 标签页上的名字。
@@ -572,6 +625,13 @@ Orca 除了终端，还有它自己的聊天界面（标签页类型 `agent-sess
 - **关闭**：`agentSession.close`，Orca 里那个标签页一起关，claude 进程退出。
 - **没有的**：网页终端、回退、立即发送、ultracode（页面上不显示这些按钮，接口调了也报错）；claude 在 Orca 里问你问题、要你批准时，
   页面上提示「在 Orca 里等你处理」，要到 Orca 里答。
+- **agy 的对话**：`providerSession.id` 是 agy 的会话 ID，会话库照常在 `~/.gemini/antigravity-cli/conversations/` 下，记录、标题和 tmux 里的
+  agy 一样读（见「Antigravity 的网页对话」）。在干什么（哪个工具、思考中、最后一句回复）看会话库；在不在跑、等不等你以 Orca 报的
+  `chatStatus.mainAgent.state` 为准（`working` 在跑、`blocked` 等你批准、`waiting` 等你回答、`done` 没在跑）：`agy acp` 在后台命令跑完、
+  接着干活时不会把 `conversation_summaries` 里的状态改回 RUNNING（11-26 量的：库里 19:51 起一直 IDLE，它 19:56 还在跑 Bash），
+  Orca 那边从发出去到这一轮真结束一直是 working。不认进程（`agy acp` 归 Orca 管）。模型是去掉 effort 的那截（`gemini-4-neon`，和 agy 模型表的
+  slug 一样），effort 另一项，都用 `setOption` 切；Orca 只给 agy 三档权限：`ask` = default、`accept-edits` = accept-edits、
+  `full-access` = bypassPermissions，切 auto / plan 报错。
 
 ## 改动记录
 
@@ -659,7 +719,11 @@ effort 还可以「跟着模型」（不指定，用模型自己的那一档）�
   `.claude.json`、`backups` 等账号相关的几项，都换成指向主目录的链接，已经各自攒下的先并进去
   （两边都有的文件：内容一样的直接丢；JSON 按键合并、同名键以主目录为准；别的留新的；原样都收进那个绑定的 `backups/`）；`.claude.json` 里的用户级 MCP 服务器和各项目记录
   从主目录补过去。rcweb 启动时、绑定完、切完组织都会做一遍；有 claude 正在用的绑定先跳过。所以切组织只是换账号，
-  旧对话照样看得到、接得上（`server/reclaude_share.go`）。
+  旧对话照样看得到、接得上（`server/reclaude_share.go`）。不经过页面换出来的新绑定（设备被解绑后在终端里重新跑
+  `reclaude` 登录、终端里绑了新组织）也接：每次起对话前、后台每分钟各看一眼，当前绑定还没接上就接一次。
+  没接上时新对话的 claude 没有原来的设置，会卡在 Bypass 模式的警告框上，页面上看着就是一直连不上。
+- rcweb 用 `HOME` 找 `~/.rec`。systemd 系统服务不写 `User=` 时进程里没有 `HOME`，rcweb 会按当前账号补上；
+  节点安装脚本生成的服务也带上了 `User=` 和 `HOME`。
 - **网关**：当前用的（`config gateway current`）；「测速」把所有网关测一遍、按耗时排好，点「使用」=
   `config gateway set`；测不通时 reclaude 不让设，报错里有「仍然使用」（`--force`）。也能填自定义地址先测再用；
   「恢复默认」= `config gateway reset`。

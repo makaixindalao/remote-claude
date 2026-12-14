@@ -175,3 +175,75 @@ func TestShareBindingsNoop(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// reclaude 在终端里重新登录出来的新绑定（2026-11-17 dev：52976 被解绑，重新登录成 56641）：
+// rcweb 不重启也要接到共用数据上，不然新对话的 claude 没有原来的设置，卡在 Bypass 模式的警告框上
+func TestShareNewBinding(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	rec := filepath.Join(home, ".rec", "claude")
+	main := filepath.Join(rec, "accounts", "100", "config")
+	nb := filepath.Join(rec, "accounts", "300", "config")
+	writeFiles(t, main, map[string]string{
+		"projects/-p/a.jsonl": "a\n",
+		"settings.json":       `{"skipDangerousModePermissionPrompt":true}`,
+		".claude.json":        `{"projects":{"/x":{"hasTrustDialogAccepted":true}}}`,
+	})
+	writeFiles(t, nb, map[string]string{
+		"projects/-q/b.jsonl": "b\n",
+		"settings.json":       `{"env":{"HTTPS_PROXY":"http://127.0.0.1:1"}}`,
+		".credentials.json":   "c300",
+		".claude.json":        `{"oauthAccount":{"b":3}}`,
+	})
+	writeFiles(t, rec, map[string]string{"current": "100\n"})
+	s := &Server{cfg: &Config{ClaudeDir: filepath.Join(home, ".claude")}, settings: newSettingsStore(t.TempDir())}
+	must(t, s.settings.update(func(v *Settings) { v.UseReclaude = true }))
+	linked := func() bool {
+		fi, err := os.Lstat(filepath.Join(nb, "projects"))
+		return err == nil && fi.Mode()&os.ModeSymlink != 0
+	}
+
+	// 当前就是主目录：别的绑定不归这里管（启动时、页面上绑定 / 切组织时接）
+	s.shareNewBinding()
+	if linked() {
+		t.Fatal("当前是主目录时不该动别的绑定")
+	}
+
+	// 切到了新绑定，终端里有 claude 正用着：先不动
+	writeFiles(t, rec, map[string]string{"current": "300\n"})
+	live := filepath.Join(nb, "sessions", strconv.Itoa(os.Getpid())+".json")
+	writeFiles(t, nb, map[string]string{"sessions/" + strconv.Itoa(os.Getpid()) + ".json": "{}"})
+	s.shareNewBinding()
+	if linked() {
+		t.Fatal("有 claude 在用时不该动")
+	}
+
+	// 退了：接上，原来的设置、对话、信任记录都在；登录凭据留在自己那儿
+	must(t, os.Remove(live))
+	s.shareNewBinding()
+	if !linked() {
+		t.Fatal("新绑定没接上")
+	}
+	if got := s.claudeDir(); got != nb {
+		t.Fatalf("claudeDir = %s", got)
+	}
+	settings := readFile(t, filepath.Join(nb, "settings.json"))
+	if !strings.Contains(settings, "skipDangerousModePermissionPrompt") || !strings.Contains(settings, "HTTPS_PROXY") {
+		t.Fatalf("settings.json 没并好：%s", settings)
+	}
+	if readFile(t, filepath.Join(main, "projects", "-q", "b.jsonl")) != "b\n" {
+		t.Fatal("新绑定自己的对话没并进主目录")
+	}
+	if !strings.Contains(readFile(t, filepath.Join(nb, ".claude.json")), "hasTrustDialogAccepted") {
+		t.Fatal("信任记录没补过去")
+	}
+	if fi, err := os.Lstat(filepath.Join(nb, ".credentials.json")); err != nil || fi.Mode()&os.ModeSymlink != 0 {
+		t.Fatal("登录凭据该留在自己目录里")
+	}
+
+	// 已经接好了：再看也不动
+	s.shareNewBinding()
+	if !linked() {
+		t.Fatal("接好了又被改了")
+	}
+}

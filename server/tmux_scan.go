@@ -45,7 +45,7 @@ func agentOfArgs(comm string, args []string) (agent string, cli bool) {
 		rest = rest[1:]
 	}
 	for _, n := range names {
-		if n == agentClaude || n == agentCodex || n == agentGrok {
+		if n == agentClaude || n == agentCodex || n == agentGrok || n == agentAgy {
 			agent = n
 			break
 		}
@@ -66,6 +66,17 @@ func agentOfArgs(comm string, args []string) (agent string, cli bool) {
 	// codex 的常驻服务（TUI 背后那个 app-server）不是对话
 	if agent == agentCodex && len(rest) > 0 && (rest[0] == "app-server" || rest[0] == "mcp-server") {
 		return "", true
+	}
+	// agy 的子命令（acp 服务、remote-control、装插件……）和 -p 都不是对话；只有不带子命令的 TUI 是
+	if agent == agentAgy {
+		for i, a := range rest {
+			if a == "-p" || a == "--print" || a == "--prompt" || strings.HasPrefix(a, "--print=") {
+				return "", true
+			}
+			if i == 0 && !strings.HasPrefix(a, "-") {
+				return "", true
+			}
+		}
 	}
 	return agent, true
 }
@@ -195,6 +206,12 @@ func (s *Server) scanAgents(list []TmuxSession) {
 				t.Doing, t.Health = p.Doing, p.Health
 				continue
 			}
+		case agentAgy:
+			// 和 codex 一样，还没说过话（没有会话库）的也记下来：它是个能发消息的网页对话
+			p := s.probeAgy(pid, t, a)
+			s.codexScanned(t.Name, &p) // 出错停了的和 codex 一样排上自动续接
+			t.Doing, t.Health = p.Doing, p.Health
+			continue
 		}
 		if known {
 			s.status.dropScanned(t.Name) // 原来认出来的那个退出了，窗格里换了别的
@@ -253,11 +270,29 @@ func waitingText(what string) string {
 // rescan：对话页开着时扫勤一点（chat.go 的 follow），只重看这一个，不用再把 tmux 会话列一遍
 func (s *Server) rescan(name string) {
 	a, ok := s.status.chat(name)
-	if !ok || !a.Scanned || a.Pid <= 0 {
+	if !ok || !a.Scanned {
+		return
+	}
+	if normAgent(a.Agent) == agentAgy {
+		// Orca 里的 agy 对话没有进程号可认（底下的 agy acp 归 Orca 管）：看会话库
+		if o, ok := s.orca.chat(name); ok && o.Agent == agentAgy {
+			p := s.probeOrcaAgy(o, &TmuxSession{Name: name, Output: o.Output})
+			s.status.scanned(name, p.scanInfo, p.Title)
+			return
+		}
+	}
+	if a.Pid <= 0 {
 		return
 	}
 	if normAgent(a.Agent) == agentCodex {
 		s.rescanCodex(name, a)
+		return
+	}
+	if normAgent(a.Agent) == agentAgy {
+		if agent, _ := procAgent(a.Pid); agent == agentAgy {
+			p := s.probeAgy(a.Pid, &TmuxSession{Name: name}, a)
+			s.codexScanned(name, &p)
+		}
 		return
 	}
 	if c, ok := s.claudeProc(a.Pid); ok {
@@ -279,7 +314,7 @@ func (s *Server) rescanCodex(name string, a agentState) {
 	s.codexScanned(name, &p)
 }
 
-// codexScanned：扫到的 codex 记进状态之前先过一遍自动续接（出错停了的排上重试，见 auto_retry.go 的 codexRetry）
+// codexScanned：扫到的 codex / agy 记进状态之前先过一遍自动续接（出错停了的排上重试，见 auto_retry.go 的 codexRetry）
 func (s *Server) codexScanned(name string, p *agentProbe) {
 	if s.chats != nil {
 		p.retrying = s.chats.codexRetry(name, p)
@@ -305,7 +340,7 @@ func (st *statusStore) scanned(name string, c scanInfo, title string) {
 	if a.SessionID != c.SessionID { // 窗格里换了会话（/clear、/resume、退出后又开了一个）
 		a.Title, a.Name, a.Detail, a.Transcript = "", "", "", ""
 	}
-	if c.Agent == agentCodex {
+	if scannedAgent(c.Agent) {
 		// 模型、effort、权限以会话记录里最新的为准；网页上刚选的（起的时候、刚切的）比它新就先留着
 		if c.SettingsAt > 0 && c.SettingsAt >= a.ModelAt {
 			a.Model, a.Effort, a.Mode = c.Model, c.Effort, cmp.Or(c.Mode, a.Mode)

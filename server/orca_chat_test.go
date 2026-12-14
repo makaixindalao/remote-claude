@@ -17,7 +17,8 @@ import (
 type fakeOrcaChat struct {
 	id, worktree, agent, title, provider string
 	model, effort, permission            string
-	background                           bool // Orca 报 working + monitoring：这一轮完了，后台还有活
+	background                           bool   // Orca 报 working + monitoring：这一轮完了，后台还有活
+	lead                                 string // Orca 报的主代理状态（mainAgent.state），空的 = 不报
 }
 
 // serveChat：假 Orca 里对话那几个接口（serve 拿着 f.mu 调进来）
@@ -41,6 +42,9 @@ func (f *fakeOrca) serveChat(method string, p map[string]any) (any, string, bool
 			cs := map[string]any{"state": "done", "updatedAt": 5000}
 			if c.background {
 				cs = map[string]any{"state": "working", "workingMode": "monitoring", "updatedAt": 5000}
+			}
+			if c.lead != "" {
+				cs["mainAgent"] = map[string]any{"state": c.lead}
 			}
 			snaps[c.worktree] = append(snaps[c.worktree], map[string]any{"type": "agent-session", "id": "agent-session:" + c.id,
 				"sessionId": c.id, "agent": c.agent, "title": c.title, "chatStatus": cs})

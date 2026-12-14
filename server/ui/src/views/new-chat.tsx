@@ -11,10 +11,11 @@ import { agentLabel, hasChat, type Agent } from '@/lib/agents'
 import { usePaneProject } from '@/lib/panes'
 import { loadProject, saveProject } from '@/lib/prefs'
 import { href, navigate, termName, uuid4 } from '@/lib/route'
+import { cn } from '@/lib/utils'
 
 // 新对话：选项目、选用哪个 CLI（默认 claude，每次进来都从它开始）。项目直接铺开，最近有动静的排前面，
-// 顶上一行统计（components/project-picker.tsx）。claude 和 codex 是网页对话 ——
-// 发出第一条消息就在 VPS 上新开一个 tmux 会话跑它（../../chat.go、../../chat_codex.go），界面是对话，
+// 顶上一行统计（components/project-picker.tsx）。claude、codex、agy（Antigravity）是网页对话 ——
+// 发出第一条消息就在 VPS 上新开一个 tmux 会话跑它（../../chat.go、../../chat_codex.go、../../chat_agy.go），界面是对话，
 // 随时能切到同一个 TUI 的终端。grok 没有网页对话，点「进终端」直接开：预先定好会话 ID（--session-id），
 // tmux 名和「终端里继续」拼的一样（gk-<目录名>-<ID 前 8 位>）
 
@@ -81,12 +82,15 @@ export function NewChatView({ project: initial }: { project?: string }) {
 
               <section className="space-y-3.5">
                 {agents.length > 1 && <h2 className="text-base font-medium">用哪个 CLI？</h2>}
-                <div className="flex flex-col gap-3.5 @2xl:flex-row @2xl:items-center @2xl:gap-6">
-                  {agents.length > 1 && <AgentSwitch agents={agents} value={agent} onChange={setAgent} className="w-full shrink-0 @2xl:w-80" />}
+                {/* 四个 CLI 的那排宽：说明换到下面，到了很宽的地方才并排 */}
+                <div className={cn('flex flex-col gap-3.5', agents.length > 3 ? '@4xl:flex-row @4xl:items-center @4xl:gap-6' : '@2xl:flex-row @2xl:items-center @2xl:gap-6')}>
+                  {agents.length > 1 && (
+                    <AgentSwitch agents={agents} value={agent} onChange={setAgent} className={cn('w-full shrink-0', agents.length > 3 ? '@lg:max-w-xl @4xl:w-[34rem]' : '@2xl:w-80')} />
+                  )}
                   {hasChat(agent) ? (
                     <p className="max-w-[34rem] text-sm text-pretty text-muted-foreground">
                       发出第一条消息就在 {where} 上新开一个终端跑 {who}（那台开着 Orca 就开在 Orca 里，不然开在 tmux 里）。页面关了、rcweb 重启了它都照跑，右上角随时能切到同一个 TUI 的终端。
-                      {agent === 'codex' && '它要你批准的命令会变成卡片，在这里点就行。'}
+                      {(agent === 'codex' || agent === 'agy') && '它要你批准的命令会变成卡片，在这里点就行。'}
                     </p>
                   ) : (
                     <div className="flex flex-wrap items-center gap-x-4 gap-y-3">

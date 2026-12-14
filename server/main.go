@@ -19,6 +19,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"os/user"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -38,6 +39,8 @@ type Config struct {
 	CodexBin    string
 	GrokDir     string // grok 的数据目录（GROK_HOME）
 	GrokBin     string
+	AgyDir      string // agy（Antigravity CLI）的数据目录，会话在 conversations/ 下（见 agy.go）
+	AgyBin      string
 	TmuxBin     string
 	// 网页终端新建 tmux 会话时，是否像 scc 一样补 --dangerously-skip-permissions
 	TermSkipPermissions bool
@@ -67,6 +70,7 @@ func main() {
 			return
 		}
 	}
+	ensureHome()
 	if err := loadDotEnv(); err != nil {
 		log.Fatalf("读 .env 失败: %v", err)
 	}
@@ -137,6 +141,18 @@ func main() {
 	}
 }
 
+// ensureHome：systemd 的系统服务没写 User= 时进程里没有 HOME（2026-11-14 装的 dev 节点就是这样），
+// os.UserHomeDir 拿不到：找不到 ~/.rec（reclaude 的绑定，见 reclaude.go 的 claudeDir），各绑定也接不到共用数据上
+// （reclaude_share.go），起的 tmux、claude 也没有 HOME。按当前账号补上
+func ensureHome() {
+	if os.Getenv("HOME") != "" {
+		return
+	}
+	if u, err := user.Current(); err == nil && u.HomeDir != "" {
+		_ = os.Setenv("HOME", u.HomeDir)
+	}
+}
+
 func loadConfig() (*Config, error) {
 	home, _ := os.UserHomeDir()
 	cfg := &Config{
@@ -151,6 +167,8 @@ func loadConfig() (*Config, error) {
 		CodexBin:            env("RCWEB_CODEX_BIN", "codex"),
 		GrokDir:             agentDir("RCWEB_GROK_DIR", "GROK_HOME", home, ".grok"),
 		GrokBin:             env("RCWEB_GROK_BIN", "grok"),
+		AgyDir:              filepath.Clean(env("RCWEB_AGY_DIR", filepath.Join(home, ".gemini", "antigravity-cli"))),
+		AgyBin:              env("RCWEB_AGY_BIN", "agy"),
 		TmuxBin:             env("RCWEB_TMUX_BIN", "tmux"),
 		TermSkipPermissions: env("RCWEB_TERM_SKIP_PERMISSIONS", "1") == "1",
 		Name:                machineName(os.Getenv("RCWEB_NAME")),

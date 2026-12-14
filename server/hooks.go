@@ -229,7 +229,8 @@ func (s *Server) handleHook(w http.ResponseWriter, r *http.Request) {
 	}
 	if q.Get("e") == "StatusLine" { // 状态栏的 JSON，不是 hook（见 statusLineTap）
 		var sl struct {
-			Model *struct {
+			Transcript string `json:"transcript_path"` // 在哪个配置目录下：开着 reclaude 时就知道是哪个绑定（组织）的额度
+			Model      *struct {
 				ID string `json:"id"`
 			} `json:"model"`
 			Effort *struct {
@@ -241,7 +242,7 @@ func (s *Server) handleHook(w http.ResponseWriter, r *http.Request) {
 			RateLimits *statusLineLimits `json:"rate_limits"`
 		}
 		if json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&sl) == nil {
-			s.limits.update(sl.RateLimits)
+			s.limits.update(bindingOf(sl.Transcript), sl.RateLimits)
 			if sl.Model != nil {
 				effort := ""
 				if sl.Effort != nil {

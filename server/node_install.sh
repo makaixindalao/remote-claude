@@ -47,6 +47,7 @@ case "$(uname -m)" in
 esac
 FILE="$OS-$ARCH"
 
+UNIT_USER= # 系统服务（root 装的）才写 User=，用户服务不认它
 if [ "$OS" = darwin ]; then
     BIN="$HOME/.local/bin/rcweb-node"
     ENVF="$HOME/.config/rcweb-node/env"
@@ -57,6 +58,8 @@ elif [ "$(id -u)" = 0 ]; then
     BIN=/usr/local/bin/rcweb-node
     ENVF=/etc/rcweb-node.env
     UNIT=/etc/systemd/system/rcweb-node.service
+    UNIT_USER="User=$(id -un)
+"
     SCTL=systemctl
     WANTED=multi-user.target
 else
@@ -217,8 +220,10 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-EnvironmentFile=$ENVF
+${UNIT_USER}EnvironmentFile=$ENVF
 Environment=RCWEB_ENV_FILE=/dev/null
+# 系统服务不写 User= 就没有 HOME：rcweb 找不到 ~/.rec（reclaude），起的 tmux、claude 也没有
+Environment=HOME=$HOME
 WorkingDirectory=$HOME
 ExecStart=$BIN
 Restart=always

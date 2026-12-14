@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -24,6 +25,8 @@ import (
 // 都只记在内存里，rcweb 重启就没了；重启的那一两秒里 hook 也报不进来 —— 而重启本身就可能把流掐断（代理进程跟着
 // rcweb 一起被重启的时候）。所以刚起来时补查一遍（retryCatchUp）：会话文件最后一条是刚出的那句提示，就当成刚收到
 // StopFailure，从第 1 次数起。没挂 hooks 的 claude（扫出来的，见 tmux_scan.go）没有 StopFailure，不管。
+//
+// agy 也走这一套（agy_scan.go 的 agyConvState 填 p.fail，能续接的错见 agyPlan）。
 //
 // codex 也一样续接（codexRetry）：它这一轮因为「Selected model is at capacity. Please try a different model.」这类错停下时，
 // 会话文件里那一轮的 task_complete 带着 error（见 tmux_agents.go 的 codexFailure）。codex 没有 hooks，是扫的时候看出来的
@@ -79,6 +82,42 @@ func codexPlan(kind, msg string) (retryPlan, bool) {
 		return codexPlans["server_overloaded"], true
 	}
 	return retryPlan{}, false
+}
+
+// agy 的错：agy 自己对 429 / 5xx / 断网会先重试几次，都不行了才把错给人看（should_show_user，见 agy.go 的 agyErrorText），
+// 所以看得见的就是重试完了还不行的。模型满载 agy 不重试（「Do not retry quota or capacity errors」），一出就停下了。
+// 额度用完（quota、usage limit，要等几个小时）、内容被拦、404、登录 / 权限的错等多久也没用，不管
+var (
+	agyCapacityRe   = regexp.MustCompile(`(?i)no capacity available|capacity[_ ]exhausted|overloaded|high demand|high traffic|temporarily (unavailable|disabled)|congest`)
+	agyHopelessRe   = regexp.MustCompile(`(?i)quota|usage limit|rate limit|content safety|safety filter|NOT_FOUND|PERMISSION_DENIED|UNAUTHENTICATED|INVALID_ARGUMENT|FAILED_PRECONDITION|\b(code|HTTP) 4\d\d\b|log ?in|credential|auth`)
+	agyServerRe     = regexp.MustCompile(`(?i)\bUNAVAILABLE\b|\bINTERNAL\b|DEADLINE_EXCEEDED|\b(code|HTTP) 5\d\d\b|server error|bad gateway`)
+	agyConnLostRe   = regexp.MustCompile(`(?i)stream reading error|unexpected EOF|request failed|transport error|connection (reset|refused|closed)|broken pipe|timed? ?out|http2|\bEOF\b|API error \(attempt`)
+	agyPlanOverload = codexRetryPlan("模型满载", "模型满载")
+	agyPlanServer   = codexRetryPlan("服务端出错", "服务端出错")
+	agyPlanLost     = codexRetryPlan("连接断了", "连接中断")
+)
+
+// agyPlan：agy 的这次错要不要续接、怎么续（msg 是给人看的那句报错）
+func agyPlan(msg string) (retryPlan, bool) {
+	switch {
+	case agyCapacityRe.MatchString(msg):
+		return agyPlanOverload, true
+	case agyHopelessRe.MatchString(msg):
+		return retryPlan{}, false
+	case agyServerRe.MatchString(msg):
+		return agyPlanServer, true
+	case agyConnLostRe.MatchString(msg):
+		return agyPlanLost, true
+	}
+	return retryPlan{}, false
+}
+
+// scanPlan：扫出来的这次错（codex、agy）要不要续接
+func scanPlan(agent, kind, msg string) (retryPlan, bool) {
+	if normAgent(agent) == agentAgy {
+		return agyPlan(msg)
+	}
+	return codexPlan(kind, msg)
 }
 
 // RetryInfo：对话页上那一条「N 秒后自动重试」
@@ -372,7 +411,7 @@ func (h *chatHub) retrySend(name, text string, current func() bool) error {
 	if promptTextFor(agent, styled) != "" {
 		return errRetryTyping
 	}
-	if agent == agentCodex {
+	if agent == agentCodex || agent == agentAgy {
 		err = h.s.paste(name, text)
 	} else {
 		err = h.s.keys(name, "-l", text)
@@ -398,7 +437,7 @@ func (h *chatHub) retrySend(name, text string, current func() bool) error {
 	return errNotSent
 }
 
-// codexRetry：扫到一个 codex 的样子、记进状态之前过一遍这里（tmux_scan.go 的 codexScanned），codex 的 retryHook。
+// codexRetry：扫到一个 codex / agy 的样子、记进状态之前过一遍这里（tmux_scan.go 的 codexScanned），它们的 retryHook。
 // 返回 true = 正在替它续接，这次「出错了」先不通知；试满了写进 p.Detail。按扫出来的状态：
 //
 //	出错了    是新出的错（同一次错每遍扫都看得见，只认一次）、能续接的那几类（codexPlans）就排上下一次；
@@ -427,7 +466,7 @@ func (h *chatHub) codexRetry(name string, p *agentProbe) bool {
 			r.seen = map[string]int64{}
 		}
 		r.seen[name] = f.at
-		plan, ok := codexPlan(f.kind, f.msg)
+		plan, ok := scanPlan(p.Agent, f.kind, f.msg)
 		if !ok {
 			r.dropLocked(name) // 别的错：等多久也没用
 			break

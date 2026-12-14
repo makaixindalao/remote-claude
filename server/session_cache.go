@@ -97,6 +97,9 @@ func sessionKey(info SessionInfo) string {
 	if err != nil {
 		return ""
 	}
+	if info.Agent == agentAgy { // agy 开着时新写的步骤先落在 -wal 里，主文件不动
+		return fmt.Sprintf("%s\x00%s\x00%s", info.Agent, file, agyStamp(file))
+	}
 	return fmt.Sprintf("%s\x00%s\x00%d\x00%d", info.Agent, file, fi.ModTime().UnixNano(), fi.Size())
 }
 

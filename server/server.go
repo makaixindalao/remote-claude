@@ -31,10 +31,12 @@ type Server struct {
 	gitMains   gitMainCache      // 目录在哪个仓库的 worktree / 克隆里（见 worktrees.go）
 	codexCat   codexCatalogCache // codex 的模型表（见 chat_codex.go）
 	grok       grokIndex
-	clones     cloneJobs   // 页面上发起的 git clone（见 projects_git.go）
-	nodes      *nodeHub    // 这台是主机：连上来的节点（见 node.go）
-	uplink     *nodeUplink // 这台是节点：到主机的连接（见 node_link.go）
-	orca       *orcaHub    // Orca 里的终端：当成另一种 tmux 会话接进来（见 orca.go）
+	agy        agyIndex
+	agyCat     agyCatalogCache // agy 的模型表（见 chat_agy.go）
+	clones     cloneJobs       // 页面上发起的 git clone（见 projects_git.go）
+	nodes      *nodeHub        // 这台是主机：连上来的节点（见 node.go）
+	uplink     *nodeUplink     // 这台是节点：到主机的连接（见 node_link.go）
+	orca       *orcaHub        // Orca 里的终端：当成另一种 tmux 会话接进来（见 orca.go）
 
 	sessCache sessionCache
 }
@@ -109,6 +111,7 @@ func (s *Server) routes() http.Handler {
 		mux.HandleFunc("POST /api/nodes", a.require(s.handleNodeAdd))
 		mux.HandleFunc("POST /api/nodes/{name}/key", a.require(s.handleNodeRekey))
 		mux.HandleFunc("DELETE /api/nodes/{name}", a.require(s.handleNodeRemove))
+		mux.HandleFunc("POST /api/machines/order", a.require(s.handleMachineOrder))
 		mux.HandleFunc("GET /node/download/{file}", s.nodes.handleDownload)
 		mux.HandleFunc("GET /install.sh", s.handleInstallScript)
 	}

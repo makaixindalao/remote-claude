@@ -237,6 +237,13 @@ func (s *Server) agentCommand(agent, name, resume, newID string) string {
 		if resume != "" {
 			parts = append(parts, "--resume", resume)
 		}
+	case agentAgy:
+		if skip {
+			parts = append(parts, "--dangerously-skip-permissions")
+		}
+		if resume != "" {
+			parts = append(parts, "--conversation", resume)
+		}
 	default:
 		if skip {
 			parts = append(parts, "--dangerously-skip-permissions")
@@ -389,8 +396,8 @@ func (s *Server) handleTermWS(w http.ResponseWriter, r *http.Request) {
 		}
 		command := ""
 		if mode != "shell" {
-			if agent == agentCodex {
-				newID = "" // codex 没有 --session-id
+			if agent == agentCodex || agent == agentAgy {
+				newID = "" // codex、agy 没有 --session-id
 			}
 			command = s.agentCommand(agent, name, resume, newID)
 		}

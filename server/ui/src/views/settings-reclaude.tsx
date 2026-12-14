@@ -96,9 +96,11 @@ function MachinePicker() {
   )
 }
 
-// daemon 加网关合成一句；没在跑不算坏：下次起 reclaude 时它自己会启动
+// daemon、登录、网关合成一句；daemon 没在跑不算坏：下次起 reclaude 时它自己会启动
 function daemonState(st: KV[] | undefined): { ok: boolean | undefined; text: string } {
   const running = get(st, 'daemon_running')
+  const login = loginLabel[get(st, 'login') ?? '']
+  if (login && login.ok === false) return login
   if (running === 'false') return { ok: undefined, text: 'daemon 没在跑' }
   if (running !== 'true') return { ok: undefined, text: '状态未知' }
   if (get(st, 'daemon_reachable') === 'false') return { ok: false, text: 'daemon 连不上' }
@@ -106,10 +108,26 @@ function daemonState(st: KV[] | undefined): { ok: boolean | undefined; text: str
   return { ok: true, text: '运行中' }
 }
 
+// reclaude status --json 里 claude 登录的几种 state（../../reclaude.go 的 recStatus）
+const loginLabel: Record<string, { ok: boolean | undefined; text: string }> = {
+  valid: { ok: true, text: '已登录' },
+  missing: { ok: false, text: '没登录' },
+  invalid: { ok: false, text: '登录失效' },
+  expired: { ok: false, text: '登录过期' },
+  unverified: { ok: undefined, text: '没验证' },
+}
+
+// 「7d 27%」→「7 天 27%」；「7d -」是没读到过，不显示
+function usageText(usage?: string) {
+  const m = usage?.match(/^(\d+)d (.+)$/)
+  if (!m || m[2] === '-') return ''
+  return `${m[1]} 天用量 ${m[2] === 'now reset' ? '已重置' : m[2]}`
+}
+
 function MachineCard({ m }: { m: Machine }) {
   const info = useLoad<ReclaudeInfo>(m.online ? '/api/reclaude' : null, m.host)
   const installed = m.online && !!info.data?.installed
-  const status = useLoad<{ status: KV[] }>(installed ? '/api/reclaude/status' : null, m.host)
+  const status = useLoad<{ status: KV[]; raw?: KV[] }>(installed ? '/api/reclaude/status' : null, m.host)
   const orgs = useLoad<{ orgs: ReclaudeOrg[] }>(installed ? '/api/reclaude/orgs' : null, m.host)
   const here = m.host === HOST
   const daemon = daemonState(status.data?.status)
@@ -147,6 +165,7 @@ function MachineCard({ m }: { m: Machine }) {
             <span className="min-w-0 truncate">
               {org.name}
               {org.type && <span className="text-muted-foreground"> · {org.type}</span>}
+              {usageText(org.usage) && <span className="text-muted-foreground"> · {usageText(org.usage)}</span>}
             </span>
           ) : orgs.error ? (
             <span className="min-w-0 truncate text-destructive">列不出来，多半还没登录</span>
@@ -189,7 +208,7 @@ function HereSettings() {
   const base = useLoad<ReclaudeInfo>('/api/reclaude')
   const info = base.data
   const installed = !!info?.installed // 装了才去问下面几块
-  const status = useLoad<{ status: KV[] }>(installed ? '/api/reclaude/status' : null)
+  const status = useLoad<{ status: KV[]; raw?: KV[] }>(installed ? '/api/reclaude/status' : null)
   const gateway = useLoad<{ gateway: KV[] }>(installed ? '/api/reclaude/gateway' : null)
   const orgs = useLoad<{ orgs: ReclaudeOrg[] }>(installed ? '/api/reclaude/orgs' : null)
 
@@ -230,7 +249,7 @@ function HereSettings() {
         <>
           <Section title="状态" desc={<code>reclaude status</code>} action={refresh}>
             <Loaded load={status} skeleton="h-32">
-              {(d) => <StatusCard status={d.status} />}
+              {(d) => <StatusCard status={d.status} raw={d.raw} />}
             </Loaded>
           </Section>
           <Section title="组织" desc={<code>reclaude org</code>}>
@@ -366,10 +385,14 @@ function Row({ label, children }: { label: string; children: ReactNode }) {
   )
 }
 
-function StatusCard({ status: st }: { status: KV[] }) {
+// raw：新版 reclaude 的整份 JSON 摊平；老版本没有，全部输出就是 status 本身
+function StatusCard({ status: st, raw = st }: { status: KV[]; raw?: KV[] }) {
   const running = get(st, 'daemon_running')
   const reachable = get(st, 'daemon_reachable')
   const healthy = get(st, 'gateway_healthy')
+  const loginState = get(st, 'login')
+  const login = loginLabel[loginState ?? '']
+  const org = get(st, 'org')
   return (
     <div className="rounded-xl border">
       <div className="divide-y">
@@ -379,6 +402,17 @@ function StatusCard({ status: st }: { status: KV[] }) {
           {get(st, 'daemon_version') && <span className="font-mono text-xs text-muted-foreground">{get(st, 'daemon_version')}</span>}
           {get(st, 'daemon_started_at') && <span className="text-xs text-muted-foreground">启动于 {get(st, 'daemon_started_at')}</span>}
         </Row>
+        {(loginState || org) && (
+          <Row label="登录">
+            {loginState && (
+              <>
+                <Dot ok={login?.ok} />
+                <span className={cn(login?.ok === false && 'text-destructive')}>{login?.text ?? loginState}</span>
+              </>
+            )}
+            {org && <span className="min-w-0 truncate text-xs text-muted-foreground">{org}</span>}
+          </Row>
+        )}
         <Row label="网关">
           <Dot ok={healthy === undefined ? undefined : healthy === 'true'} />
           <span className="min-w-0 truncate font-mono text-xs">{get(st, 'gateway_url') ?? '—'}</span>
@@ -386,16 +420,17 @@ function StatusCard({ status: st }: { status: KV[] }) {
         </Row>
         <Row label="claude">
           <span className="min-w-0 truncate font-mono text-xs">{get(st, 'claude_path') ?? '—'}</span>
+          {get(st, 'claude_version') && <span className="font-mono text-xs text-muted-foreground">{get(st, 'claude_version')}</span>}
         </Row>
       </div>
-      {st.length > 0 && (
+      {raw.length > 0 && (
         <Collapsible className="group/raw border-t">
           <CollapsibleTrigger className="flex w-full items-center gap-1 px-4 py-3 text-xs text-muted-foreground hover:text-foreground">
             <ChevronRightIcon className="size-3.5 transition-transform group-data-[state=open]/raw:rotate-90" /> 全部输出
           </CollapsibleTrigger>
           <CollapsibleContent>
             <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 px-4 pb-4 font-mono text-2xs">
-              {st.map((x) => (
+              {raw.map((x) => (
                 <div key={x.key} className="contents">
                   <dt className="text-muted-foreground">{x.key}</dt>
                   <dd className="min-w-0 break-all">{x.value}</dd>
@@ -510,7 +545,8 @@ function Orgs({ orgs, here, onChanged }: { orgs: ReclaudeOrg[]; here: string; on
               </div>
               <div className="truncate text-xs text-muted-foreground">
                 <span className="font-mono">{o.id}</span>
-                {o.email && ` · ${o.email}`}
+                {o.email && ` · ${o.email === 'no account assigned' ? '还没分配账号' : o.email}`}
+                {usageText(o.usage) && ` · ${usageText(o.usage)}`}
               </div>
             </div>
             {o.current ? (
@@ -570,7 +606,8 @@ function Gateway({ load, live, onChanged }: { load: Load<{ gateway: KV[] }>; liv
   const gw = load.data?.gateway
   const current = get(gw, 'url')
   const source = get(gw, 'source')
-  const mode = get(gw, 'mode')
+  // v1.8 起是「auto (daemon will auto-pick; url is fallback)」这样带说明的，取头一个词
+  const mode = get(gw, 'mode')?.split(/[\s(]/)[0]
 
   async function test(url?: string) {
     setBusy(url ? 'test-custom' : 'test')
@@ -631,7 +668,12 @@ function Gateway({ load, live, onChanged }: { load: Load<{ gateway: KV[] }>; liv
               {mode && <Badge variant="secondary">{modeLabel[mode] ?? mode}</Badge>}
               {source && <span className="text-xs text-muted-foreground">来自 {source}</span>}
             </Row>
-            {live && current && live !== current && (
+            {live && current && live !== current && mode === 'auto' && (
+              <p className="border-t px-4 py-3 text-xs text-muted-foreground">
+                自动模式：daemon 测速后现在用的是 <code>{live}</code>，上面这条是选不出来时的兜底。
+              </p>
+            )}
+            {live && current && live !== current && mode !== 'auto' && (
               <p className="border-t px-4 py-3 text-xs text-amber-600 dark:text-amber-400">
                 正在跑的 daemon 还在用 <code>{live}</code>，reclaude 说它可能要重启后才换过去。
               </p>
