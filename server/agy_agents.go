@@ -3,11 +3,14 @@ package main
 import (
 	"cmp"
 	"database/sql"
+	"encoding/json"
 	"net/http"
 	"os"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -29,13 +32,108 @@ const agyWaitStale = 24 * time.Hour
 // agyChild：一个还在跑的子代理
 type agyChild struct {
 	sum   agySummary
+	role  string // subagents/<id>.json 里的 role（对话页 / 列表优先显示）
 	path  string
-	last  agyStep // 它的库里最后一步：WAITING = 在等你批准
+	last  agyStep // 它的库里正在等批准的那一步（或最后一步）：WAITING = 在等你批准
 	step  string  // 最近在干嘛，一句话
 	mtime int64
 }
 
 func (c agyChild) waiting() bool { return c.last.pb != nil && c.last.status == agyStWaiting }
+
+type agySubMeta struct {
+	ID     string
+	Type   string
+	Role   string
+	Killed bool
+}
+
+// agySubagentMeta：读 <AgyDir>/brain/<parent>/.system_generated/subagents/*.json。
+// agy 派出子代理时立刻落盘（比 conversation_summaries.db 更新更快），带角色名、类型和是否已被 kill
+func (s *Server) agySubagentMeta(parentID string) map[string]agySubMeta {
+	if s == nil || s.cfg == nil || s.cfg.AgyDir == "" || !sessionIDRe.MatchString(parentID) {
+		return nil
+	}
+	dir := filepath.Join(s.cfg.AgyDir, "brain", parentID, ".system_generated", "subagents")
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) == 0 {
+		return nil
+	}
+	out := make(map[string]agySubMeta, len(entries))
+	for _, de := range entries {
+		name := de.Name()
+		if de.IsDir() || !strings.HasSuffix(name, ".json") {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil {
+			continue
+		}
+		var doc struct {
+			ConversationID string `json:"conversationId"`
+			Descriptor     struct {
+				TypeName string `json:"typeName"`
+				Role     string `json:"role"`
+			} `json:"subagentDescriptor"`
+			State string `json:"state"`
+		}
+		if json.Unmarshal(data, &doc) != nil {
+			continue
+		}
+		cid := strings.ToLower(strings.TrimSpace(cmp.Or(doc.ConversationID, strings.TrimSuffix(name, ".json"))))
+		if !sessionIDRe.MatchString(cid) {
+			continue
+		}
+		st := strings.ToUpper(doc.State)
+		out[cid] = agySubMeta{
+			ID:     cid,
+			Type:   strings.TrimSpace(doc.Descriptor.TypeName),
+			Role:   strings.TrimSpace(doc.Descriptor.Role),
+			Killed: strings.Contains(st, "KILLED") || strings.Contains(st, "TERMINATED") || strings.Contains(st, "DEAD"),
+		}
+	}
+	return out
+}
+
+// agyTailCache：已停下来的子代理会话库内容不再变，缓存最后几步避免每两秒重复打开 SQLite。
+// 最近 2 秒内改动过的库不缓存，避免粗粒度文件系统 mtime 吞掉同一秒内的新步骤
+type agyTailEntry struct {
+	stamp string
+	tail  []agyStep
+	at    time.Time
+}
+
+var agyTailCache = struct {
+	mu sync.Mutex
+	m  map[string]agyTailEntry
+}{m: map[string]agyTailEntry{}}
+
+func agyTailCached(path string, n int, mtime int64) []agyStep {
+	fresh := mtime > 0 && time.Since(time.UnixMilli(mtime)) < 2*time.Second
+	if !fresh {
+		stamp := agyStamp(path)
+		agyTailCache.mu.Lock()
+		if e, ok := agyTailCache.m[path]; ok && e.stamp == stamp {
+			agyTailCache.mu.Unlock()
+			return e.tail
+		}
+		agyTailCache.mu.Unlock()
+		tail := agyTail(path, n)
+		agyTailCache.mu.Lock()
+		if len(agyTailCache.m) > 256 {
+			now := time.Now()
+			for k, v := range agyTailCache.m {
+				if now.Sub(v.at) > 5*time.Minute {
+					delete(agyTailCache.m, k)
+				}
+			}
+		}
+		agyTailCache.m[path] = agyTailEntry{stamp: stamp, tail: tail, at: time.Now()}
+		agyTailCache.mu.Unlock()
+		return tail
+	}
+	return agyTail(path, n)
+}
 
 // agyChildren：会话 id 派出去的子代理（会话目录里记着的全部，不管还跑不跑），按会话 ID
 func (s *Server) agyChildren(id string) []agySummary {
@@ -53,7 +151,9 @@ func (s *Server) agyChildren(id string) []agySummary {
 	return out
 }
 
-// agyLiveChildren：会话 id 派出去、还在跑的子代理。pid 是开着这个会话的 agy 进程（不知道是 0）
+// agyLiveChildren：会话 id 派出去、还在跑的子代理。pid 是开着这个会话的 agy 进程（不知道是 0）。
+// 注意：新版 agy 里子代理在 conversation_summaries.db 中的 status 经常一直写 CASCADE_RUN_STATUS_IDLE，
+// 不能只看 sum.status，还要看子代理自己的会话库里是否有未完成步骤（WAITING / GENERATING / RUNNING）或一轮中途刚跑完工具
 func (s *Server) agyLiveChildren(id string, pid int) []agyChild {
 	if !sessionIDRe.MatchString(id) {
 		return nil
@@ -62,29 +162,57 @@ func (s *Server) agyLiveChildren(id string, pid int) []agyChild {
 	if pid > 0 {
 		since = procStartMs(pid)
 	}
-	var out []agyChild
+	cands := map[string]agySummary{}
 	for _, sum := range s.agyChildren(id) {
-		if !agyRunning(sum.status) {
+		cands[sum.id] = sum
+	}
+	meta := s.agySubagentMeta(id)
+	for cid, m := range meta {
+		if sum, ok := cands[cid]; ok {
+			if m.Killed {
+				sum.killed = true
+			}
+			if sum.agent == "" && m.Type != "" {
+				sum.agent = m.Type
+			}
+			cands[cid] = sum
+		} else {
+			cands[cid] = agySummary{id: cid, parent: id, agent: m.Type, killed: m.Killed}
+		}
+	}
+	ids := make([]string, 0, len(cands))
+	for cid := range cands {
+		ids = append(ids, cid)
+	}
+	sort.Strings(ids)
+	var out []agyChild
+	for _, cid := range ids {
+		sum := cands[cid]
+		if sum.killed {
 			continue
 		}
-		c := agyChild{sum: sum, path: s.agyDBPath(sum.id)}
-		for _, p := range []string{c.path, c.path + "-wal"} {
-			if fi, err := os.Stat(p); err == nil {
-				c.mtime = max(c.mtime, fi.ModTime().UnixMilli())
-			}
-		}
-		if c.mtime == 0 {
+		path := s.agyDBPath(cid)
+		mtime := agyDBMtime(path)
+		if mtime == 0 {
 			continue // 库没了
 		}
-		if since > 0 && c.mtime < since-2000 {
-			continue // 这个 agy 起来以后就没动过：上一个 agy 派的，进程没了 RUNNING 没改回来
+		if since > 0 && mtime < since-2000 {
+			continue // 这个 agy 起来以后就没动过：上一个 agy 派的，进程没了状态没改回来
 		}
-		tail := agyTail(c.path, 6)
-		if len(tail) > 0 {
-			c.last = tail[len(tail)-1]
-		}
-		if idle := time.Since(time.UnixMilli(c.mtime)); since == 0 && (idle > agyWaitStale || !c.waiting() && idle > agentStale) {
+		idle := time.Since(time.UnixMilli(mtime))
+		if since == 0 && idle > agyWaitStale {
 			continue
+		}
+		tail := agyTailCached(path, 12, mtime)
+		live, waitStep := agyChildIsLive(sum, tail, mtime, since)
+		if !live {
+			continue
+		}
+		c := agyChild{sum: sum, role: meta[cid].Role, path: path, mtime: mtime}
+		if waitStep != nil {
+			c.last = *waitStep
+		} else if len(tail) > 0 {
+			c.last = tail[len(tail)-1]
 		}
 		c.step = agyChildStep(tail)
 		out = append(out, c)
@@ -92,13 +220,98 @@ func (s *Server) agyLiveChildren(id string, pid int) []agyChild {
 	return out
 }
 
-// agyChildStep：子代理最近在干嘛 —— 在等批准什么、最近调用的工具，或者最近说的一句话
-func agyChildStep(tail []agyStep) string {
+// agyChildIsLive：判断一个子代理此刻是否还在跑或等批准。
+// 满足以下任一即视为活跃：
+//  1. 会话库末尾有 WAITING 步骤（等批准）
+//  2. 会话库末尾有未完成步骤（GENERATING / RUNNING / PENDING，且非陈旧进程遗留）
+//  3. conversation_summaries.status 标着 RUNNING（且未超过 stale）
+//  4. 末尾最后一步处于一轮中途（刚跑完工具 / 刚收到派活消息 / 瞬时重试错误，且 3 分钟内有写入）
+func agyChildIsLive(sum agySummary, tail []agyStep, mtime, since int64) (live bool, waitStep *agyStep) {
+	idle := time.Since(time.UnixMilli(mtime))
+	stepFromLive := func(st agyStep) bool {
+		if since > 0 {
+			return st.at() == 0 || st.at() >= since-2000
+		}
+		return idle < agentStale
+	}
+	var activeStep, lastNonQueued *agyStep
 	for i := len(tail) - 1; i >= 0; i-- {
 		st := tail[i]
-		if i == len(tail)-1 && st.status == agyStWaiting {
-			return "等你" + agyWaitingFor(st)
+		if st.status != agyStQueued && lastNonQueued == nil {
+			s := st
+			lastNonQueued = &s
 		}
+		if agyFinal(st.status) || st.status == 0 || st.status == agyStQueued {
+			continue
+		}
+		if st.status == agyStWaiting {
+			if since > 0 && st.at() > 0 && st.at() < since-2000 {
+				continue
+			}
+			if since == 0 && idle > agyWaitStale {
+				continue
+			}
+			if waitStep == nil {
+				s := st
+				waitStep = &s
+			}
+			continue
+		}
+		if !stepFromLive(st) {
+			continue
+		}
+		if activeStep == nil {
+			s := st
+			activeStep = &s
+		}
+	}
+	if waitStep != nil {
+		return true, waitStep
+	}
+	if activeStep != nil {
+		return true, nil
+	}
+	if agyRunning(sum.status) && (since > 0 || idle < agentStale) {
+		return true, nil
+	}
+	if lastNonQueued != nil && idle < 3*time.Minute && stepFromLive(*lastNonQueued) && agyMidTurnStep(*lastNonQueued) {
+		return true, nil
+	}
+	return false, nil
+}
+
+// agyChildStep：子代理最近在干嘛 —— 优先显示在等批准什么、正在跑的工具/思考内容，其次最近一次工具调用或回复
+func agyChildStep(tail []agyStep) string {
+	for i := len(tail) - 1; i >= 0; i-- {
+		if tail[i].status == agyStWaiting {
+			return "等你" + agyWaitingFor(tail[i])
+		}
+	}
+	for i := len(tail) - 1; i >= 0; i-- {
+		st := tail[i]
+		if agyFinal(st.status) || st.status == 0 || st.status == agyStQueued {
+			continue
+		}
+		if _, name, args := agyCall(st); name != "" {
+			n, input := agyTool(name, args)
+			if hint := inputHint(input); hint != "" {
+				return n + " · " + hint
+			}
+			return n
+		}
+		if st.typ == agyStepCheckpoint {
+			return "正在压缩上下文"
+		}
+		if st.typ == agyStepPlanner || st.pb.has(pbStepPlanner) {
+			p := st.pb.msg(pbStepPlanner)
+			if t := strings.TrimSpace(cmp.Or(p.str(pbPlanModified), p.str(pbPlanResponse), p.str(pbPlanThinking))); t != "" {
+				return oneLine(t, 120)
+			}
+			return "思考中"
+		}
+	}
+	for i := len(tail) - 1; i >= 0; i-- {
+		st := tail[i]
 		if _, name, args := agyCall(st); name != "" {
 			n, input := agyTool(name, args)
 			if hint := inputHint(input); hint != "" {
@@ -126,7 +339,7 @@ func (s *Server) agyTasks(r *agyReader, id string, pid int) []Subagent {
 		}
 	}
 	for _, c := range s.agyLiveChildren(id, pid) {
-		a := Subagent{ToolUseID: "agy:" + c.sum.id, AgentID: c.sum.id, Type: c.sum.agent, Description: c.sum.title,
+		a := Subagent{ToolUseID: "agy:" + c.sum.id, AgentID: c.sum.id, Type: c.sum.agent, Description: cmp.Or(c.role, c.sum.title),
 			Background: true, Step: c.step, UpdatedAt: c.mtime}
 		if sub := byConv[c.sum.id]; sub != nil {
 			a.ToolUseID, a.Description, a.StartedAt = sub.call, cmp.Or(sub.role, a.Description), sub.at

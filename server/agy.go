@@ -1003,6 +1003,7 @@ type agyIndex struct {
 type agySummary struct {
 	id, title, cwd, status, parent string
 	agent                          string // agent_name：子代理的类型（self、research …），主会话一般是空的
+	killed                         bool   // killed：已被 manage_subagents kill 停掉的子代理
 	steps                          int
 	mtime, size                    int64
 	path                           string // 会话库
@@ -1043,14 +1044,14 @@ func (s *Server) agyRefreshLocked() {
 		return
 	}
 	all := map[string]agySummary{}
-	// agent_name（子代理的类型）是后来的版本才有的列，老的库里没有：查不了就不要它
-	query := func(agentCol string) error {
+	// agent_name / killed 是后来的版本才有的列，老的库里没有：查不了就降级
+	query := func(extraCols string) error {
 		return agyQuery(path, `SELECT conversation_id, title, preview, step_count, CAST(last_modified_time AS TEXT), workspace_uris,
-		status, parent_conversation_id, nesting_depth, `+agentCol+` FROM conversation_summaries`, nil, func(r *sql.Rows) error {
+		status, parent_conversation_id, nesting_depth, `+extraCols+` FROM conversation_summaries`, nil, func(r *sql.Rows) error {
 			var sum agySummary
 			var title, preview, modified, uris string
-			var depth int
-			if err := r.Scan(&sum.id, &title, &preview, &sum.steps, &modified, &uris, &sum.status, &sum.parent, &depth, &sum.agent); err != nil {
+			var depth, killed int
+			if err := r.Scan(&sum.id, &title, &preview, &sum.steps, &modified, &uris, &sum.status, &sum.parent, &depth, &sum.agent, &killed); err != nil {
 				return nil // 一行读不出来不影响别的
 			}
 			if !sessionIDRe.MatchString(sum.id) {
@@ -1059,6 +1060,7 @@ func (s *Server) agyRefreshLocked() {
 			if depth > 0 && sum.parent == "" {
 				sum.parent = "?"
 			}
+			sum.killed = killed != 0
 			sum.title = oneLine(cmp.Or(strings.TrimSpace(title), strings.TrimSpace(preview)), 80)
 			sum.cwd = agyWorkspace(uris)
 			sum.mtime = agyTime(modified)
@@ -1066,9 +1068,12 @@ func (s *Server) agyRefreshLocked() {
 			return nil
 		})
 	}
-	err := query("agent_name")
+	err := query("agent_name, CAST(killed AS INTEGER)")
 	if err != nil && strings.Contains(err.Error(), "no such column") {
-		err = query("''")
+		err = query("agent_name, 0")
+	}
+	if err != nil && strings.Contains(err.Error(), "no such column") {
+		err = query("'', 0")
 	}
 	if err != nil && ix.all != nil {
 		return // 正好在写、锁着：用上次的
