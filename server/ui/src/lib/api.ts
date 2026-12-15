@@ -98,14 +98,22 @@ export type TmuxSession = {
   since?: number
 }
 
+// 一个限额窗口（如 codex 的 5h primary / 7d secondary，保留 0%）
+export type RateWindow = {
+  pct: number
+  resetsAt?: number // 限额什么时候重置（毫秒）
+  windowMinutes?: number // 窗口时长（分钟）：300 = 5h，10080 = 7d
+}
+
 // codex / grok 健康不健康（../../tmux_agents.go）。level 不是 ok 时 notes 里一条一句写为什么
 export type AgentHealth = {
   level: 'ok' | 'warn' | 'error'
   notes?: string[]
   model?: string // 模型，带 effort
   context?: number // 上下文用了百分之几
-  limit?: number // 账号限额用了百分之几（codex）
-  resets?: number // 限额什么时候重置（毫秒）
+  limit?: number // 账号限额用了百分之几（codex 最大那一档，兼容旧服务端）
+  resets?: number // 最大那一档限额什么时候重置（毫秒）
+  limits?: RateWindow[] // 账号多档限额（codex：5h / 7d，按窗口短到长，保留 0%）
 }
 
 // tmux 里 claude 的状态（hooks 报的）：运行中 / 等你回答（批准、提问、计划）/ 已完成（还没看）/ 空闲 / 出错。

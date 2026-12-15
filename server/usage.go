@@ -33,10 +33,15 @@ type limitWindow struct {
 }
 
 type limits struct {
-	FiveHour  *limitWindow `json:"fiveHour,omitempty"`
-	SevenDay  *limitWindow `json:"sevenDay,omitempty"`
-	UpdatedAt int64        `json:"updatedAt"` // unix 毫秒
+	FiveHour       *limitWindow `json:"fiveHour,omitempty"`
+	SevenDay       *limitWindow `json:"sevenDay,omitempty"`
+	SevenDayOpus   *limitWindow `json:"sevenDayOpus,omitempty"`
+	SevenDaySonnet *limitWindow `json:"sevenDaySonnet,omitempty"`
+	UpdatedAt      int64        `json:"updatedAt"` // unix 毫秒
 }
+
+// resetsAt 在这个抖动范围内视为同一个窗口（不同会话/接口的重置时间戳偶有 1~2 秒误差，避免把旧快照误当成新窗口）
+const resetJitterMs = 60_000
 
 // usageWindow：Claude 用量接口里一个窗口的样子（~/.claude.json 的缓存、reclaude 的 usage.json 都是它）
 type usageWindow struct {
@@ -93,8 +98,10 @@ func (s *Server) claudeJSONLimits() limits {
 			Cached *struct {
 				FetchedAtMs int64 `json:"fetchedAtMs"`
 				Utilization struct {
-					FiveHour *usageWindow `json:"five_hour"`
-					SevenDay *usageWindow `json:"seven_day"`
+					FiveHour       *usageWindow `json:"five_hour"`
+					SevenDay       *usageWindow `json:"seven_day"`
+					SevenDayOpus   *usageWindow `json:"seven_day_opus"`
+					SevenDaySonnet *usageWindow `json:"seven_day_sonnet"`
 				} `json:"utilization"`
 			} `json:"cachedUsageUtilization"`
 		}
@@ -102,7 +109,13 @@ func (s *Server) claudeJSONLimits() limits {
 			return limits{}
 		}
 		u := doc.Cached.Utilization
-		return limits{FiveHour: u.FiveHour.limit(), SevenDay: u.SevenDay.limit(), UpdatedAt: doc.Cached.FetchedAtMs}
+		return limits{
+			FiveHour:       u.FiveHour.limit(),
+			SevenDay:       u.SevenDay.limit(),
+			SevenDayOpus:   u.SevenDayOpus.limit(),
+			SevenDaySonnet: u.SevenDaySonnet.limit(),
+			UpdatedAt:      doc.Cached.FetchedAtMs,
+		}
 	})
 }
 
@@ -116,14 +129,22 @@ func (s *Server) reclaudeUsageLimits() limits {
 		var doc struct {
 			FetchedAtMs int64 `json:"fetched_at_ms"`
 			Usage       *struct {
-				FiveHour *usageWindow `json:"five_hour"`
-				SevenDay *usageWindow `json:"seven_day"`
+				FiveHour       *usageWindow `json:"five_hour"`
+				SevenDay       *usageWindow `json:"seven_day"`
+				SevenDayOpus   *usageWindow `json:"seven_day_opus"`
+				SevenDaySonnet *usageWindow `json:"seven_day_sonnet"`
 			} `json:"usage"`
 		}
 		if json.Unmarshal(data, &doc) != nil || doc.Usage == nil {
 			return limits{}
 		}
-		return limits{FiveHour: doc.Usage.FiveHour.limit(), SevenDay: doc.Usage.SevenDay.limit(), UpdatedAt: doc.FetchedAtMs}
+		return limits{
+			FiveHour:       doc.Usage.FiveHour.limit(),
+			SevenDay:       doc.Usage.SevenDay.limit(),
+			SevenDayOpus:   doc.Usage.SevenDayOpus.limit(),
+			SevenDaySonnet: doc.Usage.SevenDaySonnet.limit(),
+			UpdatedAt:      doc.FetchedAtMs,
+		}
 	})
 }
 
@@ -171,8 +192,10 @@ func newStatusLimitStore(dir string) *statusLimitStore {
 // statusLineLimits：状态栏 JSON 里的 rate_limits。used_percentage 是 0–100，resets_at 是 unix 秒；
 // 会话第一次 API 响应之前没有这个字段，某个窗口过了重置时间 Claude Code 会把它删掉
 type statusLineLimits struct {
-	FiveHour *statusLineWindow `json:"five_hour"`
-	SevenDay *statusLineWindow `json:"seven_day"`
+	FiveHour       *statusLineWindow `json:"five_hour"`
+	SevenDay       *statusLineWindow `json:"seven_day"`
+	SevenDayOpus   *statusLineWindow `json:"seven_day_opus"`
+	SevenDaySonnet *statusLineWindow `json:"seven_day_sonnet"`
 }
 
 type statusLineWindow struct {
@@ -191,6 +214,7 @@ func (st *statusLimitStore) update(key string, rl *statusLineLimits) {
 	if st == nil || rl == nil {
 		return
 	}
+	now := time.Now().UnixMilli()
 	// 返回：这个窗口该留的值、数变没变（变了才写盘）、手里这份有没有被这次上报确认过。
 	// 前端靠 UpdatedAt 提示「X 前的数据」，陈快照不算确认，不能让它把时间刷新了
 	win := func(old *limitWindow, w *statusLineWindow) (*limitWindow, bool, bool) {
@@ -204,6 +228,10 @@ func (st *statusLimitStore) update(key string, rl *statusLineLimits) {
 		if old == nil {
 			return nw, true, true
 		}
+		// 旧窗口已经过了重置时间，且新报上来的不是更早的过期快照：以新的为准
+		if old.ResetsAt > 0 && old.ResetsAt <= now && (nw.ResetsAt == 0 || nw.ResetsAt > now) {
+			return nw, true, true
+		}
 		switch {
 		case nw.ResetsAt == 0 || old.ResetsAt == 0:
 			// 有一边不知道什么时候重置，退化成取大的；已知的 resetsAt 别丢
@@ -213,11 +241,13 @@ func (st *statusLimitStore) update(key string, rl *statusLineLimits) {
 			if nw.ResetsAt == 0 {
 				nw.ResetsAt = old.ResetsAt
 			}
-		case nw.ResetsAt > old.ResetsAt: // 新窗口开始了，以它为基准
-		case nw.ResetsAt < old.ResetsAt:
+		case nw.ResetsAt > old.ResetsAt+resetJitterMs: // 新窗口开始了，以它为基准
+		case nw.ResetsAt+resetJitterMs < old.ResetsAt:
 			return old, false, false // 已经重置过的那个旧窗口，陈快照
 		case nw.Pct < old.Pct:
-			return old, false, false // 同一个窗口里用量不会退，是别的会话的陈快照
+			return old, false, false // 同一个窗口（允许 ±60s 抖动）里用量不会退，是别的会话的陈快照
+		case nw.Pct == old.Pct:
+			return old, false, true // 同窗口同百分比（即使 resetsAt 差了几秒）：不用写盘，但算确认过
 		}
 		if *old == *nw {
 			return old, false, true // 报的就是手里这份：不用写盘，但算确认过
@@ -229,12 +259,14 @@ func (st *statusLimitStore) update(key string, rl *statusLineLimits) {
 	cur := st.v[key]
 	five, c1, k1 := win(cur.FiveHour, rl.FiveHour)
 	seven, c2, k2 := win(cur.SevenDay, rl.SevenDay)
-	if !k1 && !k2 {
+	opus, c3, k3 := win(cur.SevenDayOpus, rl.SevenDayOpus)
+	sonnet, c4, k4 := win(cur.SevenDaySonnet, rl.SevenDaySonnet)
+	if !k1 && !k2 && !k3 && !k4 {
 		return // 一个窗口都没报、或者报上来的全是陈快照：值和时间都不动
 	}
 	// 窗口换成新指针、旧的不改：get 交出去的指针别人还在读
-	st.v[key] = limits{FiveHour: five, SevenDay: seven, UpdatedAt: time.Now().UnixMilli()}
-	if !c1 && !c2 {
+	st.v[key] = limits{FiveHour: five, SevenDay: seven, SevenDayOpus: opus, SevenDaySonnet: sonnet, UpdatedAt: now}
+	if !c1 && !c2 && !c3 && !c4 {
 		return // 每个 claude 每 10 秒报一次，数没变就不写盘
 	}
 	data, _ := json.Marshal(limitsFile{Bindings: st.v})
@@ -253,18 +285,43 @@ func (st *statusLimitStore) get(key string) limits {
 	return st.v[key]
 }
 
-// newerLimits：两份里用新的那份，它缺的窗口拿另一份补上
+// newerLimits：按窗口分别合并两份同一账号的数据。
+// 新窗口（resetsAt 更晚，超过抖动容忍）优先；同一窗口里用量只增不减，取更大的；其余按 UpdatedAt 新的那份。
+// 避免某个空闲会话刷新了 5h 的 UpdatedAt，却把 reclaude usage.json 里更新的 7d 盖掉
 func newerLimits(a, b limits) limits {
-	if b.UpdatedAt > a.UpdatedAt {
-		a, b = b, a
+	aNewer := a.UpdatedAt >= b.UpdatedAt
+	pick := func(wa, wb *limitWindow) *limitWindow {
+		switch {
+		case wa == nil:
+			return wb
+		case wb == nil:
+			return wa
+		case wa.ResetsAt > 0 && wb.ResetsAt > 0:
+			if wa.ResetsAt > wb.ResetsAt+resetJitterMs {
+				return wa
+			}
+			if wb.ResetsAt > wa.ResetsAt+resetJitterMs {
+				return wb
+			}
+			if wa.Pct > wb.Pct {
+				return wa
+			}
+			if wb.Pct > wa.Pct {
+				return wb
+			}
+		}
+		if aNewer {
+			return wa
+		}
+		return wb
 	}
-	if a.FiveHour == nil {
-		a.FiveHour = b.FiveHour
+	return limits{
+		FiveHour:       pick(a.FiveHour, b.FiveHour),
+		SevenDay:       pick(a.SevenDay, b.SevenDay),
+		SevenDayOpus:   pick(a.SevenDayOpus, b.SevenDayOpus),
+		SevenDaySonnet: pick(a.SevenDaySonnet, b.SevenDaySonnet),
+		UpdatedAt:      max(a.UpdatedAt, b.UpdatedAt),
 	}
-	if a.SevenDay == nil {
-		a.SevenDay = b.SevenDay
-	}
-	return a
 }
 
 func (s *Server) handleLimits(w http.ResponseWriter, r *http.Request) {
@@ -283,5 +340,6 @@ func (s *Server) handleLimits(w http.ResponseWriter, r *http.Request) {
 		return &cp
 	}
 	v.FiveHour, v.SevenDay = fresh(v.FiveHour), fresh(v.SevenDay)
+	v.SevenDayOpus, v.SevenDaySonnet = fresh(v.SevenDayOpus), fresh(v.SevenDaySonnet)
 	writeJSON(w, v)
 }

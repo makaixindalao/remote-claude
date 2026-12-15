@@ -14,13 +14,14 @@ import { cn } from '@/lib/utils'
 // 侧栏顶上选「现在看哪台」—— 项目、会话记录、终端、新对话、设置都是那一台的；别的机器上在跑的对话另外列在侧栏和首页里，
 // 点了就换过去。只有一台时这些都不出现。
 
-// 这台机器上的对话里，几个在等你、几个在跑
+// 这台机器上的对话里，几个在等你、几个在跑、几个在后台运行
 function counts(sessions: TmuxSession[] | null | undefined) {
   const chats = (sessions ?? []).filter(isAgent)
   return {
     chats: chats.length,
     waiting: chats.filter((t) => t.status === 'waiting').length,
     running: chats.filter((t) => t.status === 'running').length,
+    background: chats.filter((t) => t.status === 'background').length,
   }
 }
 
@@ -36,6 +37,7 @@ function Summary({ m, sessions }: { m: Machine; sessions: TmuxSession[] | null |
   const c = counts(sessions)
   if (c.waiting > 0) return <span className="text-xs font-medium text-(--rc-waiting)">{c.waiting} 个等你回答</span>
   if (c.running > 0) return <span className="text-xs font-medium text-(--rc-running)">{c.running} 个运行中</span>
+  if (c.background > 0) return <span className="text-xs font-medium text-muted-foreground">{c.background} 个后台运行中</span>
   return <span className="text-xs text-muted-foreground">{c.chats > 0 ? `${c.chats} 个对话` : '没有对话'}</span>
 }
 

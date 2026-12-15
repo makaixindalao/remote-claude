@@ -1,12 +1,14 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net/http"
 	"os"
 	"os/exec"
@@ -185,6 +187,7 @@ type room struct {
 	agyRun    []Subagent // agy：还在跑的子代理和后台命令（agy_agents.go 的 agyTasks），隔一会儿重算一次；nil = 不是 agy 的对话
 	agyRunAt  time.Time
 	usage     *ContextUsage
+	usageAt   int64  // usage 对应那条记录的时间（毫秒），用于和状态栏的实时上下文比谁新
 	peak      int    // 换到现在这个模型以后，上下文最多用到过多少（见 contextLocked）
 	actual    string // 最近一条回复的模型
 	actualT   string // 那条回复的时间
@@ -323,7 +326,7 @@ type usageRecord struct {
 // turns 是这次读到的「一轮结束」（system/turn_duration）的耗时
 func (rm *room) syncLocked(path string) (added []Entry, reset bool, turns []int64) {
 	if path != rm.path {
-		rm.path, rm.offset, rm.entries, rm.base, rm.usage, rm.peak, rm.actual, rm.actualT = path, 0, nil, 0, nil, 0, "", ""
+		rm.path, rm.offset, rm.entries, rm.base, rm.usage, rm.usageAt, rm.peak, rm.actual, rm.actualT = path, 0, nil, 0, nil, 0, 0, "", ""
 		rm.model, rm.effort, rm.ultracode = stamped{}, stamped{}, stamped{}
 		rm.agents, rm.agentOff, rm.running, rm.lastAgents = map[string]*Subagent{}, nil, nil, ""
 		rm.tuiQueue, rm.dequeues = nil, 0
@@ -411,6 +414,7 @@ func (rm *room) syncLocked(path string) (added []Entry, reset bool, turns []int6
 			rm.actual, rm.actualT = u.Message.Model, u.Timestamp
 			if us := u.Message.Usage; us != nil {
 				rm.usage = &ContextUsage{TotalTokens: us.Input + us.CacheCreation + us.CacheRead, Model: u.Message.Model}
+				rm.usageAt = stampedAt("", u.Timestamp).t
 				rm.peak = max(rm.peak, rm.usage.TotalTokens)
 			}
 			if u.Effort != "" {
@@ -451,6 +455,9 @@ func (rm *room) syncLocked(path string) (added []Entry, reset bool, turns []int6
 		if e := entryFromRecord(&r); e != nil {
 			if r.IsCompactSummary {
 				e.Keep, rm.keep = rm.keep, nil
+				// 刚压缩完：清掉压缩前那轮的高占用，避免进度条一直停在 85%~95% 直到下次回复
+				rm.usage = nil
+				rm.usageAt = stampedAt("", u.Timestamp).t
 			}
 			rm.entries = append(rm.entries, *e)
 			rm.forks.note(&r, rm.base+len(rm.entries)-1)
@@ -823,26 +830,58 @@ func (s *Server) sessionTitle(a agentState) string {
 	return s.meta(path, fi).title
 }
 
+// userDefaultIs1M：~/.claude/settings.json 里的默认模型带 [1m]（冷启动还没拉到目录时兜底）
+func (s *Server) userDefaultIs1M() bool {
+	if s == nil || s.cfg == nil || s.cfg.ClaudeDir == "" {
+		return false
+	}
+	data, ok, err := readSettingKey(s.userSettingsPath(), "model")
+	var want string
+	return err == nil && ok && json.Unmarshal(data, &want) == nil && strings.HasSuffix(strings.ToLower(want), "[1m]")
+}
+
 // contextLocked：上下文用了多少。窗口多大按这个顺序定：
 //  1. claude 状态栏 JSON 里的 context_window_size（最准，/model 切了也跟着变）
-//  2. 模型带 [1m] → 100 万
+//  2. 模型带 [1m]（或 settings.json 默认带 [1m]）→ 100 万
 //  3. 换到这个模型以后用到过 20 万以上 → 只能是 100 万的窗口（20 万的早自动压缩了），压缩完回到 20 万以下也一样。
 //     状态栏接进来之前起的老会话、只在会话文件里看得到 claude-opus-5-5（不带 [1m]）的，靠这条
 func (h *chatHub) contextLocked(rm *room, a agentState, info ChatInfo) *ContextUsage {
-	if rm.usage == nil {
+	var u ContextUsage
+	hasJSONL := rm.usage != nil
+	if hasJSONL {
+		u = *rm.usage
+	}
+	// 状态栏 JSON 的 context_window 比会话文件更新（例如刚压缩完还没发下一轮）时优先采用
+	slFresh := normAgent(a.Agent) == agentClaude && a.CtxAt > rm.usageAt && (a.CtxUsed > 0 || (a.CtxPct != nil && *a.CtxPct > 0 && a.Window > 0))
+	if slFresh {
+		if a.CtxUsed > 0 {
+			u.TotalTokens = a.CtxUsed
+		} else if a.CtxPct != nil && a.Window > 0 {
+			u.TotalTokens = int(math.Round(*a.CtxPct / 100 * float64(a.Window)))
+		}
+		if u.Model == "" {
+			u.Model = cmp.Or(info.ActualModel, info.ResolvedModel, info.Model)
+		}
+	} else if !hasJSONL {
 		return nil
 	}
-	u := *rm.usage
 	switch {
 	case u.MaxTokens > 0: // codex：窗口多大会话文件里写着
 	case a.Window > 0:
 		u.MaxTokens = a.Window
-	case strings.Contains(info.ResolvedModel, "[1m]") || strings.Contains(info.Model, "[1m]") || max(u.TotalTokens, rm.peak) > 200_000:
+	case strings.Contains(strings.ToLower(info.ResolvedModel), "[1m]") ||
+		strings.Contains(strings.ToLower(info.Model), "[1m]") ||
+		max(u.TotalTokens, rm.peak) > 200_000 ||
+		(info.Model == "default" && info.ResolvedModel == "" && h.s.userDefaultIs1M()):
 		u.MaxTokens = 1_000_000
 	default:
 		u.MaxTokens = 200_000
 	}
-	u.Percentage = float64(u.TotalTokens) / float64(u.MaxTokens) * 100
+	if slFresh && a.CtxPct != nil && a.CtxUsed == 0 {
+		u.Percentage = *a.CtxPct
+	} else {
+		u.Percentage = float64(u.TotalTokens) / float64(u.MaxTokens) * 100
+	}
 	return &u
 }
 
@@ -999,7 +1038,7 @@ func (h *chatHub) follow(rm *room, stop chan struct{}) {
 			rm.broadcastLocked(map[string]any{"type": "state", "chat": info})
 		}
 		ctx := h.contextLocked(rm, a, info)
-		if c := mustString(ctx); c != rm.lastCtx && ctx != nil {
+		if c := mustString(ctx); c != rm.lastCtx {
 			rm.lastCtx = c
 			rm.broadcastLocked(map[string]any{"type": "context", "context": ctx})
 		}

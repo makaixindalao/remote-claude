@@ -32,6 +32,7 @@ type Data = {
   loaded: boolean
   fresh: boolean // 服务器的已经到过一次（loaded 是有缓存就算）：要按「现在」的数据定一次的事看它，比如新对话页的项目顺序
   refresh: () => Promise<void>
+  refreshTmux: () => void
   toggleProject: (name: string) => void
   showHidden: boolean // 列表里把隐藏的项目也摆出来（好取消隐藏），只管这一次打开页面
   setShowHidden: (show: boolean) => void
@@ -474,6 +475,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
       pinChat,
       unpinChat,
       refresh,
+      refreshTmux,
       toggleProject,
       showHidden,
       setShowHidden,
@@ -501,6 +503,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
       pinChat,
       unpinChat,
       refresh,
+      refreshTmux,
       toggleProject,
       showHidden,
       hideProject,

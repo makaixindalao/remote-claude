@@ -148,6 +148,8 @@ func (s *Server) claudeHookMap(name string) map[string]any {
 		"Notification":       matched("Notification", "permission_prompt|elicitation_dialog|elicitation_url_dialog|agent_needs_input"),
 		"PostToolUse":        matched("PostToolUse", "*"),
 		"PostToolUseFailure": matched("PostToolUseFailure", "*"),
+		"PreCompact":         plain("PreCompact"),
+		"PostCompact":        plain("PostCompact"),
 		"Stop":               plain("Stop"),
 		"StopFailure":        plain("StopFailure"),
 		"SessionEnd":         plain("SessionEnd"),
@@ -237,18 +239,36 @@ func (s *Server) handleHook(w http.ResponseWriter, r *http.Request) {
 				Level string `json:"level"`
 			} `json:"effort"`
 			Context struct {
-				Size int `json:"context_window_size"`
+				Size    int      `json:"context_window_size"`
+				UsedPct *float64 `json:"used_percentage"`
+				Current *struct {
+					Input         int `json:"input_tokens"`
+					CacheCreation int `json:"cache_creation_input_tokens"`
+					CacheRead     int `json:"cache_read_input_tokens"`
+				} `json:"current_usage"`
 			} `json:"context_window"`
 			RateLimits *statusLineLimits `json:"rate_limits"`
 		}
 		if json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&sl) == nil {
 			s.limits.update(bindingOf(sl.Transcript), sl.RateLimits)
-			if sl.Model != nil {
-				effort := ""
-				if sl.Effort != nil {
-					effort = sl.Effort.Level
+			ctxUsed := -1
+			if cur := sl.Context.Current; cur != nil {
+				ctxUsed = cur.Input + cur.CacheCreation + cur.CacheRead
+			}
+			if sl.Model != nil || sl.Context.Size > 0 || ctxUsed >= 0 || sl.Context.UsedPct != nil {
+				u := statusLineUpdate{
+					HasModel: sl.Model != nil,
+					Window:   sl.Context.Size,
+					CtxUsed:  ctxUsed,
+					CtxPct:   sl.Context.UsedPct,
 				}
-				s.status.statusLine(name, sl.Model.ID, effort, sl.Context.Size)
+				if sl.Model != nil {
+					u.Model = sl.Model.ID
+				}
+				if sl.Effort != nil {
+					u.Effort = sl.Effort.Level
+				}
+				s.status.statusLine(name, u)
 			}
 		}
 		w.WriteHeader(http.StatusNoContent)

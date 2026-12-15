@@ -119,3 +119,34 @@ func TestForegroundBashMovedToBackground(t *testing.T) {
 		t.Fatalf("报结束了就不算在跑: %+v", got)
 	}
 }
+
+// 同一条消息里拼着多段 <task-notification>（一段 completed、一段 monitor 事件或 running）：逐段各自判断，不能误杀还在跑的任务；
+// TaskStop 如果返回 is_error=true（例如用户拒绝），要恢复为还在跑
+func TestMultiNotificationAndFailedTaskStop(t *testing.T) {
+	agents := map[string]*Subagent{}
+	feed := func(lines ...string) {
+		for _, l := range lines {
+			noteAgents(agents, []byte(l))
+		}
+	}
+	feed(
+		`{"type":"assistant","timestamp":"2026-10-21T01:00:00Z","message":{"content":[{"type":"tool_use","id":"tu1","name":"Agent","input":{"description":"任务一","run_in_background":true}}]}}`,
+		`{"type":"user","timestamp":"2026-10-21T01:00:01Z","toolUseResult":{"isAsync":true,"agentId":"a1"},"message":{"content":[{"type":"tool_result","tool_use_id":"tu1","content":"launched"}]}}`,
+		`{"type":"assistant","timestamp":"2026-10-21T01:00:02Z","message":{"content":[{"type":"tool_use","id":"tu2","name":"Monitor","input":{"description":"监视一","command":"watch"}}]}}`,
+		`{"type":"user","timestamp":"2026-10-21T01:00:03Z","toolUseResult":{"taskId":"m2"},"message":{"content":[{"type":"tool_result","tool_use_id":"tu2","content":"Monitor started"}]}}`,
+	)
+	// 第一段报 a1 completed，第二段是 m2 的中间事件（没完）
+	feed(`{"type":"user","message":{"content":"<task-notification>\n<task-id>a1</task-id>\n<status>completed</status>\n</task-notification>\n<task-notification>\n<task-id>m2</task-id>\n<event>tick</event>\n</task-notification>"}}`)
+	if !agents["tu1"].done || agents["tu2"].done {
+		t.Fatalf("混合通知不应误杀还在跑的监视: a1.done=%v m2.done=%v", agents["tu1"].done, agents["tu2"].done)
+	}
+	// TaskStop 被拒绝（is_error: true）→ m2 应恢复为还在跑
+	feed(`{"type":"assistant","message":{"content":[{"type":"tool_use","id":"tu_stop","name":"TaskStop","input":{"task_id":"m2"}}]}}`)
+	if !agents["tu2"].done {
+		t.Fatal("TaskStop 发出时先标为结束")
+	}
+	feed(`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"tu_stop","is_error":true,"content":"User declined"}]}}`)
+	if agents["tu2"].done {
+		t.Fatal("TaskStop 出错/被拒绝后应恢复为还在跑")
+	}
+}

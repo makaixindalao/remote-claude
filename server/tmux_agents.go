@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -29,14 +30,22 @@ import (
 // 认出来以后和扫出来的 claude 一样记进 statusStore（状态、做完 / 等你 / 出错的通知、会话列表里标出正在跑的）。
 // codex 还能当网页对话用（chat_codex.go）；grok 没有，点进去是终端。
 
+// RateWindow：一个限额窗口（如 codex 的 5h primary / 7d secondary）
+type RateWindow struct {
+	Pct           float64 `json:"pct"`                     // 0–100（包含 0%）
+	ResetsAt      int64   `json:"resetsAt,omitempty"`      // 限额什么时候重置（毫秒）；0 = 不知道
+	WindowMinutes int     `json:"windowMinutes,omitempty"` // 窗口时长（分钟）：300 = 5h，10080 = 7d
+}
+
 // AgentHealth：一个 CLI 现在健康不健康。Level 不是 ok 时 Notes 里一条一句写为什么
 type AgentHealth struct {
-	Level   string   `json:"level"` // ok / warn / error
-	Notes   []string `json:"notes,omitempty"`
-	Model   string   `json:"model,omitempty"`   // 模型，带 effort
-	Context int      `json:"context,omitempty"` // 上下文用了百分之几；0 = 不知道
-	Limit   int      `json:"limit,omitempty"`   // 账号限额用了百分之几（codex）；0 = 不知道
-	Resets  int64    `json:"resets,omitempty"`  // 限额什么时候重置（毫秒）
+	Level   string        `json:"level"` // ok / warn / error
+	Notes   []string      `json:"notes,omitempty"`
+	Model   string        `json:"model,omitempty"`   // 模型，带 effort
+	Context int           `json:"context,omitempty"` // 上下文用了百分之几；0 = 不知道
+	Limit   int           `json:"limit,omitempty"`   // 账号限额用了百分之几（codex 最大那一档，兼容旧前端）；0 = 不知道或 0%
+	Resets  int64         `json:"resets,omitempty"`  // 最大那一档限额什么时候重置（毫秒）
+	Limits  []*RateWindow `json:"limits,omitempty"`  // 账号多档限额（codex：5h / 7d，按窗口短到长，保留 0%）
 }
 
 func (h *AgentHealth) note(level, text string) {
@@ -90,6 +99,9 @@ func doingOf(a agentState) string {
 	if a.Activity == "text" {
 		return "正在回复"
 	}
+	if a.Activity == "compacting" {
+		return "正在压缩上下文"
+	}
 	return "思考中"
 }
 
@@ -138,6 +150,7 @@ type codexLive struct {
 	limit           float64
 	limitResets     int64
 	limitReached    string
+	limits          []*RateWindow // primary / secondary 全部保留（支持 0% 与双窗口）
 }
 
 type codexCall struct{ id, name, desc string }
@@ -211,8 +224,9 @@ func readCodexLive(path string) codexLive {
 func parseCodexLive(lines [][]byte, truncated bool) codexLive {
 	live := codexLive{open: truncated}
 	type limit struct {
-		Used   float64 `json:"used_percent"`
-		Resets int64   `json:"resets_at"`
+		Used          *float64 `json:"used_percent"`
+		Resets        int64    `json:"resets_at"`
+		WindowMinutes int      `json:"window_minutes"`
 	}
 	for _, line := range lines {
 		if len(line) == 0 {
@@ -301,14 +315,19 @@ func parseCodexLive(lines [][]byte, truncated bool) codexLive {
 					live.ctxUsed, live.ctxMax = p.Info.Last.Input, p.Info.Window
 				}
 				if rl := p.RateLimits; rl != nil {
-					live.limitReached, live.limit = "", 0
+					live.limitReached, live.limit, live.limitResets, live.limits = "", 0, 0, nil
 					if rl.Reached != nil {
 						live.limitReached = *rl.Reached
 					}
-					// 两档限额（比如 5 小时和 7 天）报用得多的那档
+					// 两档限额（比如 5 小时和 7 天）全部记下，同时把用得多的那档留在 live.limit（兼容旧逻辑）
 					for _, x := range []*limit{rl.Primary, rl.Secondary} {
-						if x != nil && (x == rl.Primary || x.Used > live.limit) {
-							live.limit, live.limitResets = x.Used, x.Resets*1000
+						if x == nil || x.Used == nil {
+							continue
+						}
+						rw := &RateWindow{Pct: *x.Used, ResetsAt: x.Resets * 1000, WindowMinutes: x.WindowMinutes}
+						live.limits = append(live.limits, rw)
+						if len(live.limits) == 1 || rw.Pct > live.limit {
+							live.limit, live.limitResets = rw.Pct, rw.ResetsAt
 						}
 					}
 				}
@@ -587,11 +606,32 @@ func (s *Server) probeCodexFile(f codexFile, pid int, t *TmuxSession) agentProbe
 		Model: live.model, Effort: live.effort, Mode: live.mode, SettingsAt: live.settingsAt}
 	h := p.Health
 	h.Model = strings.TrimSpace(live.model + " " + live.effort)
-	if live.ctxMax > 0 {
-		h.Context = max(live.ctxUsed*100/live.ctxMax, 1)
+	if live.ctxMax > 0 && live.ctxUsed > 0 {
+		h.Context = max(int(math.Round(float64(live.ctxUsed)*100/float64(live.ctxMax))), 1)
 	}
-	if live.limit > 0 {
-		h.Limit, h.Resets = max(int(live.limit), 1), live.limitResets
+	now := time.Now().UnixMilli()
+	allExpired := len(live.limits) > 0
+	var maxPct float64
+	var maxResets int64
+	for _, w := range live.limits {
+		cp := *w
+		if cp.ResetsAt > 0 && cp.ResetsAt <= now {
+			cp.Pct, cp.ResetsAt = 0, 0 // 已经过了重置时间，当 0%
+		} else {
+			allExpired = false
+		}
+		h.Limits = append(h.Limits, &cp)
+		if cp.Pct > maxPct {
+			maxPct, maxResets = cp.Pct, cp.ResetsAt
+		}
+	}
+	if len(h.Limits) > 1 {
+		slices.SortStableFunc(h.Limits, func(a, b *RateWindow) int {
+			return cmp.Compare(a.WindowMinutes, b.WindowMinutes)
+		})
+	}
+	if maxPct > 0 {
+		h.Limit, h.Resets = max(int(math.Round(maxPct)), 1), maxResets
 	}
 	switch {
 	case live.open:
@@ -609,7 +649,7 @@ func (s *Server) probeCodexFile(f codexFile, pid int, t *TmuxSession) agentProbe
 		p.Status = "idle"
 		p.Detail = oneLine(live.lastMsg, 180)
 	}
-	if live.limitReached != "" {
+	if live.limitReached != "" && !allExpired {
 		h.note("error", "账号限额用完了（"+live.limitReached+"）")
 	} else if h.Limit >= limitWarnAt {
 		h.note("warn", fmt.Sprintf("账号限额已经用了 %d%%", h.Limit))

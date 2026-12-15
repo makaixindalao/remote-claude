@@ -86,7 +86,7 @@ func TestAgentCommand(t *testing.T) {
 	if err := json.Unmarshal([]byte(raw), &settings); err != nil {
 		t.Fatalf("--settings 不是合法 JSON: %v\n%s", err, raw)
 	}
-	for _, e := range []string{"UserPromptSubmit", "PreToolUse", "PermissionRequest", "Notification", "PostToolUse", "Stop", "StopFailure", "SessionEnd"} {
+	for _, e := range []string{"UserPromptSubmit", "PreToolUse", "PermissionRequest", "Notification", "PostToolUse", "PreCompact", "PostCompact", "Stop", "StopFailure", "SessionEnd"} {
 		h := settings.Hooks[e]
 		if len(h) != 1 || len(h[0].Hooks) != 1 {
 			t.Fatalf("%s: %+v", e, h)
@@ -218,6 +218,23 @@ func TestStatusTransitions(t *testing.T) {
 	ev("SessionEnd", hookInput{Reason: "prompt_input_exit"})
 	if st.m["cc-p-1234"] != nil {
 		t.Fatal("退出了还留着")
+	}
+
+	// PreCompact / PostCompact：自动压缩（运行中）完成后回到 thinking；手动 /compact（空闲时）完成后回到 idle
+	ev("UserPromptSubmit", hookInput{Prompt: "压缩测试"})
+	if a = ev("PreCompact", hookInput{Trigger: "auto"}); a.Status != "running" || a.Activity != "compacting" {
+		t.Fatalf("自动压缩开始: %+v", a)
+	}
+	if a = ev("PostCompact", hookInput{}); a.Status != "running" || a.Activity != "thinking" {
+		t.Fatalf("自动压缩结束应继续 thinking: %+v", a)
+	}
+	ev("Stop", hookInput{})
+	st.watch("cc-p-1234", true) // idle
+	if a = ev("PreCompact", hookInput{Trigger: "manual"}); a.Status != "running" || a.Activity != "compacting" {
+		t.Fatalf("手动压缩开始: %+v", a)
+	}
+	if a = ev("PostCompact", hookInput{}); a.Status != "idle" || a.Activity != "" {
+		t.Fatalf("手动压缩结束应回到 idle: %+v", a)
 	}
 
 	// 落盘，重开还在

@@ -155,6 +155,8 @@ func TestPageLead(t *testing.T) {
 		"[Request interrupted by user]": false,
 		"<system-reminder>x</system-reminder>\n<task-notification>y</task-notification>": false,
 		"<local-command-stdout>ok</local-command-stdout>":                                false,
+		"<ide_opened_file>foo.go</ide_opened_file>":                                      false,
+		`<system-reminder type="auto">note</system-reminder>`:                            false,
 		"  ": false,
 	}
 	for s, want := range cases {

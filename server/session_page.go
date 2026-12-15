@@ -128,9 +128,9 @@ func saysSomething(e Entry) bool {
 	return false
 }
 
-var openTagRe = regexp.MustCompile(`<([a-z-]+)>`)
+var openTagRe = regexp.MustCompile(`<([a-zA-Z][a-zA-Z0-9_-]*)(?:\s[^>]*)?>`)
 
-// onlyTags：整条都是 <标签>…</标签>（可能好几段连着），标签外面没有别的字
+// onlyTags：整条都是 <标签>…</标签>（可能带属性、下划线，好几段连着），标签外面没有别的字
 func onlyTags(t string) bool {
 	var out strings.Builder
 	found := false

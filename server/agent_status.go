@@ -47,6 +47,12 @@ type agentState struct {
 	ModelAt    int64  `json:"modelAt,omitempty"`    // Model 是什么时候定的（毫秒）：和会话文件里 /model 的回显比谁新
 	EffortAt   int64  `json:"effortAt,omitempty"`   // 同上，Effort 的
 	Window     int    `json:"window,omitempty"`     // 上下文窗口多大（状态栏 JSON 的 context_window_size）；0 = 不知道
+	// 状态栏 JSON 的 context_window.current_usage / used_percentage：实时上下文用量（刚压缩完也能立刻更新，不落盘）
+	CtxUsed int      `json:"-"`
+	CtxPct  *float64 `json:"-"`
+	CtxAt   int64    `json:"-"`
+	// PreCompact 之前的状态（手动 /compact 时 PostCompact 恢复回去；自动压缩中则继续 thinking）
+	beforeCompact string
 	// ultracode：on / off，起的时候定的、网页上切的；空 = 没定过（扫出来的 claude），只看会话文件。
 	// 和会话文件里的回显、ultra_effort_enter/exit 比谁新（chat.go infoLocked）
 	Ultracode   string `json:"ultracode,omitempty"`
@@ -77,6 +83,7 @@ type hookInput struct {
 	ErrorDetails json.RawMessage `json:"error_details"`
 	Source       string          `json:"source"`
 	Reason       string          `json:"reason"`
+	Trigger      string          `json:"trigger"`  // PreCompact：manual / auto
 	AgentID      string          `json:"agent_id"` // 子代理里触发的 hook 才有
 	// PermissionRequest：「总是允许」会写下的规则（PermissionUpdate 数组，见 permission_label.go）
 	Suggestions json.RawMessage `json:"permission_suggestions"`
@@ -164,15 +171,41 @@ func (st *statusStore) event(name, agent string, in hookInput) {
 			a.Model, a.ModelAt = in.Model, time.Now().UnixMilli()
 		}
 		if in.Source == "clear" {
-			a.Title, a.Name, a.Detail, a.Pending, a.Activity = "", "", "", "", ""
+			a.Title, a.Name, a.Detail, a.Pending, a.Activity, a.beforeCompact = "", "", "", "", "", ""
+			a.CtxUsed, a.CtxPct, a.CtxAt = 0, nil, 0
 			st.setLocked(a, "idle")
 		}
 	case "UserPromptSubmit":
-		a.Pending, a.Detail, a.Activity = "", "", "thinking"
+		a.Pending, a.Detail, a.Activity, a.beforeCompact = "", "", "thinking", ""
 		if a.Title == "" {
 			a.Title = oneLine(strings.TrimSpace(stripAttachments(unwrapPasted(in.Prompt))), 80)
 		}
 		st.setLocked(a, "running")
+	case "PreCompact":
+		// 手动 /compact（或空闲时触发的压缩）：记下之前的状态，PostCompact 时恢复，避免压缩完了卡在 running
+		if prev != "running" {
+			a.beforeCompact = prev
+		} else if in.Trigger == "manual" {
+			a.beforeCompact = "idle"
+		}
+		a.Activity = "compacting"
+		if prev != "waiting" {
+			st.setLocked(a, "running")
+		}
+	case "PostCompact":
+		// 压缩完立刻清掉压缩前的状态栏上下文快照（时间推进到此刻，避免旧值再顶回来）
+		a.CtxUsed, a.CtxPct, a.CtxAt = 0, nil, time.Now().UnixMilli()
+		if a.beforeCompact != "" {
+			back := a.beforeCompact
+			a.beforeCompact = ""
+			if back == "done" {
+				back = "idle"
+			}
+			a.Activity = ""
+			st.setLocked(a, back)
+		} else if a.Activity == "compacting" {
+			a.Activity = "thinking"
+		}
 	case "PreToolUse":
 		if !mustAsk[in.ToolName] {
 			// 普通工具：只记在跑什么。并行调用里另一个还在等批准时别盖掉 waiting
@@ -210,7 +243,7 @@ func (st *statusStore) event(name, agent string, in hookInput) {
 			st.setLocked(a, "running")
 		}
 	case "Stop":
-		a.Pending, a.Activity = "", ""
+		a.Pending, a.Activity, a.beforeCompact = "", "", ""
 		a.Detail = oneLine(in.LastMessage, 180)
 		if in.background {
 			st.setLocked(a, "background")
@@ -221,7 +254,7 @@ func (st *statusStore) event(name, agent string, in hookInput) {
 			notice = &Notice{Kind: "done", Title: who + " 做完了"}
 		}
 	case "StopFailure":
-		a.Pending, a.Activity = "", ""
+		a.Pending, a.Activity, a.beforeCompact = "", "", ""
 		a.Detail = oneLine(in.note+" "+jsonText(in.Error)+" "+jsonText(in.ErrorDetails), 180)
 		st.setLocked(a, "error")
 		if !watched && !in.retrying {
@@ -252,9 +285,18 @@ func (st *statusStore) event(name, agent string, in hookInput) {
 // 这两个工具一定要人来答（其余工具要不要批准看权限模式）
 var mustAsk = map[string]bool{"AskUserQuestion": true, "ExitPlanMode": true}
 
-// statusLine：状态栏报上来的模型和 effort（见 hooks.go statusLineTap）。变了才记时间 ——
+type statusLineUpdate struct {
+	HasModel bool
+	Model    string
+	Effort   string
+	Window   int
+	CtxUsed  int      // < 0 表示未上报 current_usage
+	CtxPct   *float64 // nil 表示未上报 used_percentage
+}
+
+// statusLine：状态栏报上来的模型、effort 和实时上下文（见 hooks.go statusLineTap）。变了才记时间 ——
 // 页面上按时间和会话文件里的 /model、/effort 回显比谁新（chat.go chatInfo）。effort 是空的 = 这个模型不支持 effort
-func (st *statusStore) statusLine(name, model, effort string, window int) {
+func (st *statusStore) statusLine(name string, u statusLineUpdate) {
 	st.mu.Lock()
 	a := st.m[name]
 	if a == nil {
@@ -262,26 +304,49 @@ func (st *statusStore) statusLine(name, model, effort string, window int) {
 		return
 	}
 	now := time.Now().UnixMilli()
-	changed := false
-	if model != "" && model != a.Model {
-		a.Model, a.ModelAt, changed = model, now, true
+	modelChanged := false
+	ctxChanged := false
+	if u.HasModel {
+		if u.Model != "" && u.Model != a.Model {
+			a.Model, a.ModelAt, modelChanged = u.Model, now, true
+		}
+		if u.Effort != a.Effort {
+			a.Effort, a.EffortAt, modelChanged = u.Effort, now, true
+		}
 	}
-	if effort != a.Effort {
-		a.Effort, a.EffortAt, changed = effort, now, true
+	if u.Window > 0 && u.Window != a.Window {
+		a.Window, modelChanged = u.Window, true
 	}
-	if window > 0 && window != a.Window {
-		a.Window, changed = window, true
+	if u.CtxUsed >= 0 {
+		if u.CtxUsed != a.CtxUsed {
+			a.CtxUsed, ctxChanged = u.CtxUsed, true
+		}
+		if u.CtxPct != nil {
+			pct := *u.CtxPct
+			if a.CtxPct == nil || *a.CtxPct != pct {
+				a.CtxPct, ctxChanged = &pct, true
+			}
+		} else if a.CtxPct != nil {
+			a.CtxPct, ctxChanged = nil, true
+		}
+		a.CtxAt = now
+	} else if u.CtxPct != nil {
+		pct := *u.CtxPct
+		if a.CtxPct == nil || *a.CtxPct != pct {
+			a.CtxPct, ctxChanged = &pct, true
+		}
+		a.CtxAt = now
 	}
-	if changed {
+	if modelChanged {
 		st.saveLocked()
 	}
 	fn, used := st.onChange, st.onModel
-	model, effort = a.Model, a.Effort
+	model, effort := a.Model, a.Effort
 	st.mu.Unlock()
-	if changed && fn != nil {
+	if (modelChanged || ctxChanged) && fn != nil {
 		fn(name)
 	}
-	if changed && used != nil && strings.HasPrefix(model, "claude-") {
+	if modelChanged && used != nil && strings.HasPrefix(model, "claude-") {
 		used(model, effort)
 	}
 }
