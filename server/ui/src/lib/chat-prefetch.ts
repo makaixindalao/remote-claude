@@ -18,7 +18,7 @@ const SKEW = 10_000 // 状态变化的时间是服务器的钟，缓存的时间
 const TIMEOUT = 20_000
 const GAP = 200 // 两次之间歇一下，别一口气把节点的连接占满
 
-type Snapshot = { chat: ChatInfo; catalog?: Catalog; entries?: Entry[]; start?: number; more?: boolean; lead?: Lead | null; agents?: Subagent[]; context?: ContextUsage }
+type Snapshot = { chat: ChatInfo; catalog?: Catalog; entries?: Entry[]; start?: number; more?: boolean; lead?: Lead | null; agents?: Subagent[]; context?: ContextUsage | null }
 
 const key = (host: string, id: string) => `${host}\n${id}`
 const queue = new Map<string, ChatSource>()
@@ -61,7 +61,7 @@ async function pump() {
         more: !!snap.more,
         lead: snap.lead ?? undefined,
         agents: snap.agents ?? [],
-        context: snap.context ?? cached?.context,
+        context: snap.context !== undefined ? (snap.context ?? undefined) : cached?.context,
       })
       saveChat(s.name, c, host)
       preloadTools(host, s.name, c.entries)

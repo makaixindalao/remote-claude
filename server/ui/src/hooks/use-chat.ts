@@ -58,14 +58,14 @@ type Msg =
       agents?: Subagent[]
       queue?: QueuedMsg[]
       stderr: string[]
-      context?: ContextUsage
+      context?: ContextUsage | null
     }
   | { type: 'older'; before: number; page: Page }
   | { type: 'activity'; activity: string }
   | { type: 'agents'; agents: Subagent[] }
   | { type: 'queue'; queue: QueuedMsg[] }
   | { type: 'suggestion'; text: string }
-  | { type: 'context'; context: ContextUsage }
+  | { type: 'context'; context: ContextUsage | null }
   | { type: 'catalog'; catalog: Catalog }
   | { type: 'entry'; entry: Entry }
   | { type: 'delta'; text: string }
@@ -114,7 +114,7 @@ function reducer(s: State, m: Msg): State {
         stderr: m.stderr ?? [],
         live: '',
         suggestion: m.suggestion ?? '',
-        context: m.context ?? s.context,
+        context: m.context !== undefined ? (m.context ?? undefined) : s.context,
         baseline: (m.start ?? 0) + (m.entries ?? []).length,
         conn: 'open',
         rewound: s.rewound,
@@ -133,7 +133,7 @@ function reducer(s: State, m: Msg): State {
     case 'suggestion':
       return { ...s, suggestion: m.text }
     case 'context':
-      return { ...s, context: m.context }
+      return { ...s, context: m.context ?? undefined }
     case 'catalog':
       return { ...s, catalog: m.catalog }
     case 'entry': {
@@ -237,7 +237,13 @@ export function useChat(id: string) {
         ws.send(JSON.stringify({ type: 'ping' }))
       }
       ws.onmessage = (e) => {
-        const msg = JSON.parse(e.data)
+        let msg: any
+        try {
+          msg = JSON.parse(e.data)
+        } catch {
+          return
+        }
+        if (!msg || typeof msg !== 'object') return
         if (msg.type === 'pong') {
           pingable = true
           clearTimeout(probing)
@@ -304,21 +310,23 @@ export function useChat(id: string) {
     }
   }, [id, gen])
 
-  // 连着的时候，内容变了就（隔一秒）存一份，下次打开先用它。切走的时候还没存的那点变化当场存掉：
-  // 一直在跑的对话每秒都有新东西，等不到那一秒的空档
-  const dirty = useRef<State | null>(null)
+  // 连着的时候，需要落盘的字段变了才（隔一秒）存一份，流式 delta / 建议字 / 临时队列不触发重复写 IndexedDB。
+  // 切走的时候还没存的那点变化当场存掉
+  const dirty = useRef<CachedChat | null>(null)
+  const { conn, info, catalog, entries, start, more, lead, agents, context } = state
   useEffect(() => {
-    if (state.conn !== 'open' || !state.info) return
-    dirty.current = state
+    if (conn !== 'open' || !info) return
+    const snap = cacheOf({ info, catalog, entries, start, more, lead, agents, context })
+    dirty.current = snap
     const t = setTimeout(() => {
       dirty.current = null
-      saveChat(id, cacheOf(state))
+      saveChat(id, snap)
     }, 1000)
     return () => clearTimeout(t)
-  }, [id, state])
+  }, [id, conn, info, catalog, entries, start, more, lead, agents, context])
   useEffect(
     () => () => {
-      if (dirty.current) saveChat(id, cacheOf(dirty.current))
+      if (dirty.current) saveChat(id, dirty.current)
       dirty.current = null
     },
     [id],
@@ -330,10 +338,10 @@ export function useChat(id: string) {
   }, [id])
   const tools = useMemo(() => chatTools(id), [id])
 
-  // 底部状态栏（App 里常驻）按路由里的对话 ID 取这两项
+  // 底部状态栏（App 里常驻）按路由里的对话 ID 取实时状态
   useEffect(() => {
-    publishChat(id, { context: state.context, activity: state.info?.activity })
-  }, [id, state.context, state.info?.activity])
+    publishChat(id, { context: state.context, activity: state.info?.activity, agent: state.info?.agent, agents: state.agents, skew: state.skew })
+  }, [id, state.context, state.info?.activity, state.info?.agent, state.agents, state.skew])
 
   const send = useCallback((msg: object) => {
     const ws = wsRef.current

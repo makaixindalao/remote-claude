@@ -14,7 +14,12 @@ export const Markdown = memo(function Markdown({ text, className }: { text: stri
 
   useEffect(() => {
     const root = ref.current
-    if (root) enhance(root)
+    if (!root) return
+    let alive = true
+    void enhance(root, () => alive)
+    return () => {
+      alive = false
+    }
   }, [html])
 
   return (
@@ -52,12 +57,14 @@ export function onMarkdownKeyDown(e: KeyboardEvent<HTMLElement>) {
 }
 
 // 代码块上色、mermaid 画成图。root 里的东西得是 lib/md.ts 的 codeBlock 那种结构；文件面板里渲染的 Markdown 也调这个
-export async function enhance(root: HTMLElement) {
+export async function enhance(root: HTMLElement, isAlive?: () => boolean) {
   renderDiagrams(root)
   const codes = root.querySelectorAll<HTMLElement>('.code-block code[class*="language-"]:not([data-hl])')
   if (!codes.length) return
   const hljs = await loadHljs()
+  if (isAlive && !isAlive()) return
   codes.forEach((el) => {
+    if (!el.isConnected) return
     const lang = /language-([\w+#.-]+)/.exec(el.className)?.[1]
     el.dataset.hl = '1'
     if (!lang || !hljs.getLanguage(lang) || (el.textContent?.length ?? 0) > 200_000) return

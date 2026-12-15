@@ -44,12 +44,14 @@ type Subagent struct {
 	Step        string `json:"step,omitempty"`      // 最近一次调用的工具：「Bash · go test ./...」，或者最近说的一句话
 	UpdatedAt   int64  `json:"updatedAt,omitempty"` // 它的文件最后一次写入
 
-	done bool
+	done      bool
+	stoppedBy string // 被哪个 TaskStop tool_use 停掉的：若那次 TaskStop 返回 is_error，恢复成还在跑
 }
 
 const agentStale = 15 * time.Minute
 
 var (
+	notifBlockRe  = regexp.MustCompile(`(?s)<task-notification>(.*?)</task-notification>`)
 	notifTaskRe   = regexp.MustCompile(`<task-id>([^<]+)</task-id>`)
 	notifToolRe   = regexp.MustCompile(`<tool-use-id>([^<]+)</tool-use-id>`)
 	notifStatusRe = regexp.MustCompile(`<status>([^<]+)</status>`)
@@ -109,6 +111,7 @@ func noteRecord(agents map[string]*Subagent, r *agentRecord, shellsOnly bool) {
 		Name      string          `json:"name"`
 		Input     json.RawMessage `json:"input"`
 		ToolUseID string          `json:"tool_use_id"`
+		IsError   bool            `json:"is_error"`
 		Text      string          `json:"text"`
 	}
 	if json.Unmarshal(r.Message.Content, &text) != nil {
@@ -159,8 +162,8 @@ func noteRecord(agents map[string]*Subagent, r *agentRecord, shellsOnly bool) {
 				}
 				_ = json.Unmarshal(b.Input, &in)
 				for _, a := range agents {
-					if in.TaskID != "" && (a.AgentID == in.TaskID || a.ToolUseID == in.TaskID) {
-						a.done = true
+					if in.TaskID != "" && (a.AgentID == in.TaskID || a.ToolUseID == in.TaskID) && !a.done {
+						a.done, a.stoppedBy = true, b.ID
 					}
 				}
 			}
@@ -186,6 +189,17 @@ func noteRecord(agents map[string]*Subagent, r *agentRecord, shellsOnly bool) {
 					resumeAgent(agents, res.Resumed, stampedAt("", r.Timestamp).t)
 				}
 				continue
+			}
+			// TaskStop 被拒绝或执行出错：把刚才标成结束的那个任务恢复成还在跑
+			if b.ToolUseID != "" {
+				for _, sa := range agents {
+					if sa.stoppedBy == b.ToolUseID {
+						sa.stoppedBy = ""
+						if b.IsError {
+							sa.done = false
+						}
+					}
+				}
 			}
 			a := agents[b.ToolUseID]
 			if a == nil {
@@ -215,27 +229,40 @@ func noteRecord(agents map[string]*Subagent, r *agentRecord, shellsOnly bool) {
 	}
 }
 
-// noteTaskDone：<task-notification> 报了做完（或失败、被停）的，标成结束
+// noteTaskDone：<task-notification> 报了做完（或失败、被停）的，标成结束。
+// 一条消息里可能拼着多段 <task-notification>（比如一段 completed、一段 running / monitor 事件），逐段各自按本段状态处理
 func noteTaskDone(agents map[string]*Subagent, text string) {
 	if !strings.Contains(text, "<task-notification>") {
 		return
 	}
-	// 一条通知里可能报好几个（「6 background agents …」），状态是同一个。
-	// 监视中途报事件的通知没有 status，那不算完；到点了的那句 [Monitor expired …] 才算
-	st := notifStatusRe.FindStringSubmatch(text)
-	if (st == nil || st[1] == "running") && !strings.Contains(text, "<event>[Monitor expired") {
-		return
+	var blocks []string
+	for _, m := range notifBlockRe.FindAllStringSubmatch(text, -1) {
+		blocks = append(blocks, m[1])
+	}
+	if len(blocks) == 0 {
+		// 没闭合的退化成整段处理
+		blocks = []string{text}
 	}
 	ids := map[string]bool{}
-	for _, m := range notifTaskRe.FindAllStringSubmatch(text, -1) {
-		ids[m[1]] = true
+	for _, blk := range blocks {
+		// 监视中途报事件的通知没有 status，那不算完；到点了的那句 [Monitor expired …] 才算
+		st := notifStatusRe.FindStringSubmatch(blk)
+		if (st == nil || st[1] == "running") && !strings.Contains(blk, "<event>[Monitor expired") {
+			continue
+		}
+		for _, m := range notifTaskRe.FindAllStringSubmatch(blk, -1) {
+			ids[m[1]] = true
+		}
+		for _, m := range notifToolRe.FindAllStringSubmatch(blk, -1) {
+			ids[m[1]] = true
+		}
 	}
-	for _, m := range notifToolRe.FindAllStringSubmatch(text, -1) {
-		ids[m[1]] = true
+	if len(ids) == 0 {
+		return
 	}
 	for _, a := range agents {
 		if ids[a.ToolUseID] || (a.AgentID != "" && ids[a.AgentID]) {
-			a.done = true
+			a.done, a.stoppedBy = true, ""
 		}
 	}
 }

@@ -44,10 +44,13 @@ func TestParseCodexLive(t *testing.T) {
 	if act, doing := l.doing(); !l.open || act != "tool:sleep 12 echo \"hi\"" || doing != "运行 sleep 12 echo \"hi\"" {
 		t.Fatalf("%q %q %+v", act, doing, l)
 	}
-	// 没跑完，接着等它：还是说在跑那条命令；限额报用得多的那档
+	// 没跑完，接着等它：还是说在跑那条命令；限额同时保留两档（5h / 7d），live.limit 报用得多的那档
 	l = parseCodexLive(jsonLines(head+call+wait), false)
 	if _, doing := l.doing(); doing != "运行 sleep 12 echo \"hi\"" || l.ctxUsed != 232560 || l.ctxMax != 258400 || l.limit != 93.5 || l.limitResets != 1791700000000 {
 		t.Fatalf("%q %+v", doing, l)
+	}
+	if len(l.limits) != 2 || l.limits[0].WindowMinutes != 300 || l.limits[0].Pct != 8 || l.limits[1].WindowMinutes != 10080 || l.limits[1].Pct != 93.5 {
+		t.Fatalf("双档限额: %+v", l.limits)
 	}
 	// 做完了
 	l = parseCodexLive(jsonLines(head+call+wait+done), false)
@@ -92,6 +95,28 @@ func TestParseCodexLive(t *testing.T) {
 	}
 	if k := codexErrorKind([]byte(`{"http_connection_failed":{"http_status_code":502}}`)); k != "http_connection_failed" {
 		t.Fatal(k)
+	}
+}
+
+// Codex 双档限额（含 0%）、过期自动归零与上下文四舍五入
+func TestProbeCodexLimitsAndExpiry(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "rollout.jsonl")
+	future5h := time.Now().Add(2 * time.Hour).Unix()
+	past7d := time.Now().Add(-time.Hour).Unix()
+	// primary 0% 没过期，secondary 96% 已过期；ctx 199/1000 = 19.9% → 四舍五入 20%
+	doc := `{"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":199},"model_context_window":1000},"rate_limits":{"primary":{"used_percent":0.0,"window_minutes":300,"resets_at":` + itoa(future5h) + `},"secondary":{"used_percent":96.0,"window_minutes":10080,"resets_at":` + itoa(past7d) + `},"rate_limit_reached_type":null}}}` + "\n"
+	must(t, os.WriteFile(path, []byte(doc), 0o600))
+	s := &Server{cfg: &Config{CodexDir: dir}}
+	p := s.probeCodexFile(codexFile{id: "s1", path: path, cwd: dir}, 1, &TmuxSession{Name: "cx-test"})
+	if p.Health.Context != 20 {
+		t.Fatalf("上下文四舍五入: %+v", p.Health)
+	}
+	if len(p.Health.Limits) != 2 || p.Health.Limits[0].Pct != 0 || p.Health.Limits[0].ResetsAt != future5h*1000 || p.Health.Limits[1].Pct != 0 || p.Health.Limits[1].ResetsAt != 0 {
+		t.Fatalf("双档限额与过期归零: %+v", p.Health.Limits)
+	}
+	if p.Health.Limit != 0 || p.Health.Level != "ok" {
+		t.Fatalf("过期的高占用不应触发告警: %+v", p.Health)
 	}
 }
 

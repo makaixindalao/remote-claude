@@ -154,6 +154,47 @@ func TestStatusLineLimitsStale(t *testing.T) {
 	if pct() != 4 {
 		t.Fatalf("旧窗口的陈快照: %v", pct())
 	}
+	// 同窗口内 resetsAt 有 ±1~30 秒抖动：不能把空闲会话的低值当成新窗口覆盖高值
+	report("85", next)
+	report("32", next+3) // 只漂移了 3 秒，还是同一个窗口，低值是陈快照
+	if pct() != 85 {
+		t.Fatalf("resetsAt 轻微抖动不该把陈快照当新窗口: %v", pct())
+	}
+	report("32", next-3)
+	if pct() != 85 {
+		t.Fatalf("resetsAt 负向轻微抖动不该覆盖: %v", pct())
+	}
+}
+
+// newerLimits 按窗口分别合并，不会因为 5h 刚确认过就把另一来源更新的 7d 盖掉
+func TestNewerLimitsPerWindow(t *testing.T) {
+	now := time.Now().UnixMilli()
+	r5 := now + int64(3*time.Hour/time.Millisecond)
+	r7 := now + int64(4*24*time.Hour/time.Millisecond)
+	r7New := now + int64(11*24*time.Hour/time.Millisecond)
+	// a 来自 statusLine（UpdatedAt 更新，因为刚确认了 5h，但 7d 停在旧值 40%）
+	a := limits{
+		FiveHour:  &limitWindow{Pct: 22, ResetsAt: r5},
+		SevenDay:  &limitWindow{Pct: 40, ResetsAt: r7},
+		UpdatedAt: now,
+	}
+	// b 来自 reclaude usage.json（UpdatedAt 略早，但 7d 是同窗口更高的 68% 且带 opus 细分）
+	b := limits{
+		FiveHour:     &limitWindow{Pct: 18, ResetsAt: r5},
+		SevenDay:     &limitWindow{Pct: 68, ResetsAt: r7 + 2000},
+		SevenDayOpus: &limitWindow{Pct: 51, ResetsAt: r7},
+		UpdatedAt:    now - 5000,
+	}
+	got := newerLimits(a, b)
+	if got.FiveHour.Pct != 22 || got.SevenDay.Pct != 68 || got.SevenDayOpus == nil || got.SevenDayOpus.Pct != 51 {
+		t.Fatalf("按窗口合并同窗口高值: %+v", got)
+	}
+	// b 的 7d 已经进入新窗口（resetsAt 延后一周，pct 归低），即使 UpdatedAt 更旧也应采用新窗口
+	b.SevenDay = &limitWindow{Pct: 3, ResetsAt: r7New}
+	got = newerLimits(a, b)
+	if got.SevenDay.Pct != 3 || got.SevenDay.ResetsAt != r7New {
+		t.Fatalf("按窗口合并新窗口: %+v", got.SevenDay)
+	}
 }
 
 // 开着 reclaude 时额度按绑定（组织）分开记：切到额度刚重置的新组织以后，还开着的老对话报的旧组织 100%

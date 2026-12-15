@@ -38,11 +38,11 @@ export const modeColor: Record<string, string> = {
 
 // 工具按类型上色：只给图标和卡片左边线，正文保持中性
 export function toolColor(name: string) {
-  if (/^(Bash|BashOutput|KillShell)$/.test(name)) return 'var(--rc-tool-bash)'
+  if (/^(Bash|BashOutput|KillShell|Monitor)$/.test(name)) return 'var(--rc-tool-bash)'
   if (/^(Edit|MultiEdit|Write|NotebookEdit|Patch)$/.test(name)) return 'var(--rc-tool-edit)'
-  if (/^(Read|Grep|Glob|LS)$/.test(name)) return 'var(--rc-tool-read)'
+  if (/^(Read|Grep|Glob|LS|LSP)$/.test(name)) return 'var(--rc-tool-read)'
   if (/^Web(Fetch|Search)$/.test(name)) return 'var(--rc-tool-web)'
-  if (/^(Task|Agent)$/.test(name)) return 'var(--rc-tool-agent)'
-  if (name === 'Skill' || name.startsWith('mcp__')) return 'var(--rc-tool-mcp)'
+  if (/^(Task|Agent|TaskOutput|TaskStop|SendMessage)$/.test(name)) return 'var(--rc-tool-agent)'
+  if (name === 'Skill' || name === 'ToolSearch' || name.startsWith('mcp__')) return 'var(--rc-tool-mcp)'
   return 'var(--muted-foreground)'
 }

@@ -23,7 +23,7 @@ import { AsleepMark, chatStatus } from '@/components/asleep-mark'
 import { StreamText } from '@/components/stream-text'
 import { AgentsPanel } from '@/components/subagents'
 import { SidePanel, useSidePanelOpen } from '@/components/side-panel'
-import { Transcript } from '@/components/transcript'
+import { Transcript, saysSomething } from '@/components/transcript'
 import { ViewMenuItems, ViewToggles } from '@/components/view-toggles'
 import { useChat } from '@/hooks/use-chat'
 import { useLoadOlder } from '@/hooks/use-load-older'
@@ -45,7 +45,7 @@ import { cn } from '@/lib/utils'
 // 网页对话：tmux 里的 claude / codex（见 ../../chat.go、../../chat_codex.go）。id 就是 tmux 会话名，右上角「终端」切到同一个 TUI
 export function ChatView({ id }: { id: string }) {
   const chat = useChat(id)
-  const { refresh, closeChat, renameSession } = useData()
+  const { refreshTmux, closeChat, renameSession } = useData()
   // 分着栏（lib/panes.ts）的时候这一页只是其中一栏：跳转跳自己这一栏，挂在整个页面上的按键只在自己是当前栏时管
   const pane = usePane()
   const navigate = pane.navigate
@@ -57,13 +57,31 @@ export function ChatView({ id }: { id: string }) {
   const view = useView()
   const panelOpen = useSidePanelOpen(!!info)
   const scrollRef = useRef<HTMLDivElement>(null)
+  const agentsPanelRef = useRef<HTMLElement>(null)
   const stick = useRef(true)
   const [atBottom, setAtBottom] = useState(true)
 
-  // 侧栏的状态点每 10 秒才轮询一次，本页知道得更早，状态一变就让它刷新
+  // 侧栏的状态点每 10 秒才轮询一次，本页知道得更早，状态一变只刷 tmux 和机器状态（不用重拉 5 个接口）
   useEffect(() => {
-    if (info) refresh()
-  }, [info?.status, info?.title, refresh])
+    if (conn === 'open' && info) refreshTmux()
+  }, [conn, info?.status, info?.title, refreshTmux])
+
+  // 点底部状态栏的「后台 N」：滚到后台任务面板
+  useEffect(() => {
+    const onJump = (e: Event) => {
+      if ((e as CustomEvent<string>).detail !== id) return
+      agentsPanelRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    }
+    window.addEventListener('rcweb:jump-tasks', onJump)
+    return () => window.removeEventListener('rcweb:jump-tasks', onJump)
+  }, [id])
+
+  const runningTaskIds = useMemo(() => {
+    if (!chat.agents.length) return undefined
+    const s = new Set<string>()
+    for (const a of chat.agents) if (a.toolUseId) s.add(a.toolUseId)
+    return s.size ? s : undefined
+  }, [chat.agents])
 
   // 页面开着、人看得见，「已完成」就算读过了
   const status = info?.status
@@ -415,13 +433,14 @@ export function ChatView({ id }: { id: string }) {
                         tools={chat.tools}
                         cwd={info?.cwd}
                         live={running}
+                        runningTasks={runningTaskIds}
                         animateFrom={chat.baseline}
                         thinkingOpen={view.thinking}
                         toolMode={view.tools}
                       />
                     </PinContext.Provider>
                   </RewindContext.Provider>
-                  <AgentsPanel agents={chat.agents} cwd={info?.cwd} agent={agent} />
+                  <AgentsPanel ref={agentsPanelRef} agents={chat.agents} cwd={info?.cwd} agent={agent} skew={chat.skew} />
                 </SubagentSource.Provider>
                 {live && (
                   <div className="animate-in text-sm leading-relaxed whitespace-pre-wrap duration-300 fade-in">
@@ -429,7 +448,9 @@ export function ChatView({ id }: { id: string }) {
                     <span className="ml-0.5 inline-block h-4 w-1.5 animate-pulse rounded-[1px] bg-primary align-text-bottom" />
                   </div>
                 )}
-                {running && pending.length === 0 && !inTerminal && !dialog && <Activity activity={activityOf(info?.activity, entries)} since={turnStart(entries)} color={agentColor[agent]} />}
+                {running && pending.length === 0 && !inTerminal && !dialog && (
+                  <Activity activity={activityOf(info?.activity, entries)} since={turnStart(entries)} skew={chat.skew} color={agentColor[agent]} />
+                )}
                 <QueuedMessages items={chat.queue} onSendNow={agent === 'claude' && !orcaChat && running ? chat.sendNow : undefined} />
                 {result?.ok && !running && (
                   <p className="text-xs text-muted-foreground">
@@ -580,7 +601,7 @@ function activityOf(activity: string | undefined, entries: Entry[]) {
 
 // Claude Code 那一行：逐帧的星（按在干嘛换动作）+ 扫光的「思考中… / 正在回复… / 正在运行 Bash…」
 // 扫光是灰字上扫过一道陶土色的光（claude.ai 的思路），和星踩同一个节拍
-function Activity({ activity, since, color }: { activity: string; since?: number; color: string }) {
+function Activity({ activity, since, skew = 0, color }: { activity: string; since?: number; skew?: number; color: string }) {
   const compacting = activity === 'compacting'
   const label = activity.startsWith('tool:')
     ? `正在运行 ${activity.slice(5)}`
@@ -591,10 +612,15 @@ function Activity({ activity, since, color }: { activity: string; since?: number
         : '思考中'
   const [now, setNow] = useState(() => Date.now())
   useEffect(() => {
-    const t = setInterval(() => setNow(Date.now()), 1000)
-    return () => clearInterval(t)
+    const tick = () => document.visibilityState === 'visible' && setNow(Date.now())
+    const t = setInterval(tick, 1000)
+    document.addEventListener('visibilitychange', tick)
+    return () => {
+      clearInterval(t)
+      document.removeEventListener('visibilitychange', tick)
+    }
   }, [])
-  const secs = since ? Math.max(0, Math.floor((now - since) / 1000)) : undefined
+  const secs = since ? Math.max(0, Math.floor((now + skew - since) / 1000)) : undefined
   const beat = useBeat()
   return (
     <div className="flex animate-in items-center gap-2 py-1 text-sm duration-300 fade-in">
@@ -610,11 +636,11 @@ function Activity({ activity, since, color }: { activity: string; since?: number
   )
 }
 
-// 这一轮从哪条用户消息开始：往回找最近一条带文字的用户消息（工具结果也是 user，不算）
+// 这一轮从哪条用户消息开始：往回找最近一条真正说的话（过滤掉 <system-reminder>、<local-command-stdout>、<task-notification>）
 function turnStart(entries: Entry[]) {
   for (let i = entries.length - 1; i >= 0; i--) {
     const e = entries[i]
-    if (e.role === 'user' && !e.mid && e.ts && e.blocks.some((b) => b.t === 'text')) return Date.parse(e.ts) || undefined
+    if (e.role === 'user' && !e.mid && e.ts && saysSomething(e)) return Date.parse(e.ts) || undefined
   }
 }
 

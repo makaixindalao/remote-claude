@@ -1147,11 +1147,11 @@ func TestStatusLineTap(t *testing.T) {
 		}
 		return strings.TrimSpace(string(out))
 	}
-	if out := run(`{"model":{"id":"claude-opus-5-5[1m]","display_name":"Opus 5.5 (1M context)"},"effort":{"level":"xhigh"},"context_window":{"context_window_size":1000000}}`); out != "USER-SL" {
+	if out := run(`{"model":{"id":"claude-opus-5-5[1m]","display_name":"Opus 5.5 (1M context)"},"effort":{"level":"xhigh"},"context_window":{"context_window_size":1000000,"used_percentage":12.5,"current_usage":{"input_tokens":1000,"cache_creation_input_tokens":4000,"cache_read_input_tokens":120000}}}`); out != "USER-SL" {
 		t.Fatalf("用户的状态栏输出: %q", out)
 	}
 	a, _ := s.status.get("cc-sl")
-	if a.Model != "claude-opus-5-5[1m]" || a.Effort != "xhigh" || a.EffortAt == 0 || a.Window != 1_000_000 {
+	if a.Model != "claude-opus-5-5[1m]" || a.Effort != "xhigh" || a.EffortAt == 0 || a.Window != 1_000_000 || a.CtxUsed != 125_000 || a.CtxPct == nil || *a.CtxPct != 12.5 {
 		t.Fatalf("没记上: %+v", a)
 	}
 	at := a.ModelAt
@@ -1218,6 +1218,20 @@ func TestContextWindow(t *testing.T) {
 	}
 	if h.contextLocked(&room{}, agentState{}, ChatInfo{}) != nil {
 		t.Fatal("还没有用量就不报")
+	}
+	// 压缩摘要写入后清掉压缩前高占用；状态栏若有更新的实时上下文则立刻显示
+	compactPath := filepath.Join(t.TempDir(), "c.jsonl")
+	os.WriteFile(compactPath, []byte(
+		line("claude-opus-5-5", 180_000)+
+			`{"type":"user","isCompactSummary":true,"timestamp":"2026-09-27T07:05:00Z","message":{"role":"user","content":"summary"}}`+"\n",
+	), 0o600)
+	cr := &room{}
+	cr.syncLocked(compactPath)
+	if cr.usage != nil {
+		t.Fatalf("压缩摘要后应清掉压缩前 usage: %+v", cr.usage)
+	}
+	if u := h.contextLocked(cr, agentState{Agent: agentClaude, Window: 200_000, CtxUsed: 16_000, CtxAt: cr.usageAt + 1000}, ChatInfo{ResolvedModel: "claude-opus-5-5"}); u == nil || u.TotalTokens != 16_000 || u.MaxTokens != 200_000 {
+		t.Fatalf("压缩后应采用状态栏更新的上下文: %+v", u)
 	}
 }
 

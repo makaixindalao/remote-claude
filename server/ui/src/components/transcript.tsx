@@ -41,30 +41,80 @@ type RowBody =
   | { kind: 'changes'; key: string; files: TurnChange[]; partial?: boolean }
   | { kind: 'gap'; key: string } // 单独带来的那句话（Transcript 的 lead）和后面接着的之间：中间还有没加载的
 
-// 用户消息里有不少 CLI 自己包的标签（斜杠命令、! 命令、本地命令输出、系统提醒），分别处理
-function userRow(key: string, text: string): RowBody | null {
-  const t = text.trim()
-  if (t.startsWith('[Request interrupted by user')) return { kind: 'note', key, text: '已中断' }
-  const cmd = t.match(/<command-name>([\s\S]*?)<\/command-name>/)
-  if (cmd) {
-    const args = t.match(/<command-args>([\s\S]*?)<\/command-args>/)?.[1]?.trim()
-    return { kind: 'command', key, text: [cmd[1].trim(), args].filter(Boolean).join(' ') }
+// 注入在用户消息前后的系统包装标签（混在普通文字里也要剥掉，避免在气泡里露出原始 XML）
+const INJECTED_TAG_RE = /<(system-reminder|ide_opened_file|ide_selection|local-command-caveat|user-prompt-submit-hook)(?:\s[^>]*)?>[\s\S]*?<\/\1>/gi
+const ANY_TAG_RE = /<([a-zA-Z][a-zA-Z0-9_-]*)(?:\s[^>]*)?>([\s\S]*?)<\/\1>/g
+// 这些根目录路径看着像斜杠命令，不能误判成 /command
+const UNIX_PATH_RE = /^\/(?:tmp|etc|usr|var|opt|dev|bin|sbin|proc|sys|home|Users|Applications|Library|Volumes)\b/
+
+// 把 Claude 注入的 <task-notification> 整理成一行简洁的状态提示（与 agy 的 note 行对齐）
+function formatTaskNotifications(blocks: string[]): string {
+  const items: string[] = []
+  for (const body of blocks) {
+    const status = body.match(/<status>([^<]+)<\/status>/i)?.[1]?.trim().toLowerCase()
+    const summary = body.match(/<summary>([\s\S]*?)<\/summary>/i)?.[1]?.trim()
+    const event = body.match(/<event>([\s\S]*?)<\/event>/i)?.[1]?.trim()
+    const taskId = body.match(/<task-id>([^<]+)<\/task-id>/i)?.[1]?.trim()
+    if (event?.includes('[Monitor expired')) {
+      const label = summary?.replace(/^Monitor event:\s*/i, '').replace(/^"(.*)"$/, '$1')
+      items.push(label ? `监视已到期：${label}` : '监视已到期')
+      continue
+    }
+    if (event && !status) {
+      const label = summary?.replace(/^Monitor event:\s*/i, '').replace(/^"(.*)"$/, '$1')
+      const brief = event.split('\n')[0].trim().slice(0, 80)
+      items.push(`监视事件${label ? `（${label}）` : ''}${brief ? `：${brief}` : ''}`)
+      continue
+    }
+    if (status === 'running') continue
+    const prefix =
+      status === 'completed'
+        ? '后台任务已完成'
+        : status === 'failed' || status === 'error'
+          ? '后台任务失败'
+          : status === 'killed' || status === 'stopped' || status === 'canceled' || status === 'cancelled'
+            ? '后台任务已停止'
+            : '后台任务通知'
+    const detail = (summary || taskId || '').replace(/\s+/g, ' ').slice(0, 120)
+    items.push(detail ? `${prefix}：${detail}` : prefix)
   }
-  // 网页里直接打的斜杠命令（/model sonnet、/compact …）也显示成命令
-  if (/^\/[\w:.-]+(\s[^\n]*)?$/.test(t)) return { kind: 'command', key, text: t }
-  // 整条都是标签：可能只有一段，也可能好几段连着（task-notification 后面跟一段 system-reminder）
-  const tags = [...t.matchAll(/<([a-z-]+)>([\s\S]*?)<\/\1>/g)]
-  if (tags.length && !t.replace(/<([a-z-]+)>[\s\S]*?<\/\1>/g, '').trim()) {
+  return items.join(' · ')
+}
+
+// 用户消息里有不少 CLI 自己包的标签（斜杠命令、! 命令、本地命令输出、系统提醒、后台任务通知），分别处理
+export function userRow(key: string, text: string): RowBody | null {
+  const t = text.trim()
+  if (!t) return null
+  if (t.startsWith('[Request interrupted by user')) return { kind: 'note', key, text: '已中断' }
+  // 整条都是标签（支持下划线和属性）：可能只有一段，也可能好几段连着（如 command-message + command-name、task-notification + system-reminder）
+  const tags = [...t.matchAll(ANY_TAG_RE)]
+  if (tags.length && !t.replace(ANY_TAG_RE, '').trim()) {
+    const cmd = tags.find((m) => m[1] === 'command-name')
+    if (cmd) {
+      const args = tags.find((m) => m[1] === 'command-args')?.[2]?.trim()
+      return { kind: 'command', key, text: [cmd[2].trim(), args].filter(Boolean).join(' ') }
+    }
     const bash = tags.find((m) => m[1] === 'bash-input')
     if (bash) return { kind: 'command', key, text: `! ${bash[2].trim()}` }
     const out = tags
-      .filter((m) => /stdout|stderr/.test(m[1]))
+      .filter((m) => /stdout|stderr/i.test(m[1]))
       .map((m) => m[2].trim())
       .filter(Boolean)
       .join('\n')
-    return out ? { kind: 'output', key, text: out } : null // system-reminder、local-command-caveat、task-notification 之类
+    if (out) return { kind: 'output', key, text: out }
+    const notifs = tags.filter((m) => m[1] === 'task-notification').map((m) => m[2])
+    if (notifs.length) {
+      const note = formatTaskNotifications(notifs)
+      return note ? { kind: 'note', key, text: note } : null
+    }
+    return null // system-reminder、local-command-caveat、ide_opened_file 之类
   }
-  return { kind: 'user', key, text }
+  // 普通消息前后偶尔粘着 IDE / system-reminder 注入标签：剥掉后再展示
+  const clean = t.replace(INJECTED_TAG_RE, '').trim()
+  if (!clean) return null
+  // 网页里直接打的斜杠命令（/model sonnet、/compact …）也显示成命令，但排除 /tmp、/etc 等路径
+  if (/^\/[a-zA-Z][\w:.-]*(?:\s[^\n]*)?$/.test(clean) && !UNIX_PATH_RE.test(clean)) return { kind: 'command', key, text: clean }
+  return { kind: 'user', key, text: clean === t ? text : clean }
 }
 
 // saysSomething：这条会画成你说的话（气泡、斜杠命令），开一段、吸顶。服务端挑 Page.lead 用的是同一套（../../session_page.go）
@@ -163,8 +213,8 @@ function withChanges(rows: Row[], results: Map<string, Block>, partialFirst: boo
     turn = []
   }
   for (const r of rows) {
-    // 插进这一轮中间的话不算新的一轮，这一轮的改动还是一张卡片
-    if (r.kind === 'user' && !r.mid) {
+    // 插进这一轮中间的话不算新的一轮，这一轮的改动还是一张卡片；新提问或斜杠命令结束上一轮
+    if ((r.kind === 'user' && !r.mid) || r.kind === 'command') {
       flush()
       first = false
     }
@@ -195,12 +245,14 @@ function groupTools(rows: Row[]): (Row | Group)[] {
 
 const KINDS: [string[], (n: number) => string][] = [
   [['Bash', 'BashOutput', 'KillShell'], (n) => `运行了 ${n} 个命令`],
-  [['Read'], (n) => `读了 ${n} 个文件`],
-  [['Edit', 'MultiEdit', 'Write', 'NotebookEdit'], (n) => `改了 ${n} 个文件`],
-  [['Grep', 'Glob'], (n) => `搜索了 ${n} 次`],
+  [['Monitor'], (n) => `启动了 ${n} 个监视`],
+  [['Read', 'LS'], (n) => `读了 ${n} 个文件`],
+  [['Edit', 'MultiEdit', 'Write', 'NotebookEdit', 'Patch'], (n) => `改了 ${n} 个文件`],
+  [['Grep', 'Glob', 'LSP'], (n) => `搜索了 ${n} 次`],
   [['WebFetch', 'WebSearch'], (n) => `查了 ${n} 次网页`],
   [['Task', 'Agent'], (n) => `派了 ${n} 个子代理`],
-  [['TodoWrite'], () => '更新了待办'],
+  [['TaskOutput', 'TaskStop', 'SendMessage'], (n) => `操作了 ${n} 次子任务`],
+  [['TodoWrite', 'TaskCreate', 'TaskUpdate', 'TaskList', 'TaskGet'], () => '更新了待办'],
   [['Skill'], (n) => `用了 ${n} 个技能`],
 ]
 
@@ -227,15 +279,18 @@ const ToolGroup = memo(function ToolGroup({
   results,
   cwd,
   live,
+  runningTasks,
   defaultOpen,
 }: {
   tools: ToolRow[]
   results: Map<string, Block>
   cwd?: string
   live?: boolean
+  runningTasks?: Set<string>
   defaultOpen?: boolean
 }) {
-  const running = live ? tools.find((t) => !results.has(t.block.id ?? '')) : undefined
+  const isBg = (id?: string) => !!id && !!runningTasks?.has(id)
+  const running = tools.find((t) => (!!live && !results.has(t.block.id ?? '')) || isBg(t.block.id))
   const errors = tools.filter((t) => results.get(t.block.id ?? '')?.isError).length
   // 这一组的图标按工具类型上色（lib/palette.ts）：在跑的那个换成星，那一行字扫过同色的光
   const lead = (running ?? tools[tools.length - 1]).block.name ?? ''
@@ -267,6 +322,7 @@ const ToolGroup = memo(function ToolGroup({
             result={results.get(t.block.id ?? '')}
             cwd={cwd}
             live={live && !results.has(t.block.id ?? '')}
+            bgRunning={isBg(t.block.id)}
           />
         ))}
       </CollapsibleContent>
@@ -318,6 +374,7 @@ export const Transcript = memo(function Transcript({
   tools,
   cwd,
   live,
+  runningTasks,
   animateFrom,
   thinkingOpen = false,
   toolMode = 'merged',
@@ -331,6 +388,7 @@ export const Transcript = memo(function Transcript({
   tools?: ToolDetails // 精简过的工具卡片从这里取全文
   cwd?: string
   live?: boolean
+  runningTasks?: Set<string> // 仍在后台运行的 toolUseId 集合（子代理 / 后台命令 / 监视）
   animateFrom?: number
   thinkingOpen?: boolean // 右上角「思考」开关
   toolMode?: ToolMode // 右上角「工具调用」三档
@@ -370,7 +428,7 @@ export const Transcript = memo(function Transcript({
             <div key={r.key} className={said(r) ? 'group/msg contents' : cn(enter(r), replies.has(r.key) && 'group/msg')}>
               {'tools' in r ? (
                 // key 跟着档位变：切换开关时每一组回到统一状态（单独点开、收起过的也复原）
-                <ToolGroup key={toolMode} tools={r.tools} results={results} cwd={cwd} live={live} defaultOpen={toolMode === 'compact'} />
+                <ToolGroup key={toolMode} tools={r.tools} results={results} cwd={cwd} live={live} runningTasks={runningTasks} defaultOpen={toolMode === 'compact'} />
               ) : r.kind === 'gap' ? (
                 gap
               ) : r.kind === 'changes' ? (
@@ -393,6 +451,7 @@ export const Transcript = memo(function Transcript({
                   result={results.get(r.block.id ?? '')}
                   cwd={cwd}
                   live={live && !results.has(r.block.id ?? '')}
+                  bgRunning={!!r.block.id && !!runningTasks?.has(r.block.id)}
                 />
               ) : (
                 <RowView row={r} thinkingOpen={thinkingOpen} enter={said(r) ? enter(r) : undefined} copy={pinned && (said(r) || replies.has(r.key))} />
@@ -513,17 +572,20 @@ const ToolCard = memo(function ToolCard({
   result,
   cwd,
   live,
+  bgRunning,
   mode,
 }: {
   block: Block
   result?: Block
   cwd?: string
   live?: boolean
+  bgRunning?: boolean
   mode: ToolMode
 }) {
   const name = block.name ?? '工具'
   // 组里的卡片（合并、半开）先收着，只看一行摘要；出错的也收着，行尾一个红叉就够了，要看报错再点开
   const [open, setOpen] = useState(mode !== 'merged')
+  const stillLive = !!live || !!bgRunning
   return (
     <Collapsible open={open} onOpenChange={setOpen} className="rounded-lg border bg-card">
       <CollapsibleTrigger className="flex w-full min-w-0 items-center gap-2.5 px-3.5 py-2.5 text-left text-xs">
@@ -532,7 +594,12 @@ const ToolCard = memo(function ToolCard({
         </span>
         <span className="shrink-0 font-medium">{name}</span>
         <span className="min-w-0 flex-1 truncate font-mono text-muted-foreground">{toolSummary(name, block.input, cwd)}</span>
-        {result ? (
+        {bgRunning ? (
+          <span className="inline-flex shrink-0 items-center gap-1 text-[11px] text-(--rc-running)">
+            <Loader2Icon className="size-3 animate-spin" />
+            后台
+          </span>
+        ) : result ? (
           result.isError ? (
             <XIcon className="size-3.5 shrink-0 text-destructive" />
           ) : (
@@ -547,7 +614,7 @@ const ToolCard = memo(function ToolCard({
       </CollapsibleTrigger>
       <CollapsibleContent className="space-y-2.5 border-t px-3.5 py-3">
         <ToolBody name={name} block={block} result={result} full={mode === 'expanded'} />
-        {(name === 'Agent' || name === 'Task') && block.id && <AgentLogToggle toolUseId={block.id} cwd={cwd} live={live && !result} />}
+        {(name === 'Agent' || name === 'Task') && block.id && <AgentLogToggle toolUseId={block.id} cwd={cwd} live={stillLive} />}
       </CollapsibleContent>
     </Collapsible>
   )

@@ -13,6 +13,7 @@ import { useData } from '@/hooks/use-data'
 import { api, type GatewayResult, type KV, type Machine, type ReclaudeBind, type ReclaudeInfo, type ReclaudeOrg } from '@/lib/api'
 import { HOST, hostPath } from '@/lib/host'
 import { href, hrefOn } from '@/lib/route'
+import { refreshLimits } from '@/lib/status'
 import { cn } from '@/lib/utils'
 
 // 设置页的 reclaude 一页：开关（起 claude 的地方换成 reclaude）、状态、组织（reclaude org）、网关（reclaude config gateway）。
@@ -124,6 +125,15 @@ function usageText(usage?: string) {
   return `${m[1]} 天用量 ${m[2] === 'now reset' ? '已重置' : m[2]}`
 }
 
+function usageTone(usage?: string) {
+  const m = usage?.match(/(\d+(?:\.\d+)?)%/)
+  if (!m) return ''
+  const pct = Number(m[1])
+  if (pct >= 80) return 'text-destructive'
+  if (pct >= 50) return 'text-amber-600 dark:text-amber-400'
+  return ''
+}
+
 function MachineCard({ m }: { m: Machine }) {
   const info = useLoad<ReclaudeInfo>(m.online ? '/api/reclaude' : null, m.host)
   const installed = m.online && !!info.data?.installed
@@ -165,7 +175,9 @@ function MachineCard({ m }: { m: Machine }) {
             <span className="min-w-0 truncate">
               {org.name}
               {org.type && <span className="text-muted-foreground"> · {org.type}</span>}
-              {usageText(org.usage) && <span className="text-muted-foreground"> · {usageText(org.usage)}</span>}
+              {usageText(org.usage) && (
+                <span className={cn('text-muted-foreground', usageTone(org.usage))}> · {usageText(org.usage)}</span>
+              )}
             </span>
           ) : orgs.error ? (
             <span className="min-w-0 truncate text-destructive">列不出来，多半还没登录</span>
@@ -472,6 +484,7 @@ function Orgs({ orgs, here, onChanged }: { orgs: ReclaudeOrg[]; here: string; on
     try {
       const r = await api<{ output: string }>('/api/reclaude/org', { method: 'POST', body: { id: o.id } })
       toast.success(r.output || `已切换到「${o.name}」`, { description: `${here} 上之后新起的 reclaude 用这个组织的账号和额度` })
+      refreshLimits()
       onChanged()
     } catch (e) {
       toast.error((e as Error).message)
@@ -546,7 +559,7 @@ function Orgs({ orgs, here, onChanged }: { orgs: ReclaudeOrg[]; here: string; on
               <div className="truncate text-xs text-muted-foreground">
                 <span className="font-mono">{o.id}</span>
                 {o.email && ` · ${o.email === 'no account assigned' ? '还没分配账号' : o.email}`}
-                {usageText(o.usage) && ` · ${usageText(o.usage)}`}
+                {usageText(o.usage) && <span className={usageTone(o.usage)}> · {usageText(o.usage)}</span>}
               </div>
             </div>
             {o.current ? (

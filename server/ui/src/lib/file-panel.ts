@@ -22,10 +22,20 @@ let seq = 0
 const subs = new Set<() => void>()
 const emit = () => subs.forEach((f) => f())
 
-// 「a/b.go:42」「a/b.go:42-50」都认，跳到起始行
+// 「a/b.go:42」「a/b.go:42-50」「a/b.go#L42-L50」「file:///a/b.go#L42」都认，跳到起始行
 export function openFile(ref: string) {
-  const m = /^(.*?)(?::(\d+)(?:-\d+)?)?$/.exec(ref.trim())
-  panels.set(paneFocus(), { kind: 'file', path: m?.[1] || ref, line: m?.[2] ? Number(m[2]) : undefined })
+  let s = ref.trim()
+  if (/^file:\/\//i.test(s)) {
+    s = s.replace(/^file:\/\/(?:localhost)?/i, '')
+    try {
+      s = decodeURIComponent(s)
+    } catch {
+      /* 保留原串 */
+    }
+  }
+  const m = /^(.*?)(?::(\d+)(?:-\d+)?|#L?(\d+)(?:-L?\d+)?)?$/i.exec(s)
+  const lineStr = m?.[2] ?? m?.[3]
+  panels.set(paneFocus(), { kind: 'file', path: m?.[1] || s, line: lineStr ? Number(lineStr) : undefined })
   emit()
 }
 
