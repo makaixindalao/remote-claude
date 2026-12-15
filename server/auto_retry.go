@@ -78,8 +78,13 @@ func codexPlan(kind, msg string) (retryPlan, bool) {
 	if p, ok := codexPlans[kind]; ok {
 		return p, true
 	}
-	if kind == "" && strings.Contains(msg, "Selected model is at capacity") {
-		return codexPlans["server_overloaded"], true
+	if kind == "" {
+		if strings.Contains(msg, "Selected model is at capacity") {
+			return codexPlans["server_overloaded"], true
+		}
+		if strings.Contains(strings.ToLower(msg), "network issue connecting to the server") {
+			return codexPlans["response_stream_connection_failed"], true
+		}
 	}
 	return retryPlan{}, false
 }
@@ -91,7 +96,7 @@ var (
 	agyCapacityRe   = regexp.MustCompile(`(?i)no capacity available|capacity[_ ]exhausted|overloaded|high demand|high traffic|temporarily (unavailable|disabled)|congest`)
 	agyHopelessRe   = regexp.MustCompile(`(?i)quota|usage limit|rate limit|content safety|safety filter|NOT_FOUND|PERMISSION_DENIED|UNAUTHENTICATED|INVALID_ARGUMENT|FAILED_PRECONDITION|\b(code|HTTP) 4\d\d\b|log ?in|credential|auth`)
 	agyServerRe     = regexp.MustCompile(`(?i)\bUNAVAILABLE\b|\bINTERNAL\b|DEADLINE_EXCEEDED|\b(code|HTTP) 5\d\d\b|server error|bad gateway`)
-	agyConnLostRe   = regexp.MustCompile(`(?i)stream reading error|unexpected EOF|request failed|transport error|connection (reset|refused|closed)|broken pipe|timed? ?out|http2|\bEOF\b|API error \(attempt`)
+	agyConnLostRe   = regexp.MustCompile(`(?i)stream reading error|unexpected EOF|request failed|transport error|network (issue|error)|connection (lost|dropped|reset|refused|closed)|broken pipe|timed? ?out|context deadline exceeded|http2|\bEOF\b|API error \(attempt`)
 	agyPlanOverload = codexRetryPlan("模型满载", "模型满载")
 	agyPlanServer   = codexRetryPlan("服务端出错", "服务端出错")
 	agyPlanLost     = codexRetryPlan("连接断了", "连接中断")
@@ -400,6 +405,13 @@ func (h *chatHub) retrySend(name, text string, current func() bool) error {
 			return errRetryMoot
 		}
 		time.Sleep(200 * time.Millisecond)
+	}
+	if !current() {
+		return errRetryMoot
+	}
+	if t, ok := h.s.orca.chat(name); ok {
+		_, err := h.s.orca.chatSend(t, text)
+		return err
 	}
 	styled, plain, err := h.s.captureStyled(name)
 	if err != nil {

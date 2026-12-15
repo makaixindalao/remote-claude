@@ -197,6 +197,26 @@ func TestNewerLimitsPerWindow(t *testing.T) {
 	}
 }
 
+// extra_usage 解析与 /api/limits 返回服务端当前时间 now（供前端对表）
+func TestExtraUsageAndServerNow(t *testing.T) {
+	home := t.TempDir()
+	doc := `{"cachedUsageUtilization":{"fetchedAtMs":1790216424573,"utilization":{
+		"five_hour":{"utilization":12,"resets_at":null},
+		"extra_usage":{"is_enabled":true,"utilization":35.5,"used_credits":1775,"monthly_limit":5000}}}}`
+	must(t, os.WriteFile(filepath.Join(home, ".claude.json"), []byte(doc), 0o600))
+	s := &Server{cfg: &Config{ClaudeDir: filepath.Join(home, ".claude")}}
+	rec := httptest.NewRecorder()
+	s.handleLimits(rec, httptest.NewRequest("GET", "/api/limits", nil))
+	var v limits
+	must(t, json.Unmarshal(rec.Body.Bytes(), &v))
+	if v.Now <= 0 {
+		t.Fatalf("应返回服务端当前时间 now: %+v", v)
+	}
+	if v.Extra == nil || !v.Extra.Enabled || v.Extra.Pct == nil || *v.Extra.Pct != 35.5 || v.Extra.UsedCredits == nil || *v.Extra.UsedCredits != 1775 {
+		t.Fatalf("extra_usage 解析不对: %+v", v.Extra)
+	}
+}
+
 // 开着 reclaude 时额度按绑定（组织）分开记：切到额度刚重置的新组织以后，还开着的老对话报的旧组织 100%
 // 不能顶掉新组织的数，新组织窗口重置得比旧组织早也不能被当成陈快照（2026-12-11 macs 换组织后 7d 一直显示 99%）
 func TestLimitsPerBinding(t *testing.T) {

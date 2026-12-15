@@ -99,7 +99,7 @@ export function ChatView({ id }: { id: string }) {
   useLayoutEffect(() => {
     const el = scrollRef.current
     if (el && stick.current) el.scrollTop = el.scrollHeight
-  }, [entries, live, pending, result, info?.status, info?.retry?.attempt, info?.retry?.at])
+  }, [entries, live, pending, chat.queue, result, info?.status, info?.retry?.attempt, info?.retry?.at])
 
   // 代码高亮、图片、mermaid 这些是渲染完才撑高的，上面那个跟不到：内容区一变高就再贴一次底
   const contentRef = useRef<HTMLDivElement>(null)
@@ -421,8 +421,8 @@ export function ChatView({ id }: { id: string }) {
                     <p className="mt-1">发条消息开始吧</p>
                   </div>
                 )}
-                {/* 子代理自己的过程：claude 记在 subagents/agent-*.jsonl，agy 的各是一个会话库（../../agy_agents.go） */}
-                <SubagentSource.Provider value={agent === 'claude' || agent === 'agy' ? `/api/chats/${encodeURIComponent(id)}/agent?` : undefined}>
+                {/* 子代理自己的过程：claude 记在 subagents/agent-*.jsonl，agy 各是会话库，codex 各是 rollout */}
+                <SubagentSource.Provider value={agent === 'claude' || agent === 'agy' || agent === 'codex' ? `/api/chats/${encodeURIComponent(id)}/agent?` : undefined}>
                   <RewindContext.Provider value={rewindCtx}>
                     <PinContext.Provider value={pins}>
                       <Transcript

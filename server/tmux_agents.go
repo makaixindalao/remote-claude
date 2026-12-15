@@ -582,6 +582,18 @@ func codexChoice(pane string) string {
 	return ""
 }
 
+// codexPaneRunning：rollout 还没落盘 task_started 之前，Codex 终端底部的提示行已经写着「esc to interrupt」
+func codexPaneRunning(pane string) bool {
+	lines := paneLines(pane)
+	start := max(0, len(lines)-6)
+	for _, l := range lines[start:] {
+		if strings.Contains(l, "esc to interrupt") {
+			return true
+		}
+	}
+	return false
+}
+
 // probeCodex：tmux 会话 t 里那个 codex（进程 pid）现在的样子。prev 是上一遍记的（没有就是零值）。
 // 认不到会话文件（还没说过话）也算认出来了：没有会话 ID，闲着
 func (s *Server) probeCodex(pid int, t *TmuxSession, prev agentState, claimed map[string]bool) agentProbe {
@@ -646,6 +658,13 @@ func (s *Server) probeCodexFile(f codexFile, pid int, t *TmuxSession) agentProbe
 		p.Status = "error"
 		p.Detail = oneLine(cmp.Or(live.errMsg, "上一轮中断了："+live.abort), 180)
 	default:
+		if t != nil && t.Name != "" {
+			if pane, err := s.capturePane(t.Name); err == nil && codexPaneRunning(pane) {
+				p.Status = "busy"
+				p.Activity, p.Doing = "thinking", "思考中"
+				break
+			}
+		}
 		p.Status = "idle"
 		p.Detail = oneLine(live.lastMsg, 180)
 	}

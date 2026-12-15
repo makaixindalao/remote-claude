@@ -372,6 +372,8 @@ func TestAgyPlan(t *testing.T) {
 		{"INTERNAL (code 500): Internal error encountered.", "服务端出错"},
 		{"API error (attempt 3): stream reading error: unexpected EOF", "连接断了"},
 		{"API error (attempt 3): request failed: Post \"https://x\": EOF", "连接断了"},
+		{"There was a network issue connecting to the server, please try again.", "连接断了"},
+		{"stream reading error: stream idle timeout (5m0s): context deadline exceeded", "连接断了"},
 		{"RESOURCE_EXHAUSTED (code 429): No capacity available for model gemini-4-neon on the server", "模型满载"},
 		{"The model API is currently overloaded and may experience intermittent errors.", "模型满载"},
 		{"RESOURCE_EXHAUSTED (code 429): Individual quota reached. Please upgrade.", ""},

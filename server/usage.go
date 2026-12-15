@@ -32,16 +32,39 @@ type limitWindow struct {
 	ResetsAt int64   `json:"resetsAt"` // unix 毫秒，0 = 不知道
 }
 
+type ExtraUsage struct {
+	Enabled      bool     `json:"enabled"`
+	Pct          *float64 `json:"pct,omitempty"`
+	UsedCredits  *float64 `json:"usedCredits,omitempty"`
+	MonthlyLimit *float64 `json:"monthlyLimit,omitempty"`
+}
+
 type limits struct {
 	FiveHour       *limitWindow `json:"fiveHour,omitempty"`
 	SevenDay       *limitWindow `json:"sevenDay,omitempty"`
 	SevenDayOpus   *limitWindow `json:"sevenDayOpus,omitempty"`
 	SevenDaySonnet *limitWindow `json:"sevenDaySonnet,omitempty"`
-	UpdatedAt      int64        `json:"updatedAt"` // unix 毫秒
+	Extra          *ExtraUsage  `json:"extra,omitempty"`
+	UpdatedAt      int64        `json:"updatedAt"`     // unix 毫秒
+	Now            int64        `json:"now,omitempty"` // 服务端当前时间（毫秒），供前端校准倒计时与陈旧时长
 }
 
 // resetsAt 在这个抖动范围内视为同一个窗口（不同会话/接口的重置时间戳偶有 1~2 秒误差，避免把旧快照误当成新窗口）
 const resetJitterMs = 60_000
+
+type rawExtraUsage struct {
+	Enabled      bool     `json:"is_enabled"`
+	Utilization  *float64 `json:"utilization"`
+	UsedCredits  *float64 `json:"used_credits"`
+	MonthlyLimit *float64 `json:"monthly_limit"`
+}
+
+func (e *rawExtraUsage) extra() *ExtraUsage {
+	if e == nil || !e.Enabled {
+		return nil
+	}
+	return &ExtraUsage{Enabled: true, Pct: e.Utilization, UsedCredits: e.UsedCredits, MonthlyLimit: e.MonthlyLimit}
+}
 
 // usageWindow：Claude 用量接口里一个窗口的样子（~/.claude.json 的缓存、reclaude 的 usage.json 都是它）
 type usageWindow struct {
@@ -98,10 +121,11 @@ func (s *Server) claudeJSONLimits() limits {
 			Cached *struct {
 				FetchedAtMs int64 `json:"fetchedAtMs"`
 				Utilization struct {
-					FiveHour       *usageWindow `json:"five_hour"`
-					SevenDay       *usageWindow `json:"seven_day"`
-					SevenDayOpus   *usageWindow `json:"seven_day_opus"`
-					SevenDaySonnet *usageWindow `json:"seven_day_sonnet"`
+					FiveHour       *usageWindow   `json:"five_hour"`
+					SevenDay       *usageWindow   `json:"seven_day"`
+					SevenDayOpus   *usageWindow   `json:"seven_day_opus"`
+					SevenDaySonnet *usageWindow   `json:"seven_day_sonnet"`
+					ExtraUsage     *rawExtraUsage `json:"extra_usage"`
 				} `json:"utilization"`
 			} `json:"cachedUsageUtilization"`
 		}
@@ -114,6 +138,7 @@ func (s *Server) claudeJSONLimits() limits {
 			SevenDay:       u.SevenDay.limit(),
 			SevenDayOpus:   u.SevenDayOpus.limit(),
 			SevenDaySonnet: u.SevenDaySonnet.limit(),
+			Extra:          u.ExtraUsage.extra(),
 			UpdatedAt:      doc.Cached.FetchedAtMs,
 		}
 	})
@@ -129,10 +154,11 @@ func (s *Server) reclaudeUsageLimits() limits {
 		var doc struct {
 			FetchedAtMs int64 `json:"fetched_at_ms"`
 			Usage       *struct {
-				FiveHour       *usageWindow `json:"five_hour"`
-				SevenDay       *usageWindow `json:"seven_day"`
-				SevenDayOpus   *usageWindow `json:"seven_day_opus"`
-				SevenDaySonnet *usageWindow `json:"seven_day_sonnet"`
+				FiveHour       *usageWindow   `json:"five_hour"`
+				SevenDay       *usageWindow   `json:"seven_day"`
+				SevenDayOpus   *usageWindow   `json:"seven_day_opus"`
+				SevenDaySonnet *usageWindow   `json:"seven_day_sonnet"`
+				ExtraUsage     *rawExtraUsage `json:"extra_usage"`
 			} `json:"usage"`
 		}
 		if json.Unmarshal(data, &doc) != nil || doc.Usage == nil {
@@ -143,6 +169,7 @@ func (s *Server) reclaudeUsageLimits() limits {
 			SevenDay:       doc.Usage.SevenDay.limit(),
 			SevenDayOpus:   doc.Usage.SevenDayOpus.limit(),
 			SevenDaySonnet: doc.Usage.SevenDaySonnet.limit(),
+			Extra:          doc.Usage.ExtraUsage.extra(),
 			UpdatedAt:      doc.FetchedAtMs,
 		}
 	})
@@ -315,11 +342,16 @@ func newerLimits(a, b limits) limits {
 		}
 		return wb
 	}
+	extra := a.Extra
+	if !aNewer && b.Extra != nil || extra == nil {
+		extra = b.Extra
+	}
 	return limits{
 		FiveHour:       pick(a.FiveHour, b.FiveHour),
 		SevenDay:       pick(a.SevenDay, b.SevenDay),
 		SevenDayOpus:   pick(a.SevenDayOpus, b.SevenDayOpus),
 		SevenDaySonnet: pick(a.SevenDaySonnet, b.SevenDaySonnet),
+		Extra:          extra,
 		UpdatedAt:      max(a.UpdatedAt, b.UpdatedAt),
 	}
 }
@@ -341,5 +373,6 @@ func (s *Server) handleLimits(w http.ResponseWriter, r *http.Request) {
 	}
 	v.FiveHour, v.SevenDay = fresh(v.FiveHour), fresh(v.SevenDay)
 	v.SevenDayOpus, v.SevenDaySonnet = fresh(v.SevenDayOpus), fresh(v.SevenDaySonnet)
+	v.Now = now
 	writeJSON(w, v)
 }

@@ -4,6 +4,9 @@ import { useData } from '@/hooks/use-data'
 import { AGENTS, type Agent } from '@/lib/agents'
 import { api, type RateWindow, type Subagent } from '@/lib/api'
 import { readLocal, writeLocal } from '@/lib/cache'
+import { agentColor } from '@/lib/palette'
+import { leaves } from '@/lib/pane-tree'
+import { usePanes } from '@/lib/panes'
 import { parseHash, useHash } from '@/lib/route'
 import { jumpToTasks, useChatLive, type ContextUsage } from '@/lib/status'
 import { cn } from '@/lib/utils'
@@ -16,13 +19,15 @@ import { cn } from '@/lib/utils'
 // 开着的是 codex 的对话或终端时，换成 codex 自己的多档限额（5h / 7d）；agy / grok 下不显示 claude 的额度
 
 type Window = { pct: number; resetsAt: number }
-type Limits = { fiveHour?: Window; sevenDay?: Window; sevenDayOpus?: Window; sevenDaySonnet?: Window; updatedAt: number }
+type ExtraUsage = { enabled: boolean; pct?: number; usedCredits?: number; monthlyLimit?: number }
+type Limits = { fiveHour?: Window; sevenDay?: Window; sevenDayOpus?: Window; sevenDaySonnet?: Window; extra?: ExtraUsage; updatedAt: number; now?: number }
 
 const STALE_AFTER = 5 * 60_000
 
 // 上次拿到的先摆着（lib/cache.ts，每台机器各一份）：打开页面、换机器时这一行一开始就在，不会晚一拍才冒出来把页面顶一下
 function useLimits() {
   const [limits, setLimits] = useState(() => readLocal<Limits>('limits'))
+  const [skew, setSkew] = useState(0)
   useEffect(() => {
     let alive = true
     const load = (force = false) =>
@@ -30,6 +35,7 @@ function useLimits() {
       api<Limits>('/api/limits')
         .then((l) => {
           if (!alive) return
+          if (typeof l.now === 'number' && l.now > 0) setSkew(l.now - Date.now())
           setLimits(l)
           writeLocal('limits', l)
         })
@@ -47,7 +53,7 @@ function useLimits() {
       window.removeEventListener('rcweb:limits-refresh', onRefresh)
     }
   }, [])
-  return limits
+  return { limits, skew }
 }
 
 // 每半分钟走一次，倒计时跟着变；切回标签页时立刻对表，在后台时不空转
@@ -165,19 +171,37 @@ function ContextSegment({ ctx, compacting, agent }: { ctx?: ContextUsage; compac
   }
   const total = ctx?.totalTokens
   const max = ctx?.maxTokens
-  const pct = total !== undefined && max ? (total / max) * 100 : ctx?.percentage
+  const pct = total !== undefined && max ? (total / max) * 100 : max ? ctx?.percentage : ctx?.percentage && ctx.percentage > 0 ? ctx.percentage : undefined
+  // 知道 token 用量但不知道该模型窗口上限（如未知的 agy 模型）：直接显示 token 数，不瞎猜百分比
+  if (pct === undefined && total !== undefined && total > 0) {
+    return (
+      <Segment
+        label="上下文"
+        tip={
+          <div className="space-y-0.5">
+            <div>
+              {total.toLocaleString()} tokens（窗口上限未知）{ctx?.model && ` · ${ctx.model}`}
+            </div>
+          </div>
+        }
+      >
+        <span className="tabular-nums text-foreground">{formatTokens(total)}</span>
+      </Segment>
+    )
+  }
   if (pct === undefined) {
-    const emptyTip = agent === 'agy' ? 'Antigravity 暂不上报实时上下文，可在终端运行 /context 查看' : '这个对话回完第一轮后显示'
+    const emptyTip = agent === 'agy' ? '这个对话回完第一轮后显示（也可在终端运行 /context）' : '这个对话回完第一轮后显示'
     return (
       <Segment label="上下文" tip={emptyTip}>
         <span className="text-muted-foreground">—</span>
       </Segment>
     )
   }
-  // 自动压缩的阈值当「快满了」那一档；默认 60% 提醒 / 80% 危险
-  const threshold = ctx?.autoCompactThreshold && max ? (ctx.autoCompactThreshold / max) * 100 : 80
-  const warn = ctx?.autoCompactThreshold && max ? threshold * 0.6 : 60
-  const t = tone(pct, warn, threshold)
+  // 自动压缩的阈值当「快满了」那一档（1M 窗口自动压缩在 ~97%，颜色危险线封顶 85% 及时提醒）
+  const rawThreshold = ctx?.autoCompactThreshold && max ? (ctx.autoCompactThreshold / max) * 100 : 80
+  const danger = Math.min(85, rawThreshold)
+  const warn = ctx?.autoCompactThreshold && max ? Math.min(60, danger * 0.65) : 60
+  const t = tone(pct, warn, danger)
   return (
     <Segment
       label="上下文"
@@ -212,6 +236,7 @@ function LimitSegment({
   full,
   updatedAt,
   extra,
+  extraUsage,
 }: {
   label: string
   w: { pct: number; resetsAt?: number }
@@ -219,6 +244,7 @@ function LimitSegment({
   full: string
   updatedAt?: number
   extra?: { label: string; w: Window }[]
+  extraUsage?: ExtraUsage
 }) {
   const cur = activeWindow(w, now)
   const t = tone(cur.pct)
@@ -244,6 +270,15 @@ function LimitSegment({
               {e.label} {Math.round(e.w.pct)}%
             </div>
           ))}
+          {extraUsage?.enabled && (
+            <div className="text-muted-foreground">
+              超额用量已开启
+              {extraUsage.pct !== undefined ? ` · ${Math.round(extraUsage.pct)}%` : ''}
+              {extraUsage.usedCredits !== undefined && extraUsage.monthlyLimit !== undefined
+                ? `（$${(extraUsage.usedCredits / 100).toFixed(2)} / $${(extraUsage.monthlyLimit / 100).toFixed(0)}）`
+                : ''}
+            </div>
+          )}
           {stale && <div className="text-amber-500">{countdown(age)}前的数据（暂无新上报）</div>}
         </div>
       }
@@ -297,9 +332,12 @@ export function StatusBar() {
   const chatId = route.name === 'chat' ? route.id : undefined
   const termSession = route.name === 'term' ? route.session : undefined
   const live = useChatLive(chatId)
-  const limits = useLimits()
+  const { limits, skew: limitsSkew } = useLimits()
   const now = useMinuteClock()
+  const serverNow = now + (live?.skew ?? limitsSkew)
   const { tmux } = useData()
+  const layout = usePanes()
+  const multiPane = leaves(layout.root).length > 1 && !layout.zoom
 
   const here = chatId ? tmux.find((t) => t.name === chatId) : termSession ? tmux.find((t) => t.name === termSession) : undefined
   const activeAgent: Agent | undefined =
@@ -322,16 +360,27 @@ export function StatusBar() {
     limits?.sevenDaySonnet && { label: 'Sonnet 7d', w: limits.sevenDaySonnet },
   ].filter((x): x is { label: string; w: Window } => !!x)
 
-  // 终端页若扫出上下文百分比（codex / grok）也一并在状态栏显示
+  // 终端页若扫出上下文百分比（codex / grok / agy）也一并在状态栏显示
   const termCtx: ContextUsage | undefined = !chatId && here?.health?.context ? { percentage: here.health.context, model: here.health.model } : undefined
   const showCtx = !!chatId || !!termCtx
   const runningTasks = chatId && live?.agents?.length ? live.agents : undefined
   const hasLimits = !!(five || seven || cxLimits.length)
+  // 分栏时底栏共用一行：标出当前聚焦的是哪个对话 / 终端，免得看岔
+  const paneTitle = multiPane && (chatId || termSession) ? live?.title || here?.title || chatId || termSession : undefined
 
   if (!showCtx && !hasLimits && !runningTasks) return null
 
   return (
     <div data-slot="status-bar" className="flex h-8 shrink-0 items-center gap-3 overflow-x-auto border-t bg-background px-4 font-mono text-2xs [scrollbar-width:none] md:px-5">
+      {paneTitle && (
+        <>
+          <span className="flex max-w-32 shrink-0 items-center gap-1.5 truncate font-sans text-muted-foreground" title={`当前栏：${paneTitle}`}>
+            <span className="size-1.5 shrink-0 rounded-full" style={{ backgroundColor: agentColor[activeAgent ?? 'claude'] }} />
+            <span className="truncate">{paneTitle}</span>
+          </span>
+          <Sep />
+        </>
+      )}
       {showCtx && <ContextSegment ctx={chatId ? live?.context : termCtx} compacting={!!chatId && live?.activity === 'compacting'} agent={activeAgent} />}
       {showCtx && hasLimits && <Sep />}
       {cxLimits.map((w, i) => {
@@ -339,13 +388,28 @@ export function StatusBar() {
         return (
           <Fragment key={w.windowMinutes ?? i}>
             {i > 0 && <Sep />}
-            <LimitSegment label={cxLimits.length > 1 ? `Codex ${meta.short}` : meta.short === '限额' ? 'Codex 限额' : `Codex ${meta.short}`} w={w} now={now} full={meta.full} />
+            <LimitSegment
+              label={cxLimits.length > 1 ? `Codex ${meta.short}` : meta.short === '限额' ? 'Codex 限额' : `Codex ${meta.short}`}
+              w={w}
+              now={serverNow}
+              full={meta.full}
+            />
           </Fragment>
         )
       })}
-      {five && <LimitSegment label="5h" w={five} now={now} full="5 小时窗口" updatedAt={limits?.updatedAt} />}
+      {five && <LimitSegment label="5h" w={five} now={serverNow} full="5 小时窗口" updatedAt={limits?.updatedAt} />}
       {five && seven && <Sep />}
-      {seven && <LimitSegment label="7d" w={seven} now={now} full="7 天窗口" updatedAt={limits?.updatedAt} extra={sevenExtra.length ? sevenExtra : undefined} />}
+      {seven && (
+        <LimitSegment
+          label="7d"
+          w={seven}
+          now={serverNow}
+          full="7 天窗口"
+          updatedAt={limits?.updatedAt}
+          extra={sevenExtra.length ? sevenExtra : undefined}
+          extraUsage={limits?.extra}
+        />
+      )}
       {runningTasks && (
         <>
           {(showCtx || hasLimits) && <Sep />}

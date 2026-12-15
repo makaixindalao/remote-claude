@@ -545,10 +545,55 @@ func readAgentEntries(path string) ([]Entry, error) {
 	return out, err
 }
 
+// writeCodexAgent：Codex 子代理的过程（rollout JSONL），按 tool=<派它的调用 id> 或 agent=<子线程 id>
+func (s *Server) writeCodexAgent(w http.ResponseWriter, r *http.Request, sessionFile, cwd string) {
+	q := r.URL.Query()
+	id := subagentParam(q)
+	if id == "" {
+		if tool := q.Get("tool"); tool != "" {
+			if strings.HasPrefix(tool, "codex:") {
+				id = strings.TrimPrefix(tool, "codex:")
+			} else if f, err := os.Open(sessionFile); err == nil {
+				var cr codexReader
+				_ = eachLine(f, 32<<20, func(line []byte) bool {
+					cr.line(line)
+					return true
+				})
+				_ = f.Close()
+				if sub := cr.subs[tool]; sub != nil && len(sub.agents) > 0 {
+					id = sub.agents[0]
+				}
+			}
+		}
+	}
+	cf, ok := s.codexByID(id)
+	if !ok {
+		writeErr(w, http.StatusNotFound, "找不到这个子代理的记录")
+		return
+	}
+	entries, _, err := readCodexEntries(cf.path, 0)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "读不了这个子代理的记录")
+		return
+	}
+	if q.Get("ids") != "" {
+		tools := findTools(entries, toolIDs(r))
+		s.anchorTools(tools, cwd)
+		writeJSON(w, map[string]any{"tools": tools})
+		return
+	}
+	before, limit := pageParams(r)
+	writeJSON(w, map[string]any{"agentId": cf.id, "page": pageOf(entries, 0, before, limit)})
+}
+
 // writeAgent：?tool=<派它的 tool_use id>（或 agent=<agentId>）给一页（before= 往上翻）；再带 ids= 就是取那几个工具的全文
 func (s *Server) writeAgent(w http.ResponseWriter, r *http.Request, sessionFile, cwd string) {
 	if strings.HasSuffix(sessionFile, ".db") {
 		s.writeAgyAgent(w, r, sessionFile, cwd) // agy 的子代理各是一个会话库
+		return
+	}
+	if codexRolloutRe.MatchString(filepath.Base(sessionFile)) {
+		s.writeCodexAgent(w, r, sessionFile, cwd) // codex 的子代理各是一份 rollout
 		return
 	}
 	q := r.URL.Query()
@@ -607,8 +652,11 @@ func (s *Server) handleSessionAgent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	kind := agentClaude
-	if normAgent(q.Get("agent")) == agentAgy {
+	switch normAgent(q.Get("agent")) {
+	case agentAgy:
 		kind = agentAgy
+	case agentCodex:
+		kind = agentCodex
 	}
 	info, ok := s.findSession(path, kind, q.Get("id"))
 	if !ok {

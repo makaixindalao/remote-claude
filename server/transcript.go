@@ -383,8 +383,91 @@ func noteEntry(text, ts string) Entry {
 	return Entry{Role: "note", Blocks: []Block{{T: "text", Text: text}}, TS: ts}
 }
 
+var (
+	notifSummaryRe = regexp.MustCompile(`(?s)<summary>(.*?)</summary>`)
+	notifEventRe   = regexp.MustCompile(`(?s)<event>(.*?)</event>`)
+)
+
+// formatTaskNotificationNote：把插进这一轮的后台任务通知转成一行简洁提示；无状态或运行中返回空串
+func formatTaskNotificationNote(text string) string {
+	if !strings.Contains(text, "<task-notification>") {
+		return ""
+	}
+	var blocks []string
+	for _, m := range notifBlockRe.FindAllStringSubmatch(text, -1) {
+		blocks = append(blocks, m[1])
+	}
+	if len(blocks) == 0 {
+		blocks = []string{text}
+	}
+	var items []string
+	for _, blk := range blocks {
+		status := ""
+		if m := notifStatusRe.FindStringSubmatch(blk); m != nil {
+			status = strings.ToLower(strings.TrimSpace(m[1]))
+		}
+		summary := ""
+		if m := notifSummaryRe.FindStringSubmatch(blk); m != nil {
+			summary = strings.TrimSpace(m[1])
+		}
+		event := ""
+		if m := notifEventRe.FindStringSubmatch(blk); m != nil {
+			event = strings.TrimSpace(m[1])
+		}
+		taskID := ""
+		if m := notifTaskRe.FindStringSubmatch(blk); m != nil {
+			taskID = strings.TrimSpace(m[1])
+		}
+		if strings.Contains(event, "[Monitor expired") {
+			label := strings.Trim(strings.TrimPrefix(summary, "Monitor event: "), `"`)
+			if label != "" {
+				items = append(items, "监视已到期："+oneLine(label, 100))
+			} else {
+				items = append(items, "监视已到期")
+			}
+			continue
+		}
+		if event != "" && status == "" {
+			label := strings.Trim(strings.TrimPrefix(summary, "Monitor event: "), `"`)
+			firstLine, _, _ := strings.Cut(event, "\n")
+			msg := "监视事件"
+			if label != "" {
+				msg += "（" + oneLine(label, 60) + "）"
+			}
+			if firstLine = oneLine(firstLine, 80); firstLine != "" {
+				msg += "：" + firstLine
+			}
+			items = append(items, msg)
+			continue
+		}
+		if status == "" || status == "running" {
+			continue
+		}
+		prefix := "后台任务通知"
+		switch status {
+		case "completed":
+			prefix = "后台任务已完成"
+		case "failed", "error":
+			prefix = "后台任务失败"
+		case "killed", "stopped", "canceled", "cancelled":
+			prefix = "后台任务已停止"
+		}
+		detail := oneLine(summary, 120)
+		if detail == "" {
+			detail = taskID
+		}
+		if detail != "" {
+			items = append(items, prefix+"："+detail)
+		} else {
+			items = append(items, prefix)
+		}
+	}
+	return strings.Join(items, " · ")
+}
+
 // midEntry：Claude 忙的时候你发的、插进这一轮的那条（attachment/queued_command）。
-// 后台任务的通知（commandMode=task-notification）、别的代理 / 协调者发来的（isMeta，origin 是 peer、coordinator）不是你说的，不显示
+// 后台任务完成通知（commandMode=task-notification）转成简洁 note 行补齐时间线；
+// 别的代理 / 协调者发来的（isMeta，origin 是 peer、coordinator）不是你说的，不显示
 func midEntry(r *record) *Entry {
 	var a struct {
 		Type        string          `json:"type"`
@@ -395,8 +478,20 @@ func midEntry(r *record) *Entry {
 			Kind string `json:"kind"`
 		} `json:"origin"`
 	}
-	if json.Unmarshal(r.Attachment, &a) != nil || a.Type != "queued_command" || a.CommandMode != "prompt" || a.IsMeta ||
-		(a.Origin != nil && a.Origin.Kind != "human") {
+	if json.Unmarshal(r.Attachment, &a) != nil || a.Type != "queued_command" {
+		return nil
+	}
+	if a.CommandMode == "task-notification" {
+		var s string
+		if json.Unmarshal(a.Prompt, &s) == nil {
+			if note := formatTaskNotificationNote(s); note != "" {
+				e := noteEntry(note, r.Timestamp)
+				return &e
+			}
+		}
+		return nil
+	}
+	if a.CommandMode != "prompt" || a.IsMeta || (a.Origin != nil && a.Origin.Kind != "human") {
 		return nil
 	}
 	e := &Entry{Role: "user", TS: r.Timestamp, Mid: true}

@@ -163,6 +163,31 @@ func (rm *room) outboxDoneLocked() {
 	}
 }
 
+// normQueuedText：比对 outbox 和会话记录 / 队列文件时的规范化文本（去掉粘贴包装和附件块）
+func normQueuedText(s string) string {
+	return strings.TrimSpace(stripAttachments(unwrapPasted(s)))
+}
+
+// outboxDoneTextLocked：按文本精确匹配消掉对应的那条 outbox（支持超长消息被 clip 的前缀匹配与纯附件消息）；
+// 不匹配（比如终端/另一端直接发的消息进了记录）时不动其它还在排队的网页消息
+func (rm *room) outboxDoneTextLocked(text string) {
+	if len(rm.outbox) == 0 {
+		return
+	}
+	want := normQueuedText(text)
+	for i, m := range rm.outbox {
+		got := normQueuedText(m.Text)
+		if want == got {
+			rm.outbox = append(rm.outbox[:i:i], rm.outbox[i+1:]...)
+			return
+		}
+		if got != "" && want != "" && strings.HasPrefix(want, strings.TrimSuffix(got, "…")) && len(got) >= 3500 {
+			rm.outbox = append(rm.outbox[:i:i], rm.outbox[i+1:]...)
+			return
+		}
+	}
+}
+
 // queueLocked：现在要显示在最下面的。status 是对话的状态：不在跑了，TUI 的队里就不该还有人发的话
 func (rm *room) queueLocked(status string) []QueuedMsg {
 	now := time.Now()
@@ -180,16 +205,35 @@ func (rm *room) queueLocked(status string) []QueuedMsg {
 		}
 	}
 	rm.tuiQueue = keep
+	// agy 队列（steps 里 status=QUEUED + brain/.../messages/undelivered 里 sender=user）
+	diskTexts := map[string]int{}
+	for _, q := range rm.agyQueue {
+		age := now.Sub(time.UnixMilli(q.at))
+		if q.at > 0 && (age > queueStale || (!busy && status != "background" && age > queueGrace)) {
+			continue
+		}
+		text := strings.TrimSpace(unwrapPasted(q.text))
+		if text == "" {
+			continue
+		}
+		out = append(out, QueuedMsg{ID: q.id, Text: clip(text, 4000), State: "queued", At: q.at})
+		diskTexts[normQueuedText(q.text)]++
+	}
 	box := rm.outbox[:0]
 	for _, m := range rm.outbox {
 		age := now.Sub(time.UnixMilli(m.sent))
 		if m.held {
-			// Orca 扣着的：一直显示「排队中」，等它交给 claude（会话文件里的 enqueue，见 queueOpLocked）。
-			// 对话都停下来好一会儿了还没交出去，多半是 Orca 那边丢了，别一直挂着
+			// Orca 扣着的 / agy & codex 在忙时打进去的：一直显示「排队中」，等它真正进会话记录。
+			// 对话都停下来好一会儿了还没交出去，多半是那边丢了或被撤回，别一直挂着
 			if age > queueStale || (!busy && status != "background" && age > 2*outboxGrace) {
 				continue
 			}
 			box = append(box, m)
+			norm := normQueuedText(m.Text)
+			if diskTexts[norm] > 0 {
+				diskTexts[norm]--
+				continue
+			}
 			q := m.QueuedMsg
 			q.State = "queued"
 			out = append(out, q)
@@ -199,6 +243,11 @@ func (rm *room) queueLocked(status string) []QueuedMsg {
 			continue
 		}
 		box = append(box, m)
+		norm := normQueuedText(m.Text)
+		if diskTexts[norm] > 0 {
+			diskTexts[norm]--
+			continue
+		}
 		out = append(out, m.QueuedMsg)
 	}
 	rm.outbox = box
@@ -224,6 +273,9 @@ func (h *chatHub) outboxSent(name, id string, err error) {
 	a, _ := h.s.status.get(name)
 	rm := h.room(name)
 	rm.mu.Lock()
+	info := h.infoLocked(rm, a)
+	agent := normAgent(a.Agent)
+	busy := info.Status == "running" || info.Status == "waiting" || rm.turnOpen
 	for i := range rm.outbox {
 		if rm.outbox[i].ID != id {
 			continue
@@ -232,10 +284,15 @@ func (h *chatHub) outboxSent(name, id string, err error) {
 			rm.outbox = append(rm.outbox[:i:i], rm.outbox[i+1:]...)
 		} else {
 			rm.outbox[i].sent = time.Now().UnixMilli()
+			// agy / codex 不写 claude 的 queue-operation enqueue：对方在忙（或前面还有没落盘的消息）时，
+			// 打进去后立刻转成「排队中」（held），一直留到会话记录里真正出现这条 user 消息
+			if (agent == agentAgy || agent == agentCodex) && (busy || i > 0) {
+				rm.outbox[i].held = true
+			}
 		}
 		break
 	}
-	h.pushQueueLocked(rm, h.infoLocked(rm, a).Status)
+	h.pushQueueLocked(rm, info.Status)
 	rm.mu.Unlock()
 	select { // 马上去读会话文件，别等下一拍
 	case rm.poke <- struct{}{}:
