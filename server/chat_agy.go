@@ -394,6 +394,28 @@ var (
 	agySubsRe  = regexp.MustCompile(`· \d+ subagent\(s\)`)
 )
 
+// agyPaneState：从 agy TUI 窗格底栏认出有没有后台任务/子代理、主对话是否正在跑（左下写着 esc to cancel）或明确闲着（? for shortcuts）。
+// 注意：只有子代理在跑/等批准时（如 agyPaneSubCard）左下也可能写 esc to cancel，所以有 subagent(s) 时不凭这一行断定主对话在跑
+func agyPaneState(pane string) (tasks, subs, busy, idle bool) {
+	lines := paneLines(pane)
+	if len(lines) == 0 {
+		return false, false, false, false
+	}
+	last := lines[len(lines)-1]
+	tasks = agyTasksRe.MatchString(last)
+	subs = agySubsRe.MatchString(last)
+	if agyComposer(lines) < 0 {
+		return tasks, subs, false, false
+	}
+	left := strings.TrimSpace(last)
+	if i := strings.LastIndex(last, "   "); i >= 0 {
+		left = strings.TrimSpace(last[:i])
+	}
+	escCancel := strings.Contains(left, "esc to cancel")
+	shortcuts := strings.HasPrefix(left, "? for shortcuts")
+	return tasks, subs, escCancel && !subs, shortcuts
+}
+
 // agyFooter：状态栏右边那段写的权限模式、模型、effort。认不出来 ok=false
 func agyFooter(pane string) (mode, model, effort string, ok bool) {
 	lines := paneLines(pane)
@@ -569,8 +591,8 @@ func trimIndent(lines []string) []string {
 // running 是会话目录里记的「这一轮开着」
 func (rm *room) syncAgyLocked(path string, running bool) (added []Entry, reset bool, turns []int64) {
 	if path != rm.path {
-		rm.path, rm.offset, rm.entries, rm.base, rm.usage = path, 0, nil, 0, nil
-		rm.agy, rm.agyStamp, rm.turnOpen, rm.agyTurnAt = agyReader{}, "", false, 0
+		rm.path, rm.offset, rm.entries, rm.base, rm.usage, rm.peak = path, 0, nil, 0, nil, 0
+		rm.agy, rm.agyStamp, rm.turnOpen, rm.agyTurnAt, rm.agyQueue = agyReader{}, "", false, 0, nil
 		reset = true
 	}
 	if path == "" {
@@ -601,10 +623,12 @@ func (rm *room) syncAgyLocked(path string, running bool) (added []Entry, reset b
 	if len(steps) > 0 {
 		rm.offset = int64(steps[len(steps)-1].idx) + 1 // 不是 0 = 有记录了（turnOpen 看这个）
 	}
-	users := rm.agy.users
+	rm.agy.uTexts = nil
 	es := rm.agy.steps(steps)
-	for ; users < rm.agy.users; users++ {
-		rm.outboxDoneLocked() // 网页刚发的那条进了记录
+	rm.usage = rm.agy.usage
+	rm.peak = max(rm.peak, rm.agy.peak)
+	for _, ut := range rm.agy.uTexts {
+		rm.outboxDoneTextLocked(ut) // 网页刚发的那条进了记录
 	}
 	first := len(rm.entries)
 	rm.entries = append(rm.entries, es...)

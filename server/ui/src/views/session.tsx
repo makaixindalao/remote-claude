@@ -216,8 +216,8 @@ export function SessionView({ project, id, agent: agentParam }: { project: strin
                 {!data && [0, 1, 2].map((i) => <Skeleton key={i} className="h-16 rounded-lg" />)}
                 {data && !data.lead && <LoadOlder more={data.more} loading={older.loading} truncated={data.truncated} onLoad={older.trigger} />}
                 {data && (
-                  // 子代理的过程：claude 的会话（subagents/agent-*.jsonl）和 agy 的（子代理各是一个会话库）有
-                  <SubagentSource.Provider value={agent === 'claude' || agent === 'agy' ? `/api/session/agent?${query}&` : undefined}>
+                  // 子代理的过程：claude（subagents/agent-*.jsonl）、agy（子会话库）、codex（子 rollout）都有
+                  <SubagentSource.Provider value={agent === 'claude' || agent === 'agy' || agent === 'codex' ? `/api/session/agent?${query}&` : undefined}>
                     <PinContext.Provider value={pins}>
                       <Transcript
                         entries={data.entries}

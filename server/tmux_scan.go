@@ -277,7 +277,7 @@ func (s *Server) rescan(name string) {
 		// Orca 里的 agy 对话没有进程号可认（底下的 agy acp 归 Orca 管）：看会话库
 		if o, ok := s.orca.chat(name); ok && o.Agent == agentAgy {
 			p := s.probeOrcaAgy(o, &TmuxSession{Name: name, Output: o.Output})
-			s.status.scanned(name, p.scanInfo, p.Title)
+			s.codexScanned(name, &p)
 			return
 		}
 	}

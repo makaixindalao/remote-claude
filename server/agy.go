@@ -3,6 +3,7 @@ package main
 import (
 	"cmp"
 	"database/sql"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
@@ -511,14 +512,58 @@ func agyCommandOutput(text string) (out string, code int, ok bool) {
 // agyReader：跟读一个会话库读到哪了。entries 只往后加：用户消息一见到就出，回复（思考 + 正文）这一步完了才出，
 // 工具调用一见到就出 tool_use、跑完再出 tool_result
 type agyReader struct {
-	next  int          // 这一步以前都读完了（不会再变）
-	used  map[int]bool // 已经出过 tool_use、还没出结果的步骤
-	done  map[int]bool // next 以后已经出完了的步骤（排在还没完的步骤后面的）
-	users int          // 读到的人发的话（网页发的那条进了记录就数一下，见 outboxDoneLocked）
-	last  agyStep      // 读到的最后一步（看这一轮在干嘛）
+	next  int           // 这一步以前都读完了（不会再变）
+	used  map[int]bool  // 已经出过 tool_use、还没出结果的步骤
+	done  map[int]bool  // next 以后已经出完了的步骤（排在还没完的步骤后面的）
+	users int           // 读到的人发的话（网页发的那条进了记录就数一下，见 outboxDoneLocked）
+	last  agyStep       // 读到的最后一步（看这一轮在干嘛）
 	model string
-	subs  map[string]*agySub // 派出去的子代理，按派它的那次调用（tool_use id）
-	bg    map[int]agyBg      // 转到后台、还在跑的命令，按步骤号（跑完了那一步改成 DONE 就去掉）
+	usage *ContextUsage // 最近一步 ModelUsageStats 的输入上下文（input + cache_read）
+	peak  int           // 本会话上下文用量的峰值
+	subs   map[string]*agySub // 派出去的子代理，按派它的那次调用（tool_use id）
+	bg     map[int]agyBg      // 转到后台、还在跑的命令，按步骤号（跑完了那一步改成 DONE 就去掉）
+	queued map[int]agyQueued  // steps 里 status=QUEUED、还没交给模型的用户消息，按步骤号
+	uTexts []string           // 本次 steps() 刚落盘交给模型的用户消息文本（用于精确消掉 outbox）
+}
+
+// agyQueued：排队中、还没交给模型的用户消息（steps 里 status=QUEUED，或 brain/.../messages/undelivered 里 sender=user）
+type agyQueued struct {
+	id   string
+	text string
+	at   int64
+}
+
+// agyStepUsage：这一步 metadata.model_usage_stats 的上下文输入 token 数（input_tokens + cache_read_tokens）
+func agyStepUsage(st agyStep) int {
+	meta := st.meta()
+	if !meta.has(pbMetaUsage) {
+		return 0
+	}
+	u := meta.msg(pbMetaUsage)
+	return int(u.int(pbUsageInput) + u.int(pbUsageCacheRead))
+}
+
+// agyContextWindow：按 agy 模型名推断上下文窗口大小；认不出的返回 0（前端只显示 token 数，不瞎猜百分比）
+func agyContextWindow(model string, total, peak int) int {
+	m := strings.ToLower(model)
+	switch {
+	case strings.Contains(m, "gemini"):
+		return 1_000_000
+	case strings.Contains(m, "claude"):
+		if strings.Contains(m, "[1m]") || max(total, peak) > 200_000 {
+			return 1_000_000
+		}
+		return 200_000
+	case strings.Contains(m, "gpt-oss"):
+		if max(total, peak) <= 128_000 {
+			return 128_000
+		}
+		return 0
+	case max(total, peak) > 200_000:
+		return 1_000_000
+	default:
+		return 0
+	}
 }
 
 // agySub：invoke_subagent 派出去的子代理（结果里写着它们的会话 ID）
@@ -539,9 +584,11 @@ func (r *agyReader) steps(list []agyStep) []Entry {
 	if r.used == nil {
 		r.used, r.done = map[int]bool{}, map[int]bool{}
 	}
+	seen := map[int]bool{}
 	var out []Entry
 	next := -1 // 第一个还没完的步骤
 	for _, st := range list {
+		seen[st.idx] = true
 		if st.idx < r.next || r.done[st.idx] {
 			continue
 		}
@@ -553,6 +600,12 @@ func (r *agyReader) steps(list []agyStep) []Entry {
 			delete(r.used, st.idx)
 		} else if next < 0 {
 			next = st.idx
+		}
+	}
+	// 被用户在 TUI 里删除/撤回的 QUEUED 步骤（不再出现在 steps 表里）：清掉
+	for idx := range r.queued {
+		if idx >= r.next && !seen[idx] {
+			delete(r.queued, idx)
 		}
 	}
 	if len(list) > 0 {
@@ -573,11 +626,29 @@ func (r *agyReader) steps(list []agyStep) []Entry {
 func (r *agyReader) step(st agyStep) ([]Entry, bool) {
 	ts := st.ts()
 	final := agyFinal(st.status)
+	if tok := agyStepUsage(st); tok > 0 {
+		r.usage = &ContextUsage{TotalTokens: tok, Model: r.model}
+		r.peak = max(r.peak, tok)
+	}
 	switch {
 	case st.typ == agyStepUser || st.pb.has(pbStepUser):
-		r.users++
 		u := st.pb.msg(pbStepUser)
 		text := agyUserText(u)
+		if st.status == agyStQueued {
+			if strings.TrimSpace(text) != "" {
+				if r.queued == nil {
+					r.queued = map[int]agyQueued{}
+				}
+				r.queued[st.idx] = agyQueued{id: fmt.Sprintf("aq%d", st.idx), text: text, at: st.at()}
+			}
+			return nil, false
+		}
+		delete(r.queued, st.idx)
+		if st.status == agyStCanceled || st.status == agyStCleared || st.status == agyStInvalid {
+			return nil, true
+		}
+		r.users++
+		r.uTexts = append(r.uTexts, text)
 		if strings.TrimSpace(text) == "" {
 			return nil, true
 		}
@@ -633,7 +704,13 @@ func (r *agyReader) step(st agyStep) ([]Entry, bool) {
 			return []Entry{noteEntry("出错了："+oneLine(t, 300), cmp.Or(ts, stampOf(st.at())))}, true
 		}
 		return nil, true
-	case st.typ == agyStepCheckpoint, st.typ == agyStepEphemeral:
+	case st.typ == agyStepCheckpoint:
+		if !final {
+			return nil, false
+		}
+		r.usage = nil // 压缩完成，清掉压缩前的上下文占用
+		return []Entry{noteEntry("上下文已压缩", cmp.Or(ts, stampOf(st.at())))}, true
+	case st.typ == agyStepEphemeral:
 		return nil, final
 	}
 	// 其余的都当工具调用：CLI 里的工具都是 generic 这种（参数 + 结果），别的类型有 tool_call 也照此显示
@@ -862,6 +939,36 @@ func agyTool(name string, raw json.RawMessage) (string, json.RawMessage) {
 		}
 		name = "TodoWrite"
 		out["todos"] = todos
+	case "ask_question":
+		// Antigravity 的选择题卡片：转成 Claude 的 AskUserQuestion 形状，会话流里用 AskedQuestion 展示
+		name = "AskUserQuestion"
+		qs, _ := in["questions"].([]any)
+		list := make([]map[string]any, 0, len(qs))
+		for _, rawQ := range qs {
+			qm, _ := rawQ.(map[string]any)
+			qtext, _ := qm["question"].(string)
+			if qtext == "" {
+				continue
+			}
+			item := map[string]any{"question": qtext}
+			if qm["is_multi_select"] == true || qm["multiSelect"] == true {
+				item["multiSelect"] = true
+			}
+			if rawOpts, ok := qm["options"].([]any); ok {
+				opts := make([]map[string]any, 0, len(rawOpts))
+				for _, o := range rawOpts {
+					switch v := o.(type) {
+					case string:
+						opts = append(opts, map[string]any{"label": v})
+					case map[string]any:
+						opts = append(opts, v)
+					}
+				}
+				item["options"] = opts
+			}
+			list = append(list, item)
+		}
+		out["questions"] = list
 	case "invoke_subagent":
 		name = "Task"
 		out["prompt"] = str("Prompt")
@@ -925,12 +1032,12 @@ func (s *Server) agyLookup(id string) (agySummary, bool) {
 
 func (s *Server) agyRefreshLocked() {
 	ix := &s.agy
-	if time.Since(ix.at) < scanTTL && ix.all != nil {
+	path := filepath.Join(s.cfg.AgyDir, "conversation_summaries.db")
+	stamp := agyStamp(path)
+	if stamp == ix.stamp && ix.all != nil && time.Since(ix.at) < scanTTL {
 		return
 	}
 	ix.at = time.Now()
-	path := filepath.Join(s.cfg.AgyDir, "conversation_summaries.db")
-	stamp := agyStamp(path)
 	if stamp == ix.stamp && ix.all != nil {
 		s.agyListLocked() // 目录没变，库文件可能被删了 / 变大了
 		return
@@ -1034,6 +1141,109 @@ func agyRunning(status string) bool {
 		return true
 	}
 	return false
+}
+
+// agyQueued：这个会话现在还在排着队、没交给模型的用户消息（合并 steps 里 status=QUEUED 与
+// brain/<id>/.system_generated/messages/undelivered 里 sender=user 的待投递消息）
+func (s *Server) agyQueued(id string, r *agyReader) []agyQueued {
+	var out []agyQueued
+	seenText := map[string]int{}
+	if r != nil && len(r.queued) > 0 {
+		idxs := make([]int, 0, len(r.queued))
+		for idx := range r.queued {
+			idxs = append(idxs, idx)
+		}
+		slices.Sort(idxs)
+		for _, idx := range idxs {
+			q := r.queued[idx]
+			if t := strings.TrimSpace(q.text); t != "" {
+				out = append(out, q)
+				seenText[t]++
+			}
+		}
+	}
+	if s != nil && s.cfg != nil && s.cfg.AgyDir != "" && sessionIDRe.MatchString(id) {
+		for _, q := range agyUndeliveredQueued(s.cfg.AgyDir, id) {
+			t := strings.TrimSpace(q.text)
+			if t == "" {
+				continue
+			}
+			if seenText[t] > 0 {
+				seenText[t]--
+				continue
+			}
+			out = append(out, q)
+		}
+	}
+	return out
+}
+
+// agyUndeliveredQueued：读 <AgyDir>/brain/<id>/.system_generated/messages/undelivered 里待投递的用户排队消息
+// （agy 1.5.30+ 把运行中收到的用户消息写进 messages/<msgId>.json，sender="user"，stepPayload 为 base64 编码的 Step protobuf，
+// 并在 undelivered/<msgId> 放占位文件；投递后删除占位并记进 read.json）
+func agyUndeliveredQueued(agyDir, id string) []agyQueued {
+	msgDir := filepath.Join(agyDir, "brain", id, ".system_generated", "messages")
+	undelDir := filepath.Join(msgDir, "undelivered")
+	entries, err := os.ReadDir(undelDir)
+	if err != nil || len(entries) == 0 {
+		return nil
+	}
+	read := map[string]bool{}
+	if data, err := os.ReadFile(filepath.Join(msgDir, "read.json")); err == nil {
+		_ = json.Unmarshal(data, &read)
+	}
+	var out []agyQueued
+	for _, de := range entries {
+		name := de.Name()
+		if de.IsDir() || name == "" || strings.HasPrefix(name, ".") || read[name] {
+			continue
+		}
+		jp := filepath.Join(msgDir, name+".json")
+		data, err := os.ReadFile(jp)
+		if err != nil {
+			continue
+		}
+		var m struct {
+			ID          string `json:"id"`
+			Sender      string `json:"sender"`
+			Timestamp   string `json:"timestamp"`
+			Content     string `json:"content"`
+			StepPayload string `json:"stepPayload"`
+		}
+		if json.Unmarshal(data, &m) != nil || m.Sender != "user" {
+			continue
+		}
+		text := ""
+		if m.StepPayload != "" {
+			if raw, err := base64.StdEncoding.DecodeString(m.StepPayload); err == nil {
+				st := pbParse(raw)
+				if st.has(pbStepUser) {
+					text = agyUserText(st.msg(pbStepUser))
+				}
+			}
+		}
+		if strings.TrimSpace(text) == "" {
+			text = m.Content
+		}
+		text = strings.TrimSpace(text)
+		if text == "" {
+			continue
+		}
+		at := stampedAt("", m.Timestamp).t
+		if at == 0 {
+			if fi, err := de.Info(); err == nil {
+				at = fi.ModTime().UnixMilli()
+			}
+		}
+		out = append(out, agyQueued{id: "au:" + cmp.Or(m.ID, name), text: text, at: at})
+	}
+	slices.SortFunc(out, func(a, b agyQueued) int {
+		if c := cmp.Compare(a.at, b.at); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.id, b.id)
+	})
+	return out
 }
 
 func isFile(p string) bool {

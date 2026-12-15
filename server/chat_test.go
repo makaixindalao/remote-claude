@@ -1233,6 +1233,13 @@ func TestContextWindow(t *testing.T) {
 	if u := h.contextLocked(cr, agentState{Agent: agentClaude, Window: 200_000, CtxUsed: 16_000, CtxAt: cr.usageAt + 1000}, ChatInfo{ResolvedModel: "claude-opus-5-5"}); u == nil || u.TotalTokens != 16_000 || u.MaxTokens != 200_000 {
 		t.Fatalf("压缩后应采用状态栏更新的上下文: %+v", u)
 	}
+	// settings.json 里的自动压缩阈值配置（CLAUDE_AUTOCOMPACT_PCT_OVERRIDE）
+	cdir := t.TempDir()
+	must(t, os.WriteFile(filepath.Join(cdir, "settings.json"), []byte(`{"autoCompactEnabled":true,"env":{"CLAUDE_AUTOCOMPACT_PCT_OVERRIDE":"75"}}`), 0o600))
+	h2 := newChatHub(&Server{cfg: &Config{ClaudeDir: cdir}})
+	if u := h2.contextLocked(&room{usage: &ContextUsage{TotalTokens: 100_000}}, agentState{Agent: agentClaude, Window: 200_000}, ChatInfo{}); u == nil || !u.IsAutoCompactEnabled || u.AutoCompactThreshold != 150_000 {
+		t.Fatalf("自动压缩阈值: %+v", u)
+	}
 }
 
 func TestBackgroundWork(t *testing.T) {
@@ -1281,6 +1288,17 @@ func TestBackgroundWork(t *testing.T) {
 	if got := rm.runningTasksLocked(); len(got) != 1 || got[0].ToolUseID != "b1" {
 		t.Fatalf("在跑: %+v", got)
 	}
+	// shells 和 monitors 分开对账：1 条已拿到 taskId 的常驻 shell + 1 个未确认的临时 shell + 1 个 monitor，
+	// 当状态栏说 1 shell · 1 monitor 时，必须保留已确认的常驻 shell 和 monitor，不会互相误裁
+	agents["m1"] = &Subagent{Kind: "shell", Type: "monitor", ToolUseID: "m1", AgentID: "mon_1", Background: true, StartedAt: 100}
+	agents["b_unconfirmed"] = &Subagent{Kind: "shell", ToolUseID: "b_unconfirmed", Background: true, StartedAt: 999}
+	rmSplit := &room{agents: agents, shells: 1, monitors: 1, hasMonitors: true}
+	gotSplit := rmSplit.runningTasksLocked()
+	if len(gotSplit) != 2 || gotSplit[0].ToolUseID != "m1" || gotSplit[1].ToolUseID != "b1" {
+		t.Fatalf("shells/monitors 分开对账应保留已确认任务: %+v", gotSplit)
+	}
+	delete(agents, "m1")
+	delete(agents, "b_unconfirmed")
 	rm.shells = 0
 	if got := rm.runningTasksLocked(); len(got) != 0 {
 		t.Fatalf("状态栏说 0 个就都完了: %+v", got)

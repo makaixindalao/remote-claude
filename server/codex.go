@@ -32,6 +32,9 @@ type codexIndex struct {
 type codexFile struct {
 	path, id, cwd string
 	originator    string // codex-tui（终端里的 TUI）/ codex_exec（codex exec）…：认窗格里的进程对应哪份文件时用（tmux_agents.go）
+	parent        string // 子代理线程所属的主会话 ID（source.subagent.thread_spawn.parent_thread_id）
+	subName       string // 子代理昵称（agent_nickname）
+	subRole       string // 子代理角色（agent_role）
 	skip          bool   // 子代理线程、读不出 session_meta 的：不列出来
 	mtime, size   int64
 	created       int64  // 线程是什么时候建的（session_meta 里的 timestamp，毫秒）；0 = 没写
@@ -120,7 +123,49 @@ func readDirNames(dir string) []string {
 	return out
 }
 
-// readCodexMeta 读第一行 session_meta：cwd、线程 id、是不是子代理
+// codexByID：按线程 ID 找 rollout（包含子代理线程）
+func (s *Server) codexByID(id string) (codexFile, bool) {
+	id = strings.ToLower(strings.TrimSpace(id))
+	if !sessionIDRe.MatchString(id) {
+		return codexFile{}, false
+	}
+	ix := &s.codex
+	ix.mu.Lock()
+	defer ix.mu.Unlock()
+	if time.Since(ix.at) >= scanTTL || ix.files == nil {
+		s.scanCodexLocked()
+	}
+	for _, f := range ix.files {
+		if f.id == id {
+			return *f, true
+		}
+	}
+	return codexFile{}, false
+}
+
+// codexChildren：某个主会话派出去的全部子代理 rollout，按创建时间排序
+func (s *Server) codexChildren(parentID string) []codexFile {
+	parentID = strings.ToLower(strings.TrimSpace(parentID))
+	if !sessionIDRe.MatchString(parentID) {
+		return nil
+	}
+	ix := &s.codex
+	ix.mu.Lock()
+	defer ix.mu.Unlock()
+	if time.Since(ix.at) >= scanTTL || ix.files == nil {
+		s.scanCodexLocked()
+	}
+	var out []codexFile
+	for _, f := range ix.files {
+		if f.parent == parentID {
+			out = append(out, *f)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].created < out[j].created })
+	return out
+}
+
+// readCodexMeta 读第一行 session_meta：cwd、线程 id、是不是子代理（以及父会话、子代理昵称/角色）
 func readCodexMeta(f *codexFile) {
 	fh, err := os.Open(f.path)
 	if err != nil {
@@ -133,25 +178,50 @@ func readCodexMeta(f *codexFile) {
 		var l struct {
 			Type    string `json:"type"`
 			Payload struct {
-				ID         string          `json:"id"`
-				Cwd        string          `json:"cwd"`
-				Originator string          `json:"originator"`
-				Timestamp  string          `json:"timestamp"`
-				Source     json.RawMessage `json:"source"`
+				ID            string          `json:"id"`
+				Cwd           string          `json:"cwd"`
+				Originator    string          `json:"originator"`
+				Timestamp     string          `json:"timestamp"`
+				Source        json.RawMessage `json:"source"`
+				AgentNickname string          `json:"agent_nickname"`
+				AgentRole     string          `json:"agent_role"`
 			} `json:"payload"`
 		}
 		if json.Unmarshal(line, &l) != nil || l.Type != "session_meta" {
 			return false
 		}
 		if l.Payload.ID != "" {
-			f.id = l.Payload.ID
+			f.id = strings.ToLower(l.Payload.ID)
 		}
 		f.cwd, f.originator = l.Payload.Cwd, l.Payload.Originator
+		f.subName, f.subRole = strings.TrimSpace(l.Payload.AgentNickname), strings.TrimSpace(l.Payload.AgentRole)
 		if t, err := time.Parse(time.RFC3339Nano, l.Payload.Timestamp); err == nil {
 			f.created = t.UnixMilli()
 		}
-		// source 是字符串（cli / exec / vscode …）或者 {"subagent": …}：子代理线程是主线程的内部过程，不单列
-		f.skip = f.cwd == "" || bytes.Contains(l.Payload.Source, []byte(`"subagent"`))
+		// source 是字符串（cli / exec / vscode …）或者 {"subagent": {"thread_spawn": {...}}}：子代理线程记下父会话但主列表不单列
+		isSub := bytes.Contains(l.Payload.Source, []byte(`"subagent"`))
+		if isSub {
+			var src struct {
+				Subagent struct {
+					ThreadSpawn *struct {
+						ParentID string `json:"parent_thread_id"`
+						Nickname string `json:"agent_nickname"`
+						Role     string `json:"agent_role"`
+					} `json:"thread_spawn"`
+				} `json:"subagent"`
+			}
+			if json.Unmarshal(l.Payload.Source, &src) == nil && src.Subagent.ThreadSpawn != nil {
+				ts := src.Subagent.ThreadSpawn
+				f.parent = strings.ToLower(strings.TrimSpace(ts.ParentID))
+				if f.subName == "" {
+					f.subName = strings.TrimSpace(ts.Nickname)
+				}
+				if f.subRole == "" {
+					f.subRole = strings.TrimSpace(ts.Role)
+				}
+			}
+		}
+		f.skip = f.cwd == "" || isSub
 		return false
 	})
 }
@@ -255,16 +325,18 @@ func (s *Server) codexInfo(f codexFile) SessionInfo {
 // 字段 snake_case；app-server 实时推的是 v2 格式：全 camelCase。先都归一成这个再转 Entry，
 // 历史回看和实时对话就是同一套显示。
 type codexItem struct {
-	Type    string // userMessage / agentMessage / reasoning / commandExecution / fileChange / mcpToolCall …
-	ID      string
-	Text    string
-	Command string
-	Output  string
-	Exit    *int
-	Status  string
-	Changes []patchChange
-	Tool    string
-	Args    json.RawMessage
+	Type        string // userMessage / agentMessage / reasoning / commandExecution / fileChange / mcpToolCall …
+	ID          string
+	Text        string
+	Command     string
+	Output      string
+	Exit        *int
+	Status      string
+	Changes     []patchChange
+	Tool        string
+	Args        json.RawMessage
+	AgentIDs    []string          // collabAgentToolCall：receiver_thread_ids
+	AgentStates map[string]string // collabAgentToolCall：子代理 ID → 状态（running / completed / errored / shutdown …）
 }
 
 type patchChange struct {
@@ -303,6 +375,16 @@ type codexRawItem struct {
 	Query     string          `json:"query"`
 	Path      string          `json:"path"`
 	Prompt    *string         `json:"prompt"`
+	// collabAgentToolCall（snake_case 与 camelCase 兼容）
+	ReceiversCore []string                       `json:"receiver_thread_ids"`
+	ReceiversV2   []string                       `json:"receiverThreadIds"`
+	StatesCore    map[string]codexAgentStateRaw  `json:"agents_states"`
+	StatesV2      map[string]codexAgentStateRaw  `json:"agentsStates"`
+}
+
+type codexAgentStateRaw struct {
+	Status  string  `json:"status"`
+	Message *string `json:"message"`
 }
 
 func parseCodexItem(raw json.RawMessage) (*codexItem, bool) {
@@ -367,6 +449,29 @@ func parseCodexItem(raw json.RawMessage) (*codexItem, bool) {
 		it.Tool = r.Tool
 		if r.Prompt != nil {
 			it.Text = *r.Prompt
+		}
+		for _, id := range append(append([]string(nil), r.ReceiversCore...), r.ReceiversV2...) {
+			if id = strings.ToLower(strings.TrimSpace(id)); id != "" && !strings.Contains(strings.Join(it.AgentIDs, ","), id) {
+				it.AgentIDs = append(it.AgentIDs, id)
+			}
+		}
+		states := r.StatesCore
+		if len(states) == 0 {
+			states = r.StatesV2
+		}
+		if len(states) > 0 {
+			it.AgentStates = make(map[string]string, len(states))
+			var msgs []string
+			for id, st := range states {
+				lid := strings.ToLower(strings.TrimSpace(id))
+				it.AgentStates[lid] = strings.ToLower(strings.TrimSpace(st.Status))
+				if st.Message != nil && strings.TrimSpace(*st.Message) != "" {
+					msgs = append(msgs, strings.TrimSpace(*st.Message))
+				}
+			}
+			if len(msgs) > 0 {
+				it.Output = strings.Join(msgs, "\n\n")
+			}
 		}
 	}
 	return it, true
@@ -507,7 +612,11 @@ func (it *codexItem) toolUse() Block {
 	case "imageView":
 		name, input = "Read", map[string]any{"file_path": it.Text}
 	case "collabAgentToolCall":
-		name, input = "Agent", map[string]any{"description": it.Tool, "prompt": it.Text}
+		desc := it.Tool
+		if it.Text != "" {
+			desc = oneLine(it.Text, 80)
+		}
+		name, input = "Agent", map[string]any{"description": desc, "subagent_type": it.Tool, "prompt": it.Text}
 	default:
 		name, input = it.Tool, it.Args
 	}
@@ -536,6 +645,8 @@ func (it *codexItem) toolResult() Block {
 		text = "已拒绝"
 	case it.Type == "fileChange" && text == "" && !failed:
 		text = "已应用"
+	case it.Type == "collabAgentToolCall" && text == "" && len(it.AgentIDs) > 0 && !failed:
+		text = "已派出子代理（" + strings.Join(it.AgentIDs, "、") + "）"
 	}
 	return Block{T: "tool_result", ID: it.ID, Text: clip(text, maxResultLen), IsError: failed}
 }
@@ -574,16 +685,52 @@ func (it *codexItem) entries(ts string) []Entry {
 // codexReader：一行一行读 rollout，攒出页面用的 Entry，顺带记下这一轮开没开着、上下文用了多少、现在的模型和权限。
 // 会话记录页一次读完（readCodexEntries），网页对话跟着文件往下读（chat_codex.go），用的是同一个。
 // 0.147 起每个条目都有一条 item_completed，用它；更老的文件没有，退回去拼 response_item
+// codexSub：主会话里派出的一个 Codex 子代理（tool_use id → 子线程 id）
+type codexSub struct {
+	call, prompt string
+	at           int64
+	agents       []string
+}
+
 type codexReader struct {
 	haveItems   bool // 见过 item_completed：之后不再拼 response_item
 	legacy      int  // 按老格式拼出来的条数（发现是新格式时这些要作废）
 	legacyUsers int  // 其中人说的话有几句
 
-	open    bool          // 这一轮开着
-	prompts int           // 这一轮里人说了几句：第二句起是中途插进去的
-	users   int           // 一共读到几句人说的话（网页刚发的那条进没进记录，见 queue.go 的 outbox）
-	turns   []int64       // 读到的「一轮结束」各花了多久（毫秒），调用方取走后清掉
-	usage   *ContextUsage // 最近一次 token_count
+	open      bool                 // 这一轮开着
+	prompts   int                  // 这一轮里人说了几句：第二句起是中途插进去的
+	users     int                  // 一共读到几句人说的话（网页刚发的那条进没进记录，见 queue.go 的 outbox）
+	turns     []int64              // 读到的「一轮结束」各花了多久（毫秒），调用方取走后清掉
+	usage     *ContextUsage        // 最近一次 token_count
+	subs      map[string]*codexSub // 派子代理的调用（toolUseId → 子线程）
+	subDone   map[string]bool      // 已明确结束 / 关闭的子代理线程 ID
+	spawnCall map[string]codexSub  // 老格式 function_call spawn_agent 的调用信息（call_id →）
+}
+
+func (cr *codexReader) noteCollab(it *codexItem, ts string) {
+	if cr.subs == nil {
+		cr.subs = map[string]*codexSub{}
+	}
+	if cr.subDone == nil {
+		cr.subDone = map[string]bool{}
+	}
+	tool := strings.ToLower(it.Tool)
+	if (tool == "spawnagent" || tool == "spawn_agent") && len(it.AgentIDs) > 0 && it.ID != "" {
+		cr.subs[it.ID] = &codexSub{call: it.ID, prompt: it.Text, at: stampedAt("", ts).t, agents: it.AgentIDs}
+	}
+	if tool == "closeagent" || tool == "close_agent" {
+		for _, id := range it.AgentIDs {
+			cr.subDone[id] = true
+		}
+	}
+	for id, st := range it.AgentStates {
+		switch st {
+		case "completed", "errored", "failed", "shutdown", "closed", "cancelled", "canceled", "notfound", "not_found":
+			cr.subDone[id] = true
+		case "running", "pendinginit", "pending_init":
+			delete(cr.subDone, id)
+		}
+	}
 }
 
 // line 读一行，返回它带来的 Entry。flip：这才发现文件是新格式的，之前按老格式拼的不算数，调用方清掉重来
@@ -629,6 +776,9 @@ func (cr *codexReader) line(line []byte) (out []Entry, flip bool) {
 			if !ok {
 				return nil, flip
 			}
+			if it.Type == "collabAgentToolCall" {
+				cr.noteCollab(it, l.Timestamp)
+			}
 			out = it.entries(l.Timestamp)
 			if it.Type == "userMessage" && len(out) > 0 {
 				cr.users++
@@ -656,6 +806,7 @@ func (cr *codexReader) line(line []byte) (out []Entry, flip bool) {
 			}
 		}
 	case "response_item":
+		cr.noteResponseSubagent(l.Payload, l.Timestamp)
 		if !cr.haveItems {
 			out = codexResponseItem(l.Payload, l.Timestamp)
 			cr.legacy += len(out)
@@ -668,6 +819,75 @@ func (cr *codexReader) line(line []byte) (out []Entry, flip bool) {
 		}
 	}
 	return out, flip
+}
+
+var codexSubIDRe = regexp.MustCompile(`"(?:agent_id|thread_id|id)"\s*:\s*"([0-9a-fA-F-]{36})"`)
+
+// noteResponseSubagent：从 response_item（function_call spawn_agent / close_agent）追踪子代理映射，兼容没有 collabAgentToolCall 的版本
+func (cr *codexReader) noteResponseSubagent(raw json.RawMessage, ts string) {
+	if !bytes.Contains(raw, []byte("spawn_agent")) && !bytes.Contains(raw, []byte("close_agent")) && len(cr.spawnCall) == 0 {
+		return
+	}
+	var r struct {
+		Type      string          `json:"type"`
+		Name      string          `json:"name"`
+		CallID    string          `json:"call_id"`
+		Arguments string          `json:"arguments"`
+		Output    json.RawMessage `json:"output"`
+	}
+	if json.Unmarshal(raw, &r) != nil {
+		return
+	}
+	switch r.Type {
+	case "function_call":
+		switch r.Name {
+		case "spawn_agent":
+			var args struct {
+				Message string `json:"message"`
+				Prompt  string `json:"prompt"`
+			}
+			_ = json.Unmarshal([]byte(r.Arguments), &args)
+			if cr.spawnCall == nil {
+				cr.spawnCall = map[string]codexSub{}
+			}
+			p := args.Message
+			if p == "" {
+				p = args.Prompt
+			}
+			cr.spawnCall[r.CallID] = codexSub{call: r.CallID, prompt: p, at: stampedAt("", ts).t}
+		case "close_agent":
+			var args struct {
+				ID      string `json:"id"`
+				AgentID string `json:"agent_id"`
+			}
+			_ = json.Unmarshal([]byte(r.Arguments), &args)
+			id := strings.ToLower(strings.TrimSpace(args.ID))
+			if id == "" {
+				id = strings.ToLower(strings.TrimSpace(args.AgentID))
+			}
+			if id != "" {
+				if cr.subDone == nil {
+					cr.subDone = map[string]bool{}
+				}
+				cr.subDone[id] = true
+			}
+		}
+	case "function_call_output":
+		sub, ok := cr.spawnCall[r.CallID]
+		if !ok {
+			return
+		}
+		delete(cr.spawnCall, r.CallID)
+		text := codexOutputText(r.Output)
+		if m := codexSubIDRe.FindStringSubmatch(text); m != nil {
+			sub.agents = []string{strings.ToLower(m[1])}
+			if cr.subs == nil {
+				cr.subs = map[string]*codexSub{}
+			}
+			cp := sub
+			cr.subs[sub.call] = &cp
+		}
+	}
 }
 
 // readCodexEntries 整个 rollout 转成 Entry 列表；太长的只留最后 limit 条

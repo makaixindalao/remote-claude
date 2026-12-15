@@ -2,6 +2,8 @@ package main
 
 import (
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -415,6 +417,66 @@ func TestWithCodexDefaults(t *testing.T) {
 	}
 	if m, e := codexDefaults([]byte(conf)); m != "gpt-6-luna" || e != "medium" {
 		t.Errorf("%q %q", m, e)
+	}
+}
+
+// Codex 子代理（source.subagent.thread_spawn + collabAgentToolCall）：主列表不单列、AgentsPanel 列出正在跑的、writeAgent 返回子代理记录
+func TestCodexSubagents(t *testing.T) {
+	codexDir := t.TempDir()
+	day := filepath.Join(codexDir, "sessions", "2026", "12", "15")
+	must(t, os.MkdirAll(day, 0o755))
+	const parentID = "11111111-2222-3333-4444-555555555555"
+	const childID = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+	parentPath := filepath.Join(day, "rollout-2026-12-15T10-00-00-"+parentID+".jsonl")
+	childPath := filepath.Join(day, "rollout-2026-12-15T10-00-01-"+childID+".jsonl")
+
+	parentDoc := strings.Join([]string{
+		`{"type":"session_meta","payload":{"id":"` + parentID + `","cwd":"/w/proj","originator":"codex-tui","timestamp":"2026-12-15T02:00:00Z","source":"cli"}}`,
+		`{"timestamp":"2026-12-15T02:00:01Z","type":"event_msg","payload":{"type":"item_completed","item":{"type":"collabAgentToolCall","id":"call_sub1","tool":"spawnAgent","prompt":"审查 auth.go","receiver_thread_ids":["` + childID + `"],"agents_states":{"` + childID + `":{"status":"running"}}}}}`,
+	}, "\n") + "\n"
+	childDoc := strings.Join([]string{
+		`{"type":"session_meta","payload":{"id":"` + childID + `","cwd":"/w/proj","originator":"codex-tui","timestamp":"2026-12-15T02:00:01Z","source":{"subagent":{"thread_spawn":{"parent_thread_id":"` + parentID + `","agent_nickname":"Reviewer","agent_role":"explorer"}}}}}`,
+		`{"timestamp":"2026-12-15T02:00:02Z","type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}`,
+		`{"timestamp":"2026-12-15T02:00:03Z","type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","id":"u1","text":"审查 auth.go"}}}`,
+		`{"timestamp":"2026-12-15T02:00:04Z","type":"event_msg","payload":{"type":"item_completed","item":{"type":"AgentMessage","id":"a1","text":"正在检查 token 校验"}}}`,
+	}, "\n") + "\n"
+	must(t, os.WriteFile(parentPath, []byte(parentDoc), 0o600))
+	must(t, os.WriteFile(childPath, []byte(childDoc), 0o600))
+
+	s := &Server{cfg: &Config{CodexDir: codexDir}}
+	if all := s.codexAll(); len(all) != 1 || all[0].id != parentID {
+		t.Fatalf("子代理不该列进主会话列表: %+v", all)
+	}
+	rm := &room{shells: -1, monitors: -1}
+	rm.syncCodexLocked(parentPath)
+	tasks := s.codexTasks(&rm.codex, parentID)
+	if len(tasks) != 1 || tasks[0].ToolUseID != "call_sub1" || tasks[0].AgentID != childID || tasks[0].Description != "Reviewer" || tasks[0].Type != "explorer" {
+		t.Fatalf("运行中的 Codex 子代理: %+v", tasks)
+	}
+	// 通过 writeAgent 按 toolUseId 拉取子代理过程
+	rec := httptest.NewRecorder()
+	s.writeAgent(rec, httptest.NewRequest("GET", "/api/chats/cx-p/agent?tool=call_sub1", nil), parentPath, "/w/proj")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("writeAgent: %d %s", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		AgentID string `json:"agentId"`
+		Page    struct {
+			Entries []Entry `json:"entries"`
+		} `json:"page"`
+	}
+	must(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	if resp.AgentID != childID || len(resp.Page.Entries) != 2 || resp.Page.Entries[1].Blocks[0].Text != "正在检查 token 校验" {
+		t.Fatalf("子代理记录: %+v", resp)
+	}
+	// 收到 completed 状态后不再显示在运行列表里
+	f, err := os.OpenFile(parentPath, os.O_APPEND|os.O_WRONLY, 0)
+	must(t, err)
+	_, _ = f.WriteString(`{"timestamp":"2026-12-15T02:00:10Z","type":"event_msg","payload":{"type":"item_completed","item":{"type":"collabAgentToolCall","id":"call_w1","tool":"wait","receiver_thread_ids":["` + childID + `"],"agents_states":{"` + childID + `":{"status":"completed","message":"没有问题"}}}}}` + "\n")
+	_ = f.Close()
+	rm.syncCodexLocked(parentPath)
+	if tasks := s.codexTasks(&rm.codex, parentID); len(tasks) != 0 {
+		t.Fatalf("完成后不应再列为运行中: %+v", tasks)
 	}
 }
 

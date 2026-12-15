@@ -2,6 +2,7 @@ package main
 
 import (
 	"database/sql"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"os"
@@ -446,6 +447,258 @@ func TestAgyChatCommand(t *testing.T) {
 	got = s.agyChatCommand("", ChatStart{Model: "default", PermissionMode: "bypassPermissions"})
 	if want := "env -u TMUX -u TMUX_PANE 'agy' --dangerously-skip-permissions"; got != want {
 		t.Fatalf("默认模型 + bypass：%s", got)
+	}
+}
+
+// agy 上下文用量（ModelUsageStats: input + cache_read）、checkpoint 压缩清零、ask_question 映射
+func TestAgyContextCheckpointAndAsk(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "c.db")
+	db := agyTestDB(t, path)
+	putStep(t, db, 0, userStep("帮我看下"))
+	metaUsage := stepMeta(1795239740, nil).msg(pbMetaUsage, pb().num(pbUsageInput, 4000).num(pbUsageOutput, 500).num(pbUsageCacheRead, 396000))
+	putStep(t, db, 1, pb().num(pbStepType, agyStepPlanner).num(pbStepStatus, agyStDone).msg(pbStepMeta, metaUsage).msg(pbStepPlanner, pb().str(pbPlanResponse, "好的")))
+	putStep(t, db, 2, toolStep(agyStDone, "call_q", "ask_question", `{"questions":[{"question":"用哪种？","options":["方案 A","方案 B"],"is_multi_select":false}]}`, "Answer: 方案 A"))
+
+	rm := &room{}
+	rm.syncAgyLocked(path, false)
+	if rm.usage == nil || rm.usage.TotalTokens != 400_000 {
+		t.Fatalf("agy 上下文用量不对: %+v", rm.usage)
+	}
+	h := newChatHub(&Server{})
+	if u := h.contextLocked(rm, agentState{Agent: agentAgy}, ChatInfo{ResolvedModel: "gemini-4-neon"}); u == nil || u.MaxTokens != 1_000_000 || int(u.Percentage) != 40 {
+		t.Fatalf("Gemini 1M 窗口: %+v", u)
+	}
+	if u := h.contextLocked(rm, agentState{Agent: agentAgy}, ChatInfo{ResolvedModel: "mystery-model"}); u == nil || u.TotalTokens != 400_000 || u.MaxTokens != 1_000_000 {
+		t.Fatalf("超 200k 兜底 1M: %+v", u)
+	}
+	// ask_question 映射为 AskUserQuestion
+	foundAsk := false
+	for _, e := range rm.entries {
+		for _, b := range e.Blocks {
+			if b.T == "tool_use" && b.Name == "AskUserQuestion" && strings.Contains(string(b.Input), `"label":"方案 A"`) {
+				foundAsk = true
+			}
+		}
+	}
+	if !foundAsk {
+		t.Fatalf("ask_question 应映射为 AskUserQuestion: %+v", rm.entries)
+	}
+	// checkpoint 完成：清掉压缩前用量并输出 note
+	putStep(t, db, 3, pb().num(pbStepType, agyStepCheckpoint).num(pbStepStatus, agyStDone).msg(pbStepMeta, stepMeta(1795239750, nil)))
+	time.Sleep(10 * time.Millisecond)
+	added, _, _ := rm.syncAgyLocked(path, false)
+	if rm.usage != nil {
+		t.Fatalf("checkpoint 后应清掉压缩前 usage: %+v", rm.usage)
+	}
+	if len(added) != 1 || added[0].Role != "note" || added[0].Blocks[0].Text != "上下文已压缩" {
+		t.Fatalf("checkpoint note: %+v", added)
+	}
+}
+
+// agy 状态防误报「已完成」：conversation_summaries 滞后停在 IDLE、并行工具调用、刚跑完工具/瞬时重试思考空档、
+// 后台命令后面跟着已完成的 planner、以及 TUI 底栏 esc to cancel
+func TestAgyRunningNotMarkedDone(t *testing.T) {
+	root, agyDir := t.TempDir(), t.TempDir()
+	sum := summariesDB(t, agyDir)
+	const id = "660a468c-004a-44b8-9408-6cd8a6c6b2a7"
+	putSummary(t, sum, id, root, "CASCADE_RUN_STATUS_IDLE", "", "")
+	dbPath := filepath.Join(agyDir, "conversations", id+".db")
+	db := agyTestDB(t, dbPath)
+	s := &Server{cfg: &Config{AgyDir: agyDir, Root: root}}
+	now := time.Now().Unix()
+	at := func(st *pbw, sec int64) *pbw {
+		return st.msg(pbStepMeta, stepMeta(sec, nil))
+	}
+
+	probe := func(live agyLive) agentProbe {
+		var p agentProbe
+		p.Health = &AgentHealth{Level: "ok"}
+		p.scanInfo = scanInfo{Agent: agentAgy, Status: "idle"}
+		s.agyConvState(&p, id, live)
+		return p
+	}
+
+	// 1. summaries 停在 IDLE，但有前台 planner GENERATING：必须是 busy，不能算 shell 或 done
+	putStep(t, db, 0, userStep("开始重构"))
+	putStep(t, db, 1, at(plannerStep(agyStGenerating, "", ""), now))
+	if p := probe(agyLive{where: "终端里"}); p.Status != "busy" {
+		t.Fatalf("planner GENERATING 应为 busy: %+v", p.scanInfo)
+	}
+
+	// 2. 并行工具调用：step 2 还在 RUNNING，step 3 先 DONE 了 —— 仍应识别 step 2 在跑
+	putStep(t, db, 1, at(plannerStep(agyStDone, "先查文件", ""), now))
+	putStep(t, db, 2, toolStep(agyStRunning, "c_slow", "run_command", `{"CommandLine":"go test ./..."}`, ""))
+	putStep(t, db, 3, toolStep(agyStDone, "c_fast", "read_file", `{"Path":"/a.go"}`, "pkg"))
+	if p := probe(agyLive{where: "终端里"}); p.Status != "busy" || p.Activity != "tool:Bash" {
+		t.Fatalf("并行调用未完成步应为 busy tool:Bash: %+v", p.scanInfo)
+	}
+
+	// 3. 并行工具调用：step 2 变成 WAITING 等批准，step 3 已 DONE —— 应识别 step 2 在等批准
+	putStep(t, db, 2, waitingStep(now, "c_slow", "rm -rf dist"))
+	if p := probe(agyLive{where: "终端里"}); p.Status != "waiting" || !strings.Contains(p.Detail, "rm -rf dist") {
+		t.Fatalf("并行调用 WAITING 步应为 waiting: %+v", p.scanInfo)
+	}
+
+	// 4. step 2 跑完（DONE）进入模型思考空档，summaries 仍是 IDLE：不能误判成 idle/done
+	putStep(t, db, 2, toolStep(agyStDone, "c_slow", "run_command", `{"CommandLine":"go test ./..."}`, "ok"))
+	if p := probe(agyLive{where: "终端里"}); p.Status != "busy" {
+		t.Fatalf("工具刚跑完思考空档应保持 busy: %+v", p.scanInfo)
+	}
+
+	// 5. 瞬时重试错误（should_show_user=false）同样仍在跑，不能误判为已完成
+	putStep(t, db, 4, errStep(now, "API error (attempt 1): stream EOF", false))
+	if p := probe(agyLive{where: "终端里"}); p.Status != "busy" {
+		t.Fatalf("瞬时重试错误应保持 busy: %+v", p.scanInfo)
+	}
+
+	// 6. 真正输出最终回复后，回到 idle
+	putStep(t, db, 5, at(plannerStep(agyStDone, "", "全部重构完成。"), now))
+	if p := probe(agyLive{where: "终端里"}); p.Status != "idle" || p.Detail != "全部重构完成。" {
+		t.Fatalf("最终回复完成后应为 idle: %+v", p.scanInfo)
+	}
+
+	// 7. 即使 summaries=IDLE 且最后是已完成回复，只要 TUI 底栏写着 esc to cancel（paneBusy），也保持 busy
+	if p := probe(agyLive{where: "终端里", paneBusy: true}); p.Status != "busy" {
+		t.Fatalf("paneBusy=true 应保持 busy: %+v", p.scanInfo)
+	}
+
+	// 8. 后台命令（带 task_details 且 RUNNING）后面跟着已完成 planner，即使 live.tasks=false 也应标 shell（后台运行中）
+	bg := toolStep(agyStRunning, "c_bg", "run_command", `{"CommandLine":"sleep 60","toolSummary":"Long task"}`, "")
+	bg.msg(pbStepTask, pb().str(pbTaskID, id+"/task-6").str(pbTaskCommand, "sleep 60").str(pbTaskTitle, "Long task").msg(pbTaskBgAt, ts(now)))
+	putStep(t, db, 6, bg)
+	putStep(t, db, 7, at(plannerStep(agyStDone, "", "已转入后台运行。"), now))
+	if p := probe(agyLive{where: "终端里"}); p.Status != "shell" {
+		t.Fatalf("后台任务仍在跑时应为 shell 而非 idle/done: %+v", p.scanInfo)
+	}
+
+	// 9. agyPaneState 识别各种 TUI 底栏
+	const agyPaneRunning = "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n" +
+		"> \n" +
+		"────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n" +
+		"esc to cancel                                                                       auto · Gemini 4 Neon · xhigh\n"
+	if tasks, subs, busy, idle := agyPaneState(agyPaneRunning); tasks || subs || !busy || idle {
+		t.Fatalf("运行中窗格: tasks=%v subs=%v busy=%v idle=%v", tasks, subs, busy, idle)
+	}
+	if tasks, subs, busy, idle := agyPaneState(agyPaneIdle); tasks || subs || busy || !idle {
+		t.Fatalf("空闲窗格: tasks=%v subs=%v busy=%v idle=%v", tasks, subs, busy, idle)
+	}
+	if tasks, subs, busy, idle := agyPaneState(agyPaneTasks); !tasks || subs || busy || !idle {
+		t.Fatalf("后台任务窗格: tasks=%v subs=%v busy=%v idle=%v", tasks, subs, busy, idle)
+	}
+	if tasks, subs, busy, idle := agyPaneState(agyPaneSubCard); tasks || !subs || busy || idle {
+		t.Fatalf("子代理审批窗格不应误判主代理 busy: tasks=%v subs=%v busy=%v idle=%v", tasks, subs, busy, idle)
+	}
+}
+
+// agy 排队消息显示：网页发送时在忙立刻转「排队中」（不 4s 消失）、brain/.../messages/undelivered 待投递用户消息、
+// steps 里 status=QUEUED、与 outbox 去重及落盘后精确消掉
+func TestAgyQueuedMessages(t *testing.T) {
+	root, agyDir := t.TempDir(), t.TempDir()
+	sum := summariesDB(t, agyDir)
+	const id = "770a468c-004a-44b8-9408-6cd8a6c6b2a7"
+	putSummary(t, sum, id, root, "CASCADE_RUN_STATUS_RUNNING", "", "")
+	dbPath := filepath.Join(agyDir, "conversations", id+".db")
+	db := agyTestDB(t, dbPath)
+	putStep(t, db, 0, userStep("先跑任务"))
+	putStep(t, db, 1, toolStep(agyStRunning, "c1", "run_command", `{"CommandLine":"sleep 30"}`, ""))
+
+	s := &Server{cfg: &Config{AgyDir: agyDir, Root: root}, status: newStatusStore(t.TempDir())}
+	s.chats = newChatHub(s)
+	s.status.scanned("ag-app", scanInfo{Agent: agentAgy, SessionID: id, Cwd: root, Transcript: dbPath, Status: "busy"}, "测试")
+
+	texts := func(q []QueuedMsg) (out []string) {
+		for _, m := range q {
+			out = append(out, m.State+":"+m.Text)
+		}
+		return
+	}
+
+	// 1. 网页发两条消息到正在跑的 agy：发送中 → outboxSent 后立刻变成「排队中」，超过 outboxGrace 也不消失
+	o1 := s.chats.outboxAdd("ag-app", "顺便跑下测试", 0)
+	o2 := s.chats.outboxAdd("ag-app", "再提交一下", 0)
+	s.chats.outboxSent("ag-app", o1, nil)
+	s.chats.outboxSent("ag-app", o2, nil)
+	rm := s.chats.room("ag-app")
+	rm.mu.Lock()
+	rm.outbox[0].sent -= (outboxGrace + 10*time.Second).Milliseconds()
+	rm.outbox[1].sent -= (outboxGrace + 10*time.Second).Milliseconds()
+	q := rm.queueLocked("running")
+	rm.mu.Unlock()
+	if got := strings.Join(texts(q), "|"); got != "queued:顺便跑下测试|queued:再提交一下" {
+		t.Fatalf("agy 忙时发的消息应持续显示排队中: %s", got)
+	}
+
+	// 2. agy 写进 brain/<id>/.system_generated/messages/undelivered：与 outbox 同文自动去重，不重复显示；
+	// 另外塞一条 TUI 直接排进来的用户消息 + 一条非 user 的 task 通知（应忽略）+ 一条已读（read.json，应忽略）
+	msgDir := filepath.Join(agyDir, "brain", id, ".system_generated", "messages")
+	undelDir := filepath.Join(msgDir, "undelivered")
+	must(t, os.MkdirAll(undelDir, 0o755))
+	writeUndel := func(mid, sender, text string, read bool) {
+		payload := base64.StdEncoding.EncodeToString(userStep(text).b)
+		rec := map[string]any{
+			"id":          mid,
+			"recipient":   id,
+			"sender":      sender,
+			"priority":    "MESSAGE_PRIORITY_HIGH",
+			"timestamp":   time.Now().UTC().Format(time.RFC3339Nano),
+			"stepPayload": payload,
+		}
+		data, _ := json.Marshal(rec)
+		must(t, os.WriteFile(filepath.Join(msgDir, mid+".json"), data, 0o600))
+		must(t, os.WriteFile(filepath.Join(undelDir, mid), nil, 0o600))
+		if read {
+			must(t, os.WriteFile(filepath.Join(msgDir, "read.json"), []byte(`{"`+mid+`":true}`), 0o600))
+		}
+	}
+	// 带附件块的 undelivered 与 outbox 里的纯文本也应去重
+	writeUndel("m-dup", "user", "顺便跑下测试\n\n<attachments>\n- a.png\n</attachments>", false)
+	writeUndel("m-tui", "user", "终端里直接排的一条", false)
+	writeUndel("m-task", id+"/task-1", "任务完了", false)
+	writeUndel("m-read", "user", "早就读过了", true)
+
+	a, _ := s.status.get("ag-app")
+	rm.mu.Lock()
+	s.chats.syncRoomLocked(rm, a)
+	q = rm.queueLocked("running")
+	rm.mu.Unlock()
+	got := texts(q)
+	if len(got) != 3 || !strings.HasPrefix(got[0], "queued:顺便跑下测试") || got[1] != "queued:终端里直接排的一条" || got[2] != "queued:再提交一下" {
+		t.Fatalf("undelivered 与 outbox 合并去重不对: %v", got)
+	}
+
+	// 3. steps 表里 status=QUEUED 的用户步：暂不落成正式 Entry，显示在排队中；改成 DONE 后再进记录并消掉对应 outbox
+	queuedStep := pb().num(pbStepType, agyStepUser).num(pbStepStatus, agyStQueued).msg(pbStepMeta, stepMeta(time.Now().Unix(), nil)).
+		msg(pbStepUser, pb().str(pbUserResponse, "步骤里排着的").num(pbUserQueued, 1))
+	putStep(t, db, 2, queuedStep)
+	time.Sleep(10 * time.Millisecond)
+	rm.mu.Lock()
+	added, _, _ := s.chats.syncRoomLocked(rm, a)
+	q = rm.queueLocked("running")
+	rm.mu.Unlock()
+	if len(added) != 0 {
+		t.Fatalf("status=QUEUED 不应提前出正式 Entry: %+v", added)
+	}
+	if !strings.Contains(strings.Join(texts(q), "|"), "queued:步骤里排着的") {
+		t.Fatalf("status=QUEUED 应在队列里显示排队中: %v", texts(q))
+	}
+
+	// 投递：删掉 m-dup 占位，把 step 2 改成 DONE，同时把「顺便跑下测试」落到 step 3
+	_ = os.Remove(filepath.Join(undelDir, "m-dup"))
+	doneStep := pb().num(pbStepType, agyStepUser).num(pbStepStatus, agyStDone).msg(pbStepMeta, stepMeta(time.Now().Unix(), nil)).
+		msg(pbStepUser, pb().str(pbUserResponse, "步骤里排着的").num(pbUserQueued, 1))
+	putStep(t, db, 2, doneStep)
+	putStep(t, db, 3, userStep("顺便跑下测试"))
+	time.Sleep(10 * time.Millisecond)
+	rm.mu.Lock()
+	added, _, _ = s.chats.syncRoomLocked(rm, a)
+	q = rm.queueLocked("running")
+	rm.mu.Unlock()
+	if len(added) != 2 || !added[0].Mid || added[0].Blocks[0].Text != "步骤里排着的" || added[1].Blocks[0].Text != "顺便跑下测试" {
+		t.Fatalf("投递后应进入正式记录: %+v", added)
+	}
+	// 「顺便跑下测试」已精确消掉，「再提交一下」与「终端里直接排的一条」仍在排队中
+	if got := strings.Join(texts(q), "|"); got != "queued:终端里直接排的一条|queued:再提交一下" {
+		t.Fatalf("投递第一条后剩余队列不对: %s", got)
 	}
 }
 

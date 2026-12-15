@@ -18,6 +18,7 @@ export type ChatLive = {
   context?: ContextUsage
   activity?: string
   agent?: Agent
+  title?: string
   agents?: Subagent[]
   skew?: number
 }
@@ -28,7 +29,15 @@ onHostChange(() => byChat.clear()) // 两台机器上的对话可以同名
 
 export function publishChat(id: string, v: ChatLive) {
   const old = byChat.get(id)
-  if (old?.context === v.context && old?.activity === v.activity && old?.agent === v.agent && old?.agents === v.agents && old?.skew === v.skew) return
+  if (
+    old?.context === v.context &&
+    old?.activity === v.activity &&
+    old?.agent === v.agent &&
+    old?.title === v.title &&
+    old?.agents === v.agents &&
+    old?.skew === v.skew
+  )
+    return
   byChat.set(id, v)
   subs.forEach((f) => f())
 }

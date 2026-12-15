@@ -4,6 +4,8 @@ import (
 	"cmp"
 	"database/sql"
 	"fmt"
+	"math"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -80,19 +82,74 @@ func (s *Server) agyConvOf(pid int) string {
 // agyTail：会话库的最后 n 步，按步骤号从小到大
 func agyTail(path string, n int) []agyStep {
 	var out []agyStep
-	_ = agyQuery(path, "SELECT idx, step_type, status, step_payload FROM steps ORDER BY idx DESC LIMIT ?", []any{n},
+	_ = agyQuery(path, "SELECT idx, step_type, status, step_payload, metadata FROM steps ORDER BY idx DESC LIMIT ?", []any{n},
 		func(r *sql.Rows) error {
 			var st agyStep
-			var payload []byte
-			if err := r.Scan(&st.idx, &st.typ, &st.status, &payload); err != nil {
+			var payload, meta []byte
+			if err := r.Scan(&st.idx, &st.typ, &st.status, &payload, &meta); err != nil {
 				return err
 			}
 			st.pb = pbParse(payload)
+			if !st.pb.has(pbStepMeta) && len(meta) > 0 {
+				st.pb[pbStepMeta] = []pbVal{{b: meta}}
+			}
 			out = append(out, st)
 			return nil
 		})
 	slices.Reverse(out)
 	return out
+}
+
+// agyDBMtime：会话库主文件与 -wal 中最新的修改时间（毫秒），不存在为 0
+func agyDBMtime(path string) int64 {
+	var mt int64
+	for _, p := range []string{path, path + "-wal"} {
+		if fi, err := os.Stat(p); err == nil {
+			mt = max(mt, fi.ModTime().UnixMilli())
+		}
+	}
+	return mt
+}
+
+// agyMidTurnStep：当会话目录 status 滞后/停在 IDLE 且没有 TUI / Orca 明确结论时，
+// 判断最近一步是否明显处于一轮中途（刚收到用户消息/工具结果/后台唤醒/瞬时重试错误，模型还没写出下一段回复）
+func agyMidTurnStep(st agyStep) bool {
+	if st.pb == nil {
+		return false
+	}
+	switch {
+	case st.typ == agyStepError || st.pb.has(pbStepErrMsg):
+		// agy 自己重试着的瞬时错误（should_show_user 未设）：还没停下
+		return agyErrorText(st) == ""
+	case st.typ == agyStepUser || st.pb.has(pbStepUser):
+		return st.status == agyStDone
+	case st.typ == agyStepSystem || st.pb.has(pbStepSystem):
+		return st.status == agyStDone
+	case st.typ == agyStepPlanner || st.pb.has(pbStepPlanner):
+		if st.status != agyStDone {
+			return false
+		}
+		pl := st.pb.msg(pbStepPlanner)
+		// 只有思考/准备调工具、没有面向用户的回复文本：下一刻会写工具步
+		return strings.TrimSpace(cmp.Or(pl.str(pbPlanModified), pl.str(pbPlanResponse))) == ""
+	default:
+		// 刚跑完一个工具（DONE，非取消/出错/打断），模型正在基于工具结果思考下一步
+		if st.status != agyStDone {
+			return false
+		}
+		_, name, _ := agyCall(st)
+		return name != ""
+	}
+}
+
+// agyStepDoing：从某个未完成步骤提取工具名与「正在做什么」描述
+func agyStepDoing(st agyStep) (tool, doing string) {
+	_, name, args := agyCall(st)
+	if name == "" {
+		return "", ""
+	}
+	n, input := agyTool(name, args)
+	return n, agyDoing(n, input, st.meta().str(pbMetaSummary))
 }
 
 // agyWaitingFor：等批准的那一步在等什么（requested_interaction 里的 permission：action + target）
@@ -122,28 +179,31 @@ func (s *Server) probeAgy(pid int, t *TmuxSession, prev agentState) agentProbe {
 	// 状态栏：模型、effort、权限模式。网页上刚切的（3 秒内）比它新，先留着（见 statusStore.scanned）；
 	// 刚起来那几秒状态栏还没画全（见 agyWarmup），不看
 	warm := procStartMs(pid) == 0 || time.Since(time.UnixMilli(procStartMs(pid))) > agyWarmup
-	tasks := false // 状态栏上写着有后台任务 / 子代理在跑
-	if pane, err := s.capturePane(t.Name); err == nil && warm {
-		if lines := paneLines(pane); len(lines) > 0 {
-			tasks = agyTasksRe.MatchString(lines[len(lines)-1]) || agySubsRe.MatchString(lines[len(lines)-1])
-		}
-		if mode, model, effort, ok := agyFooter(pane); ok {
-			if m, _, ok := s.agyResolve(model); ok {
-				model = m.Slug
+	tasks, paneBusy, paneIdle := false, false, false // 状态栏上写着有后台任务/子代理、esc to cancel、? for shortcuts
+	if pane, err := s.capturePane(t.Name); err == nil {
+		pt, ps, pb, pi := agyPaneState(pane)
+		if warm {
+			tasks, paneBusy, paneIdle = pt || ps, pb, pi
+			if mode, model, effort, ok := agyFooter(pane); ok {
+				if m, _, ok := s.agyResolve(model); ok {
+					model = m.Slug
+				}
+				p.Model, p.Effort, p.Mode = model, effort, mode
+				p.SettingsAt = time.Now().Add(-3 * time.Second).UnixMilli()
+				h.Model = strings.TrimSpace(model + " " + effort)
+				if mm, _, ok := s.agyResolve(model); ok {
+					h.Model = strings.TrimSpace(mm.Name + " " + effort)
+				}
 			}
-			p.Model, p.Effort, p.Mode = model, effort, mode
-			p.SettingsAt = time.Now().Add(-3 * time.Second).UnixMilli()
-			h.Model = strings.TrimSpace(model + " " + effort)
-			if mm, _, ok := s.agyResolve(model); ok {
-				h.Model = strings.TrimSpace(mm.Name + " " + effort)
-			}
+		} else {
+			paneBusy = pb
 		}
 	}
 	if slices.Contains(procArgs(pid), "--dangerously-skip-permissions") {
 		p.Mode = "bypassPermissions"
 	}
 	if id := s.agyConvOf(pid); id != "" {
-		s.agyConvState(&p, id, agyLive{tasks: tasks, where: "终端里", pid: pid})
+		s.agyConvState(&p, id, agyLive{tasks: tasks, paneBusy: paneBusy, paneIdle: paneIdle, where: "终端里", pid: pid})
 	}
 	if p.Cwd == "" {
 		p.Cwd, _ = procCwd(pid)
@@ -155,10 +215,12 @@ func (s *Server) probeAgy(pid int, t *TmuxSession, prev agentState) agentProbe {
 
 // agyLive：会话库以外看得到的这个 agy 现在的样子
 type agyLive struct {
-	tasks bool   // 这一轮完了、后台还有任务在跑（TUI 状态栏上写着 / Orca 说在监视后台）
-	where string // 要你批准时去哪儿处理：「终端里」/「 Orca 里」（跟在「在」后面）
-	lead  string // Orca 说的主代理状态（working / blocked / waiting / done），以它为准；空的 = 看会话库
-	pid   int    // 开着这个会话的 agy 进程；不知道是 0（Orca 的对话）。认子代理还在不在跑要用
+	tasks    bool   // 这一轮完了、后台还有任务在跑（TUI 状态栏上写着 / Orca 说在监视后台）
+	paneBusy bool   // TUI 状态栏左下写着 esc to cancel（且不是只有子代理在跑）：主对话正在跑
+	paneIdle bool   // TUI 状态栏左下写着 ? for shortcuts：TUI 明确闲着
+	where    string // 要你批准时去哪儿处理：「终端里」/「 Orca 里」（跟在「在」后面）
+	lead     string // Orca 说的主代理状态（working / blocked / waiting / done），以它为准；空的 = 看会话库
+	pid      int    // 开着这个会话的 agy 进程；不知道是 0（Orca 的对话）。认子代理还在不在跑要用
 }
 
 // agyConvState：按会话库 id 填 p 的会话、状态（这一轮开没开着、在干什么、最后一句回复）
@@ -169,11 +231,75 @@ func (s *Server) agyConvState(p *agentProbe, id string, live agyLive) {
 	sum, _ := s.agyLookup(id)
 	path := s.agyDBPath(id)
 	p.SessionID, p.Cwd, p.Transcript, p.Title = id, sum.cwd, path, sum.title
-	tail := agyTail(path, 12)
+	tail := agyTail(path, 20)
 	var r agyReader
 	r.steps(tail)
-	waiting, tool, doing := r.pending()
-	running := agyRunning(sum.status)
+	var procSince int64
+	if live.pid > 0 {
+		procSince = procStartMs(live.pid)
+	}
+	dbMtime := agyDBMtime(path)
+	dbFresh := dbMtime > 0 && time.Since(time.UnixMilli(dbMtime)) < agentStale
+	dbRecent := dbMtime > 0 && time.Since(time.UnixMilli(dbMtime)) < 2*time.Minute
+	stepFromLive := func(st agyStep) bool {
+		if procSince > 0 {
+			return st.at() == 0 || st.at() >= procSince-2000
+		}
+		return dbFresh
+	}
+	// 扫整段 tail（不只是最后一步）：并行工具调用里前一个还在 WAITING/RUNNING、后一个先 DONE 了，也能准确认出
+	var waitStep, activeStep, lastNonQueued *agyStep
+	for i := len(tail) - 1; i >= 0; i-- {
+		st := tail[i]
+		if st.status != agyStQueued && lastNonQueued == nil {
+			s := st
+			lastNonQueued = &s
+		}
+		if agyFinal(st.status) || st.status == 0 || st.status == agyStQueued {
+			continue
+		}
+		if !stepFromLive(st) {
+			continue
+		}
+		if st.status == agyStWaiting {
+			if waitStep == nil {
+				s := st
+				waitStep = &s
+			}
+			continue
+		}
+		// 带着 task_details 的是转到后台的命令（进 r.bg）；其余未完成步骤都是前台正在跑的（planner / checkpoint / 工具）
+		if !st.pb.has(pbStepTask) && activeStep == nil {
+			s := st
+			activeStep = &s
+		}
+	}
+	waiting := waitStep != nil
+	tool, doing := "", ""
+	if activeStep != nil {
+		tool, doing = agyStepDoing(*activeStep)
+	} else if waitStep != nil {
+		tool, doing = agyStepDoing(*waitStep)
+	}
+	// 还在跑的后台命令（过滤掉上一个崩溃进程留下的）
+	var liveBg []agyBg
+	for _, b := range r.bg {
+		if procSince > 0 && b.at > 0 && b.at < procSince-2000 {
+			continue
+		}
+		if procSince == 0 && !dbFresh && !live.tasks {
+			continue
+		}
+		liveBg = append(liveBg, b)
+	}
+	// 判断是否在跑：conversation_summaries 里的 status 在后台任务唤醒续跑后经常不改回 RUNNING，
+	// 结合 TUI 的 esc to cancel、未完成前台步骤、以及刚写完工具结果/重试错误后的思考空档一起判断
+	running := agyRunning(sum.status) || live.paneBusy
+	if activeStep != nil {
+		running = true
+	} else if !running && live.lead == "" && !live.paneIdle && dbRecent && lastNonQueued != nil && stepFromLive(*lastNonQueued) && agyMidTurnStep(*lastNonQueued) {
+		running = true
+	}
 	switch live.lead {
 	case "working":
 		running = true
@@ -182,6 +308,11 @@ func (s *Server) agyConvState(p *agentProbe, id string, live agyLive) {
 	}
 	if r.last.pb != nil {
 		p.turnAt = r.last.at()
+	}
+	if p.Health != nil && r.usage != nil && r.usage.TotalTokens > 0 {
+		if win := agyContextWindow(cmp.Or(p.Model, p.Health.Model), r.usage.TotalTokens, r.peak); win > 0 {
+			p.Health.Context = max(int(math.Round(float64(r.usage.TotalTokens)*100/float64(win))), 1)
+		}
 	}
 	// 子代理要批准什么的时候主会话自己是闲着的（在等它们）：看还在跑的子代理，有在等你的就是「等你」
 	var kids []agyChild
@@ -192,7 +323,7 @@ func (s *Server) agyConvState(p *agentProbe, id string, live agyLive) {
 	switch {
 	case waiting:
 		p.Status = "waiting"
-		p.Detail = "在" + live.where + "等你" + agyWaitingFor(r.last)
+		p.Detail = "在" + live.where + "等你" + agyWaitingFor(*waitStep)
 	case childWaits:
 		p.Status = "waiting"
 		who := agyChildName(child)
@@ -214,17 +345,22 @@ func (s *Server) agyConvState(p *agentProbe, id string, live agyLive) {
 	case running:
 		p.Status = "busy"
 		switch {
+		case activeStep != nil && activeStep.typ == agyStepCheckpoint:
+			p.Activity, p.Doing = "compacting", "正在压缩上下文"
 		case tool != "":
 			p.Activity, p.Doing = "tool:"+tool, doing
 		default:
 			p.Activity, p.Doing = "thinking", "思考中"
 		}
-	case live.tasks || len(kids) > 0 || (live.lead == "" && r.last.pb != nil && !agyFinal(r.last.status) && r.last.status != 0):
+	case live.tasks || len(kids) > 0 || (live.lead != "done" && len(liveBg) > 0):
 		// 这一轮完了（输入框空着等你），转到后台的命令 / 子代理还在跑（跑完了 agy 会接着处理）：和 claude 的一样算「后台运行中」
 		p.Status = "shell"
 		p.Doing = doing
 		if len(kids) > 0 {
 			p.Doing = cmp.Or(doing, agyChildName(kids[0])+"在跑")
+		} else if len(liveBg) > 0 {
+			b := liveBg[0]
+			p.Doing = cmp.Or(doing, oneLine(cmp.Or(b.title, b.command), 100))
 		}
 	default:
 		p.Status = "idle"

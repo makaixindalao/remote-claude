@@ -435,6 +435,71 @@ func (rm *room) syncCodexLocked(path string) (added []Entry, reset bool, turns [
 	return added, reset, turns
 }
 
+// codexTasks：Codex 对话里还在跑的子代理（给对话页 AgentsPanel 用）。
+// 优先读子代理自己的 rollout 最后一截看 open / doing()；在主会话里已经收到 completed / shutdown 的跳过
+func (s *Server) codexTasks(r *codexReader, sessionID string) []Subagent {
+	if s == nil {
+		return []Subagent{}
+	}
+	byAgent := map[string]*codexSub{}
+	for _, sub := range r.subs {
+		for _, id := range sub.agents {
+			byAgent[id] = sub
+		}
+	}
+	seen := map[string]bool{}
+	var files []codexFile
+	for _, f := range s.codexChildren(sessionID) {
+		seen[f.id] = true
+		files = append(files, f)
+	}
+	for id := range byAgent {
+		if !seen[id] {
+			if f, ok := s.codexByID(id); ok {
+				seen[id] = true
+				files = append(files, f)
+			}
+		}
+	}
+	out := []Subagent{}
+	now := time.Now()
+	for _, f := range files {
+		if r.subDone[f.id] {
+			continue
+		}
+		if f.mtime > 0 && now.Sub(time.UnixMilli(f.mtime)) > agentStale {
+			continue
+		}
+		live := readCodexLive(f.path)
+		if !live.open {
+			continue
+		}
+		_, doing := live.doing()
+		sub := byAgent[f.id]
+		sa := Subagent{
+			ToolUseID:  "codex:" + f.id,
+			AgentID:    f.id,
+			Type:       cmp.Or(f.subRole, "subagent"),
+			Background: true,
+			StartedAt:  f.created,
+			Step:       doing,
+			UpdatedAt:  f.mtime,
+		}
+		if sub != nil {
+			sa.ToolUseID = cmp.Or(sub.call, sa.ToolUseID)
+			if sa.StartedAt == 0 {
+				sa.StartedAt = sub.at
+			}
+			sa.Description = cmp.Or(f.subName, oneLine(sub.prompt, 80))
+		} else {
+			sa.Description = cmp.Or(f.subName, s.codexTitle(f.path))
+		}
+		out = append(out, sa)
+	}
+	slices.SortFunc(out, func(a, b Subagent) int { return cmp.Compare(a.StartedAt, b.StartedAt) })
+	return out
+}
+
 // lookAtCodexPane：codex 的 lookAtPane —— 输入框在不在、弹着的选择列表是什么。
 // 名称、模型、权限都不从窗格上读：会话记录里有（扫的时候记进状态里了）
 func (h *chatHub) lookAtCodexPane(rm *room) {

@@ -162,6 +162,9 @@ func (o *orcaHub) fetchChats(terms map[string]*orcaTerm) error {
 				if cs.MainAgent != nil {
 					t.Lead = cs.MainAgent.State
 				}
+				if t.Lead == "" && cs.State == "working" && !t.Background {
+					t.Lead = "working"
+				}
 			}
 			if terms[t.Name] != nil {
 				continue // 和终端撞了名（不该有）：终端先来的，留着它
@@ -306,19 +309,32 @@ func (s *Server) scanOrcaChat(t *TmuxSession, a agentState, known bool) {
 	}
 	if o.Agent == agentAgy {
 		p := s.probeOrcaAgy(o, t)
-		s.status.scanned(t.Name, p.scanInfo, p.Title)
+		s.codexScanned(t.Name, &p)
 		t.Doing, t.Health = p.Doing, p.Health
 		return
 	}
 	if c, ok := s.claudeProc(t.pid); t.pid > 0 && ok {
 		orcaBackground(o, &c)
 		s.adoptClaude(t.Name, a, known, c)
+	} else if t.pid > 0 && known && a.Pid == t.pid && normAgent(a.Agent) == agentClaude && procAlive(t.pid) {
+		// 还是那个 claude，只是 sessions/<pid>.json 正在改写一时没读成：别误标成 idle/done
 	} else {
 		title := ""
 		if !known || a.Title == "" || a.SessionID != o.SessionID {
 			title = s.sessionTitle(agentState{SessionID: o.SessionID, Cwd: o.Path})
 		}
-		s.status.scanned(t.Name, scanInfo{Agent: agentClaude, SessionID: o.SessionID, Cwd: o.Path, Status: "idle"}, title)
+		status, detail := "idle", ""
+		switch {
+		case o.Lead == "working":
+			status = "busy"
+		case o.Lead == "blocked":
+			status, detail = "waiting", "在 Orca 里等你批准"
+		case o.Lead == "waiting":
+			status, detail = "waiting", "在 Orca 里有问题等你回答"
+		case o.Background:
+			status = "shell"
+		}
+		s.status.scanned(t.Name, scanInfo{Agent: agentClaude, SessionID: o.SessionID, Cwd: o.Path, Status: status, Detail: detail}, title)
 	}
 	s.orcaSettings(t.Name, o)
 }

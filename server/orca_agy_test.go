@@ -169,4 +169,21 @@ func TestOrcaAgyChats(t *testing.T) {
 	if st, _ := s.status.get(a); st.Status == "running" || st.Status == "waiting" || st.Status == "background" {
 		t.Fatalf("Orca 说 done 就不在跑（会话库最后一步没完也不算）: %+v", st)
 	}
+
+	// Orca agy 遇到网络抖动报错停下：自动排上续接并通过 Orca agentSession.send 发出「继续」
+	putStep(t, run, 4, errStep(time.Now().Unix(), "There was a network issue connecting to the server, please try again.", true))
+	s.rescan(a)
+	if info := s.chats.retryInfo(a); info == nil || info.Attempt != 1 || info.What != "连接断了" {
+		t.Fatalf("Orca agy 网络报错应排上自动重试: %+v", info)
+	}
+	f.mu.Lock()
+	beforeMuts := len(f.muts)
+	f.mu.Unlock()
+	s.chats.retryNow(a)
+	f.mu.Lock()
+	afterMuts := f.muts[beforeMuts:]
+	f.mu.Unlock()
+	if len(afterMuts) != 1 || afterMuts[0]["method"] != "agentSession.send" {
+		t.Fatalf("Orca agy 自动重试应调 agentSession.send: %+v", afterMuts)
+	}
 }

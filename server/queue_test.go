@@ -218,3 +218,69 @@ func TestTaskDoneMidTurn(t *testing.T) {
 		t.Fatal("插进这一轮的通知也算做完")
 	}
 }
+
+// 忙的时候收到的后台任务完成/失败/监视到期通知，会转成一行简洁的 note 补齐对话时间线
+func TestQueuedTaskNotificationNote(t *testing.T) {
+	cases := []struct {
+		prompt string
+		want   string
+	}{
+		{"<task-notification><task-id>b1</task-id><status>completed</status><summary>Build ok</summary></task-notification>", "后台任务已完成：Build ok"},
+		{"<task-notification><task-id>b2</task-id><status>failed</status><summary>Tests failed</summary></task-notification>", "后台任务失败：Tests failed"},
+		{"<task-notification><task-id>m1</task-id><summary>Monitor event: \"ci\"</summary><event>[Monitor expired after 30m]</event></task-notification>", "监视已到期：ci"},
+		{"<task-notification><task-id>b3</task-id><status>running</status></task-notification>", ""},
+	}
+	for _, c := range cases {
+		var r record
+		line := `{"type":"attachment","timestamp":"2026-10-01T00:00:00Z","attachment":{"type":"queued_command","commandMode":"task-notification","prompt":` + string(mustJSON(c.prompt)) + `}}`
+		if err := json.Unmarshal([]byte(line), &r); err != nil {
+			t.Fatal(err)
+		}
+		e := entryFromRecord(&r)
+		if c.want == "" {
+			if e != nil {
+				t.Fatalf("不该显示: %+v", e)
+			}
+			continue
+		}
+		if e == nil || e.Role != "note" || e.Blocks[0].Text != c.want {
+			t.Fatalf("got %+v, want note %q", e, c.want)
+		}
+	}
+}
+
+// codex 在忙时发出去的消息应保持「排队中」，闲着时发的不误标「排队中」；底部 esc to interrupt 识别运行中
+func TestCodexOutboxHeldAndPaneRunning(t *testing.T) {
+	s := &Server{cfg: &Config{CodexDir: t.TempDir()}, status: newStatusStore(t.TempDir())}
+	s.chats = newChatHub(s)
+	s.status.scanned("cx-busy", scanInfo{Agent: agentCodex, Status: "busy"}, "忙")
+	s.status.scanned("cx-idle", scanInfo{Agent: agentCodex, Status: "idle"}, "闲")
+
+	id1 := s.chats.outboxAdd("cx-busy", "补一个单测", 0)
+	s.chats.outboxSent("cx-busy", id1, nil)
+	rmBusy := s.chats.room("cx-busy")
+	rmBusy.mu.Lock()
+	rmBusy.outbox[0].sent -= (outboxGrace + 5*time.Second).Milliseconds()
+	qBusy := rmBusy.queueLocked("running")
+	rmBusy.mu.Unlock()
+	if len(qBusy) != 1 || qBusy[0].State != "queued" || qBusy[0].Text != "补一个单测" {
+		t.Fatalf("codex 忙时发的消息应保持排队中: %+v", qBusy)
+	}
+
+	id2 := s.chats.outboxAdd("cx-idle", "你好", 0)
+	s.chats.outboxSent("cx-idle", id2, nil)
+	rmIdle := s.chats.room("cx-idle")
+	rmIdle.mu.Lock()
+	heldIdle := rmIdle.outbox[0].held
+	rmIdle.mu.Unlock()
+	if heldIdle {
+		t.Fatal("codex 闲着时发的首条消息不应标成 held/排队中")
+	}
+
+	if !codexPaneRunning("line1\nline2\n• Working (12s • esc to interrupt)\n› \n") {
+		t.Fatal("底部 esc to interrupt 应识别为运行中")
+	}
+	if codexPaneRunning("旧记录提到了 esc to interrupt\na\nb\nc\nd\ne\nf\n› \n") {
+		t.Fatal("滚动历史里提到的 esc to interrupt 不应误判")
+	}
+}

@@ -215,7 +215,9 @@ type room struct {
 	orcaHint    bool
 	orcaEmptyAt int64
 	orcaLookAt  int64
-	shells      int // TUI 状态栏上的「N shells」：还在跑的后台命令数，-1 = 还没看过
+	shells      int  // TUI 状态栏上的「N shells」：还在跑的后台命令数，-1 = 还没看过
+	monitors    int  // TUI 状态栏上的「N monitors」：还在跑的监视数
+	hasMonitors bool // 是否由 paneBgCounts 分开统计了 shells 与 monitors（兼容旧调用只设 shells）
 	// 会话里现在用的模型、effort、ultracode（on / off），按会话文件里出现的顺序记最新的（见 syncLocked）
 	model     stamped
 	effort    stamped
@@ -227,8 +229,9 @@ type room struct {
 	running    []Subagent
 	lastAgents string
 
-	// 排队的消息（见 queue.go）：TUI 队里的、网页刚发还没打进去的
+	// 排队的消息（见 queue.go）：TUI 队里的、agy 待投递的、网页刚发还没打进去的
 	tuiQueue  []tuiQueued
+	agyQueue  []agyQueued
 	qseq      int
 	dequeues  int // dequeue 了还没见着对应的 user 消息
 	outbox    []outMsg
@@ -247,10 +250,12 @@ func (s *subscriber) close() { s.once.Do(func() { close(s.ch) }) }
 
 // ContextUsage：上下文用量，按最近一条回复的 usage 算（和 statusline 一样）
 type ContextUsage struct {
-	TotalTokens int     `json:"totalTokens"`
-	MaxTokens   int     `json:"maxTokens"`
-	Percentage  float64 `json:"percentage"`
-	Model       string  `json:"model,omitempty"`
+	TotalTokens          int     `json:"totalTokens"`
+	MaxTokens            int     `json:"maxTokens,omitempty"`
+	Percentage           float64 `json:"percentage,omitempty"`
+	AutoCompactThreshold int     `json:"autoCompactThreshold,omitempty"`
+	IsAutoCompactEnabled bool    `json:"isAutoCompactEnabled,omitempty"`
+	Model                string  `json:"model,omitempty"`
 }
 
 func newChatHub(s *Server) *chatHub {
@@ -477,11 +482,26 @@ func (rm *room) syncLocked(path string) (added []Entry, reset bool, turns []int6
 // syncRoomLocked：跟一遍这个对话的会话文件。各 CLI 的会话文件格式不一样，读出来的 Entry 是同一种
 func (h *chatHub) syncRoomLocked(rm *room, a agentState) (added []Entry, reset bool, turns []int64) {
 	if normAgent(a.Agent) == agentCodex {
-		return rm.syncCodexLocked(h.s.transcriptPath(a))
+		added, reset, turns = rm.syncCodexLocked(h.s.transcriptPath(a))
+		switch {
+		case rm.path == "":
+			rm.agyRun = []Subagent{}
+		case reset || len(added) > 0 || rm.agyRun == nil || time.Since(rm.agyRunAt) > 2*time.Second:
+			rm.agyRun, rm.agyRunAt = h.s.codexTasks(&rm.codex, a.SessionID), time.Now()
+		}
+		return added, reset, turns
 	}
 	if normAgent(a.Agent) == agentAgy {
-		sum, _ := h.s.agyLookup(a.SessionID)
-		added, reset, turns = rm.syncAgyLocked(h.s.transcriptPath(a), agyRunning(sum.status))
+		// 运行状态以扫出来的综合结果（Orca / TUI / 未完成步骤）或会话目录为准，避免 summaries 滞后时误推一轮完成
+		running := a.Status == "running"
+		if !running {
+			if o, ok := h.s.orca.chat(rm.name); !ok || o.Lead != "done" {
+				sum, _ := h.s.agyLookup(a.SessionID)
+				running = agyRunning(sum.status)
+			}
+		}
+		added, reset, turns = rm.syncAgyLocked(h.s.transcriptPath(a), running)
+		rm.agyQueue = h.s.agyQueued(a.SessionID, &rm.agy)
 		// 子代理、后台命令：会话库变了马上重算，没变也隔两秒看一眼（子代理写的是它自己的库）
 		switch {
 		case rm.path == "":
@@ -810,7 +830,7 @@ func (h *chatHub) infoLocked(rm *room, a agentState) ChatInfo {
 				break
 			}
 		}
-	} else if !a.Scanned && c.Status == "background" && len(rm.running) == 0 && rm.shells == 0 {
+	} else if !a.Scanned && c.Status == "background" && len(rm.running) == 0 && rm.shells <= 0 && rm.monitors <= 0 {
 		c.Status = "idle" // 扫出来的不这么猜：后台有没有活是 claude 自己记的（tmux_scan.go）
 	}
 	// 切模型之前的回复不算：它是旧模型回的，留着会被当成「降级」
@@ -830,29 +850,71 @@ func (s *Server) sessionTitle(a agentState) string {
 	return s.meta(path, fi).title
 }
 
-// userDefaultIs1M：~/.claude/settings.json 里的默认模型带 [1m]（冷启动还没拉到目录时兜底）
-func (s *Server) userDefaultIs1M() bool {
+// claudeSettingsMeta：~/.claude/settings.json 里与上下文窗口/自动压缩有关的设置，按路径和修改时间缓存
+type claudeSettingsMeta struct {
+	default1M          bool
+	autoCompactEnabled bool
+	autoCompactPct     float64 // CLAUDE_AUTOCOMPACT_PCT_OVERRIDE（1–100）；0 = 未覆盖
+}
+
+var claudeSettingsCache struct {
+	mu    sync.Mutex
+	path  string
+	mtime time.Time
+	v     claudeSettingsMeta
+}
+
+func (s *Server) claudeSettings() claudeSettingsMeta {
+	def := claudeSettingsMeta{autoCompactEnabled: true}
 	if s == nil || s.cfg == nil || s.cfg.ClaudeDir == "" {
-		return false
+		return def
 	}
-	data, ok, err := readSettingKey(s.userSettingsPath(), "model")
-	var want string
-	return err == nil && ok && json.Unmarshal(data, &want) == nil && strings.HasSuffix(strings.ToLower(want), "[1m]")
+	path := s.userSettingsPath()
+	fi, err := os.Stat(path)
+	if err != nil {
+		return def
+	}
+	claudeSettingsCache.mu.Lock()
+	defer claudeSettingsCache.mu.Unlock()
+	if claudeSettingsCache.path == path && fi.ModTime().Equal(claudeSettingsCache.mtime) {
+		return claudeSettingsCache.v
+	}
+	out := def
+	if data, err := os.ReadFile(path); err == nil {
+		var doc struct {
+			Model              string            `json:"model"`
+			AutoCompactEnabled *bool             `json:"autoCompactEnabled"`
+			Env                map[string]string `json:"env"`
+		}
+		if json.Unmarshal(data, &doc) == nil {
+			out.default1M = strings.HasSuffix(strings.ToLower(strings.TrimSpace(doc.Model)), "[1m]")
+			if doc.AutoCompactEnabled != nil {
+				out.autoCompactEnabled = *doc.AutoCompactEnabled
+			}
+			if raw := strings.TrimSpace(doc.Env["CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"]); raw != "" {
+				if p, err := strconv.ParseFloat(raw, 64); err == nil && p > 0 && p <= 100 {
+					out.autoCompactPct = p
+				}
+			}
+		}
+	}
+	claudeSettingsCache.path, claudeSettingsCache.mtime, claudeSettingsCache.v = path, fi.ModTime(), out
+	return out
 }
 
 // contextLocked：上下文用了多少。窗口多大按这个顺序定：
-//  1. claude 状态栏 JSON 里的 context_window_size（最准，/model 切了也跟着变）
-//  2. 模型带 [1m]（或 settings.json 默认带 [1m]）→ 100 万
-//  3. 换到这个模型以后用到过 20 万以上 → 只能是 100 万的窗口（20 万的早自动压缩了），压缩完回到 20 万以下也一样。
-//     状态栏接进来之前起的老会话、只在会话文件里看得到 claude-opus-5-5（不带 [1m]）的，靠这条
+//  1. codex：会话文件里写着 model_context_window
+//  2. agy：按模型推断（Gemini 1M / Claude 200k 或 1M / GPT-OSS 128k）；未知模型只报 TotalTokens
+//  3. claude：状态栏 JSON 里的 context_window_size > 模型带 [1m]（或 settings.json 默认带 [1m]）> 峰值超过 20 万 → 1M > 默认 200k
 func (h *chatHub) contextLocked(rm *room, a agentState, info ChatInfo) *ContextUsage {
+	agent := normAgent(a.Agent)
 	var u ContextUsage
 	hasJSONL := rm.usage != nil
 	if hasJSONL {
 		u = *rm.usage
 	}
 	// 状态栏 JSON 的 context_window 比会话文件更新（例如刚压缩完还没发下一轮）时优先采用
-	slFresh := normAgent(a.Agent) == agentClaude && a.CtxAt > rm.usageAt && (a.CtxUsed > 0 || (a.CtxPct != nil && *a.CtxPct > 0 && a.Window > 0))
+	slFresh := agent == agentClaude && a.CtxAt > rm.usageAt && (a.CtxUsed > 0 || (a.CtxPct != nil && *a.CtxPct > 0 && a.Window > 0))
 	if slFresh {
 		if a.CtxUsed > 0 {
 			u.TotalTokens = a.CtxUsed
@@ -865,6 +927,17 @@ func (h *chatHub) contextLocked(rm *room, a agentState, info ChatInfo) *ContextU
 	} else if !hasJSONL {
 		return nil
 	}
+	if agent == agentAgy {
+		u.Model = cmp.Or(u.Model, info.ResolvedModel, info.Model)
+		if u.MaxTokens == 0 {
+			u.MaxTokens = agyContextWindow(u.Model, u.TotalTokens, rm.peak)
+		}
+		if u.MaxTokens > 0 {
+			u.Percentage = float64(u.TotalTokens) / float64(u.MaxTokens) * 100
+		}
+		return &u
+	}
+	cs := h.s.claudeSettings()
 	switch {
 	case u.MaxTokens > 0: // codex：窗口多大会话文件里写着
 	case a.Window > 0:
@@ -872,7 +945,7 @@ func (h *chatHub) contextLocked(rm *room, a agentState, info ChatInfo) *ContextU
 	case strings.Contains(strings.ToLower(info.ResolvedModel), "[1m]") ||
 		strings.Contains(strings.ToLower(info.Model), "[1m]") ||
 		max(u.TotalTokens, rm.peak) > 200_000 ||
-		(info.Model == "default" && info.ResolvedModel == "" && h.s.userDefaultIs1M()):
+		(info.Model == "default" && info.ResolvedModel == "" && cs.default1M):
 		u.MaxTokens = 1_000_000
 	default:
 		u.MaxTokens = 200_000
@@ -881,6 +954,16 @@ func (h *chatHub) contextLocked(rm *room, a agentState, info ChatInfo) *ContextU
 		u.Percentage = *a.CtxPct
 	} else {
 		u.Percentage = float64(u.TotalTokens) / float64(u.MaxTokens) * 100
+	}
+	if agent == agentClaude && u.MaxTokens > 0 {
+		u.IsAutoCompactEnabled = cs.autoCompactEnabled
+		if cs.autoCompactEnabled {
+			if cs.autoCompactPct > 0 {
+				u.AutoCompactThreshold = int(math.Round(float64(u.MaxTokens) * cs.autoCompactPct / 100))
+			} else {
+				u.AutoCompactThreshold = max(u.MaxTokens-33_000, int(float64(u.MaxTokens)*0.8))
+			}
+		}
 	}
 	return &u
 }
@@ -977,14 +1060,18 @@ func (h *chatHub) loadCatalog(rm *room, dir string) {
 func (h *chatHub) follow(rm *room, stop chan struct{}) {
 	t := time.NewTicker(400 * time.Millisecond)
 	defer t.Stop()
+	var lastScan time.Time
 	for tick := 0; ; tick++ {
+		poked := false
 		select {
 		case <-stop:
 			return
 		case <-t.C:
 		case <-rm.poke:
+			poked = true
 		}
-		if tick%3 == 0 {
+		if tick%3 == 0 || (poked && time.Since(lastScan) >= 350*time.Millisecond) {
+			lastScan = time.Now()
 			h.s.rescan(rm.name) // 没挂 hooks 的状态靠扫，开着对话页时扫勤一点
 		}
 		a, ok := h.s.status.chat(rm.name)
@@ -1125,8 +1212,8 @@ func (h *chatHub) lookAtPane(rm *room, a agentState) {
 	if old != nil && old.Kind == "rewind" && dlg == nil && ready && promptText(styled) != "" {
 		h.restoredLocked(rm, a, *old)
 	}
-	if n, ok := paneShells(pane); ok {
-		rm.shells = n
+	if sh, mo, ok := paneBgCounts(pane); ok {
+		rm.shells, rm.monitors, rm.hasMonitors = sh, mo, true
 	}
 	if suggestion != rm.suggestion {
 		rm.suggestion = suggestion
@@ -1152,35 +1239,99 @@ func (h *chatHub) lookAtPane(rm *room, a agentState) {
 }
 
 // 状态栏那行的「· 5 shells」「· 1 monitor」：还在后台跑的命令 / 监视的数（一个都没有时这段不显示）
-var shellsRe = regexp.MustCompile(`· (\d+) (?:shells?|monitors?)\b`)
+var shellsRe = regexp.MustCompile(`· (\d+) (shells?|monitors?)\b`)
 
-// paneShells：输入框在（能看到状态栏）时才算数；没有这段就是 0
-func paneShells(pane string) (int, bool) {
+// paneBgCounts：分别认出状态栏上的 shells 数和 monitors 数；输入框在（能看到状态栏）时才算数
+func paneBgCounts(pane string) (shells, monitors int, ok bool) {
 	if !inputReady(pane) {
-		return 0, false
+		return 0, 0, false
 	}
-	n := 0
 	for _, m := range shellsRe.FindAllStringSubmatch(paneFooter(pane), -1) {
 		k, _ := strconv.Atoi(m[1])
-		n += k
+		if strings.HasPrefix(m[2], "monitor") {
+			monitors += k
+		} else {
+			shells += k
+		}
 	}
-	return n, true
+	return shells, monitors, true
 }
 
-// runningTasksLocked：还在跑的子代理和后台命令。后台命令以状态栏上的数为准：显示 0 就都完了；
-// 会话文件里没等到通知的比这个数多（rcweb 起来前就完了、或者通知还没写进来），只留最近的那几个；
-// 比这个数少的，去子代理自己的文件里再认一遍，还差的补占位 —— 状态标着「后台运行中」，
-// 页面上就得说得出是什么在跑
+// paneShells：shells + monitors 总数（供 hasBackground 与测试用）
+func paneShells(pane string) (int, bool) {
+	sh, mo, ok := paneBgCounts(pane)
+	return sh + mo, ok
+}
+
+// trimShellList：当识别出的后台任务比状态栏多时裁到 want 条：优先保留已拿到 backgroundTaskId/taskId 的，其次按启动时间留最新的
+func trimShellList(list []Subagent, want int) []Subagent {
+	if want <= 0 {
+		return nil
+	}
+	if len(list) <= want {
+		return list
+	}
+	var confirmed, pending []Subagent
+	for _, x := range list {
+		if x.AgentID != "" {
+			confirmed = append(confirmed, x)
+		} else {
+			pending = append(pending, x)
+		}
+	}
+	if len(confirmed) >= want {
+		return confirmed[len(confirmed)-want:]
+	}
+	need := want - len(confirmed)
+	return append(confirmed, pending[len(pending)-need:]...)
+}
+
+// runningTasksLocked：还在跑的子代理和后台命令。后台命令与监视各自以状态栏上的数为准：显示 0 就都完了；
+// 会话文件里没等到通知的比这个数多，优先保留已拿到任务 ID 的记录；比这个数少的去子代理文件里再认一遍，还差的补占位
 func (rm *room) runningTasksLocked() []Subagent {
 	if rm.agyRun != nil {
-		return rm.agyRun // agy 的另算（syncRoomLocked）
+		return rm.agyRun // agy / codex 的另算（syncRoomLocked）
 	}
 	agents, shells := rm.tasksLocked()
+	if rm.hasMonitors {
+		var bash, mons []Subagent
+		for _, s := range shells {
+			if s.Type == "monitor" {
+				mons = append(mons, s)
+			} else {
+				bash = append(bash, s)
+			}
+		}
+		if (rm.shells > len(bash) || rm.monitors > len(mons)) && rm.syncAgentFilesLocked() {
+			agents, shells = rm.tasksLocked()
+			bash, mons = nil, nil
+			for _, s := range shells {
+				if s.Type == "monitor" {
+					mons = append(mons, s)
+				} else {
+					bash = append(bash, s)
+				}
+			}
+		}
+		if rm.shells >= 0 && len(bash) > rm.shells {
+			bash = trimShellList(bash, rm.shells)
+		}
+		for i := len(bash); i < rm.shells; i++ {
+			bash = append(bash, Subagent{Kind: "shell", ToolUseID: fmt.Sprintf("shell-%d", i), Background: true})
+		}
+		if len(mons) > rm.monitors {
+			mons = trimShellList(mons, rm.monitors)
+		}
+		for i := len(mons); i < rm.monitors; i++ {
+			mons = append(mons, Subagent{Kind: "shell", Type: "monitor", ToolUseID: fmt.Sprintf("monitor-%d", i), Background: true})
+		}
+		return append(append(agents, mons...), bash...)
+	}
 	if rm.shells > len(shells) && rm.syncAgentFilesLocked() {
 		agents, shells = rm.tasksLocked()
 	}
 	if rm.shells >= 0 && len(shells) > rm.shells {
-		shells = shells[len(shells)-rm.shells:]
+		shells = trimShellList(shells, rm.shells)
 	}
 	// 还是对不上：rcweb 起来之前就在跑的、或者会话文件里压根没记下的。只知道有几条
 	for i := len(shells); i < rm.shells; i++ {
@@ -1209,19 +1360,18 @@ func (h *chatHub) hasBackground(name string) bool {
 		return false
 	}
 	pane, err := h.s.capturePane(name)
-	if err != nil {
-		return false
-	}
 	rm := h.room(name)
 	rm.mu.Lock()
 	defer rm.mu.Unlock()
-	if n, ok := paneShells(pane); ok {
-		rm.shells = n
+	if err == nil {
+		if sh, mo, ok := paneBgCounts(pane); ok {
+			rm.shells, rm.monitors, rm.hasMonitors = sh, mo, true
+		}
 	}
 	h.catchUpLocked(rm, a)
 	rm.running = rm.runningTasksLocked()
 	// 状态栏上的数就是准的：会话文件里对不上是哪几条命令（比如 rcweb 起来之前开的）也算后台有活
-	return len(rm.running) > 0 || rm.shells > 0
+	return len(rm.running) > 0 || rm.shells > 0 || rm.monitors > 0
 }
 
 // catchUpLocked：在 follow 之外跟一遍会话文件（对话页没开着时、或者它的两拍之间）。这里读到的新行也得推给
@@ -1248,7 +1398,7 @@ func (h *chatHub) turnOpen(name string, a agentState) (open bool, activity strin
 	rm.mu.Lock()
 	defer rm.mu.Unlock()
 	h.catchUpLocked(rm, a)
-	if !rm.turnOpen && rm.offset != 0 {
+	if !rm.turnOpen && rm.offset != 0 && len(rm.outbox) == 0 && !rm.queuedLocked() {
 		return false, ""
 	}
 	return true, rm.activityLocked()

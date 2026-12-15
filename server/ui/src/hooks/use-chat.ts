@@ -32,6 +32,7 @@ type State = {
   suggestion: string // CLI 预测的下一句，输入框里淡色显示
   context?: ContextUsage // 上下文用量（claude 的 get_context_usage），底部状态栏显示
   baseline: number // 快照带来的到哪条为止（整个对话的下标）：之后新来的才做入场动画
+  loadedOlder?: boolean // 用户手动往上翻过历史：不再自动裁剪头部条目，免得影响浏览位置
   conn: Conn
   result?: Result
   rewound?: Rewound // 回退了，那条消息交回给输入框
@@ -90,6 +91,26 @@ const fromCache = (snap?: CachedChat): State => {
   return { ...initial, info, catalog, entries, start, more, lead, agents: agents ?? [], context, baseline: start + entries.length }
 }
 
+// 实时长会话在内存里保留的条目上限：用户没主动往上翻历史时，超过上限按轮次边界裁掉最老的一截（start 顺移、more 置 true，往上翻照常能加载）
+const LIVE_ENTRY_CAP = 500
+const LIVE_ENTRY_KEEP = 350
+
+function trimLiveEntries(entries: Entry[], start: number, more: boolean, lead: Lead | undefined, loadedOlder?: boolean) {
+  if (loadedOlder || entries.length <= LIVE_ENTRY_CAP) return { entries, start, more, lead }
+  const target = entries.length - LIVE_ENTRY_KEEP
+  const maxCut = entries.length - 100
+  let cut = -1
+  for (let i = target; i < maxCut; i++) {
+    const e = entries[i]
+    if (e.role === 'user' && !e.mid && e.blocks.some((b) => b.t === 'text')) {
+      cut = i
+      break
+    }
+  }
+  if (cut <= 0) return { entries, start, more, lead }
+  return { entries: entries.slice(cut), start: start + cut, more: true, lead: undefined }
+}
+
 function reducer(s: State, m: Msg): State {
   switch (m.type) {
     case 'reset':
@@ -116,6 +137,7 @@ function reducer(s: State, m: Msg): State {
         suggestion: m.suggestion ?? '',
         context: m.context !== undefined ? (m.context ?? undefined) : s.context,
         baseline: (m.start ?? 0) + (m.entries ?? []).length,
+        loadedOlder: false,
         conn: 'open',
         rewound: s.rewound,
         errors: s.errors,
@@ -123,7 +145,7 @@ function reducer(s: State, m: Msg): State {
     case 'older':
       // 取的时候又来了快照（重连、/clear）就作废
       if (s.start !== m.before) return s
-      return { ...s, entries: [...m.page.entries, ...s.entries], start: m.page.start, more: m.page.more, lead: m.page.lead ?? undefined }
+      return { ...s, entries: [...m.page.entries, ...s.entries], start: m.page.start, more: m.page.more, lead: m.page.lead ?? undefined, loadedOlder: true }
     case 'agents':
       return { ...s, agents: m.agents ?? [] }
     case 'queue':
@@ -139,9 +161,10 @@ function reducer(s: State, m: Msg): State {
     case 'entry': {
       // 完整的文字记录到了，流式的那段就可以收起来；用户发了新消息也意味着上一轮结束
       const clearLive = m.entry.role === 'user' || m.entry.blocks.some((b) => b.t === 'text')
+      const trimmed = trimLiveEntries([...s.entries, m.entry], s.start, s.more, s.lead, s.loadedOlder)
       return {
         ...s,
-        entries: [...s.entries, m.entry],
+        ...trimmed,
         live: clearLive ? '' : s.live,
         suggestion: m.entry.role === 'user' ? '' : s.suggestion,
         result: m.entry.role === 'user' ? undefined : s.result,
@@ -340,8 +363,15 @@ export function useChat(id: string) {
 
   // 底部状态栏（App 里常驻）按路由里的对话 ID 取实时状态
   useEffect(() => {
-    publishChat(id, { context: state.context, activity: state.info?.activity, agent: state.info?.agent, agents: state.agents, skew: state.skew })
-  }, [id, state.context, state.info?.activity, state.info?.agent, state.agents, state.skew])
+    publishChat(id, {
+      context: state.context,
+      activity: state.info?.activity,
+      agent: state.info?.agent,
+      title: state.info?.title,
+      agents: state.agents,
+      skew: state.skew,
+    })
+  }, [id, state.context, state.info?.activity, state.info?.agent, state.info?.title, state.agents, state.skew])
 
   const send = useCallback((msg: object) => {
     const ws = wsRef.current

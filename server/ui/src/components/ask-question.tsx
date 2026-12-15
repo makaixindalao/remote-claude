@@ -296,6 +296,39 @@ export function parseAnswers(text: string, questions: AskQuestion[]): Record<str
     }
     out[f.q] = seg
   })
+  if (Object.keys(out).length > 0) return out
+
+  // 兼容 JSON 形态的问答结果（如 {"answers":{"问题":"答案"}} 或 {"问题":"答案"}）
+  const trimmed = text.trim()
+  if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+    try {
+      const obj = JSON.parse(trimmed) as Record<string, unknown>
+      const map = (obj.answers && typeof obj.answers === 'object' ? obj.answers : obj) as Record<string, unknown>
+      for (const q of questions) {
+        const v = map[q.question]
+        if (typeof v === 'string' && v.trim()) out[q.question] = v.trim()
+        else if (Array.isArray(v) && v.length) out[q.question] = v.map(String).join(', ')
+      }
+      if (Object.keys(out).length > 0) return out
+    } catch {
+      /* 不是合法 JSON，继续走文本匹配 */
+    }
+  }
+
+  // 兼容 agy ask_question 等文本形态（如 "Q: 问题\nA: 答案" 或 "Question: ...\nAnswer: ..."）
+  for (const q of questions) {
+    const at = text.indexOf(q.question)
+    if (at < 0) continue
+    const after = text.slice(at + q.question.length)
+    const m = /^\s*(?:\n\s*)?(?:Answer|Answers|A|回答|答案|Selected)\s*[:：]\s*([^\n]+)/i.exec(after)
+    if (m?.[1]?.trim()) out[q.question] = m[1].trim()
+  }
+  if (Object.keys(out).length > 0) return out
+
+  // 单题且输出直接就是某个选项原文
+  if (questions.length === 1 && questions[0].options?.some((o) => o.label === trimmed)) {
+    out[questions[0].question] = trimmed
+  }
   return out
 }
 
