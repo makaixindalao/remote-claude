@@ -86,6 +86,49 @@ func procRowOf(pid int) procRow {
 
 func procArgs(pid int) []string { return procRowOf(pid).args }
 
+func procParent(pid int) int { return procRowOf(pid).ppid }
+
+func procAllPids() []int {
+	rows, _, ok := procSnapshot(false)
+	if !ok {
+		return nil
+	}
+	pids := make([]int, 0, len(rows))
+	for pid := range rows {
+		pids = append(pids, pid)
+	}
+	return pids
+}
+
+// procEnvs：取进程环境里指定的几个变量（给 Orca 兜底认终端用，见 orca.go）。
+// macOS 上 /usr/bin/login、/bin/zsh 这类系统程序拿不到环境，用户装的 agent（agy / claude / codex / grok）可以
+func procEnvs(pid int, keys ...string) map[string]string {
+	if pid <= 0 || len(keys) == 0 {
+		return nil
+	}
+	out, err := exec.Command("/bin/ps", "eww", "-o", "command=", "-p", strconv.Itoa(pid)).Output()
+	if err != nil || len(out) == 0 {
+		return nil
+	}
+	return parsePSEnv(string(out), keys...)
+}
+
+func parsePSEnv(out string, keys ...string) map[string]string {
+	want := make(map[string]string, len(keys))
+	for _, k := range keys {
+		want[k] = k + "="
+	}
+	res := map[string]string{}
+	for _, tok := range strings.Fields(out) {
+		for k, pref := range want {
+			if v, ok := strings.CutPrefix(tok, pref); ok {
+				res[k] = v
+			}
+		}
+	}
+	return res
+}
+
 // procComm：Linux 上是内核记的进程名；这里用程序的文件名，认 CLI 时两个名字本来就都看（agentOfArgs）
 func procComm(pid int) string {
 	if args := procArgs(pid); len(args) > 0 {

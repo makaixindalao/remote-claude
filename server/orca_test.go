@@ -41,12 +41,15 @@ type fakeOrca struct {
 }
 
 type fakeOrcaTerm struct {
-	handle, ptyID, path string
-	pid                 int
-	screen              []string
-	draft               string // terminal.read 的 draft：Orca 从输入框里认出来的字
-	inputAt             *int64 // 列表里 attention.lastInputAt；nil = 老版本的 Orca，没有 attention
-	inputAsks           int    // 问了几次 attention
+	handle, ptyID, path  string
+	tabID, leafID        string
+	recordedPaneKey      string
+	pid                  int
+	unverifiable         bool // 模拟 Orca 回 verdict=unverifiable（tty_boundary），不给 fence.shellPid
+	screen               []string
+	draft                string // terminal.read 的 draft：Orca 从输入框里认出来的字
+	inputAt              *int64 // 列表里 attention.lastInputAt；nil = 老版本的 Orca，没有 attention
+	inputAsks            int    // 问了几次 attention
 }
 
 func newFakeOrca(t *testing.T) *fakeOrca {
@@ -123,6 +126,15 @@ func (f *fakeOrca) serve(c net.Conn) {
 			}
 			r := map[string]any{"handle": t.handle, "ptyId": t.ptyID, "incarnationId": "inc", "worktreePath": t.path,
 				"connected": true, "lastOutputAt": 1000, "executionHostId": "local", "title": "修登录页"}
+			if t.tabID != "" {
+				r["tabId"] = t.tabID
+			}
+			if t.leafID != "" {
+				r["leafId"] = t.leafID
+			}
+			if t.recordedPaneKey != "" {
+				r["recordedPaneKey"] = t.recordedPaneKey
+			}
 			if req.Params["includeAttention"] == true && t.inputAt != nil {
 				t.inputAsks++
 				r["attention"] = map[string]any{"shownRemotely": false, "lastInputAt": *t.inputAt}
@@ -132,7 +144,12 @@ func (f *fakeOrca) serve(c net.Conn) {
 		reply(map[string]any{"terminals": out}, "")
 	case "terminal.inspectProcess":
 		if t := find(); t != nil {
-			reply(map[string]any{"process": map[string]any{"foregroundProcessEvidence": map[string]any{"fence": map[string]any{"shellPid": t.pid}}}}, "")
+			if t.unverifiable {
+				reply(map[string]any{"process": map[string]any{"foregroundProcess": "agy",
+					"foregroundProcessEvidence": map[string]any{"verdict": "unverifiable", "reason": "tty_boundary"}}}, "")
+			} else {
+				reply(map[string]any{"process": map[string]any{"foregroundProcessEvidence": map[string]any{"fence": map[string]any{"shellPid": t.pid}}}}, "")
+			}
 		} else {
 			reply(nil, "terminal_not_found")
 		}
@@ -362,5 +379,181 @@ func TestOrcaHelpers(t *testing.T) {
 	}
 	if got := (&orcaTerm{Agent: agentCodex, Title: "x"}).paneTitle(); got != "" {
 		t.Errorf("codex 的标题不该当成 claude 起的名称: %q", got)
+	}
+}
+
+// 给子进程测试用：只睡着等测试结束（直接跑测试二进制本身，macOS 上不受 SIP 限制，ps eww 读得到它的环境）
+func TestOrcaSleepHelper(t *testing.T) {
+	if os.Getenv("RCWEB_TEST_SLEEP") != "1" {
+		return
+	}
+	time.Sleep(30 * time.Second)
+}
+
+// rcweb 重启（部署升级）时，如果 Orca 的 terminal.inspectProcess 因为 agent 正在跑子命令回 tty_boundary 拿不到 shellPid，
+// 靠落盘的 orca-pids.json 仍然能立刻认回终端，orca-names.json 也不会被误清
+func TestOrcaPersistsPidAcrossRestart(t *testing.T) {
+	f := newFakeOrca(t)
+	state := t.TempDir()
+	t.Setenv("RCWEB_STATE_DIR", state)
+	root, claudeDir := t.TempDir(), t.TempDir()
+
+	cmd := exec.Command("/bin/bash", "-c", "exec -a claude /bin/sleep 30")
+	must(t, cmd.Start())
+	t.Cleanup(func() { cmd.Process.Kill(); cmd.Wait() })
+	pid := cmd.Process.Pid
+	time.Sleep(100 * time.Millisecond)
+	const sid = "22222222-2222-4333-8444-555555555555"
+	must(t, os.MkdirAll(filepath.Join(claudeDir, "sessions"), 0o755))
+	sess, _ := json.Marshal(map[string]any{"pid": pid, "sessionId": sid, "cwd": root, "kind": "interactive", "status": "idle", "procStart": procStart(pid)})
+	must(t, os.WriteFile(filepath.Join(claudeDir, "sessions", strconv.Itoa(pid)+".json"), sess, 0o600))
+
+	ptyID := "r::" + root + "@@3011b358"
+	f.terms = []*fakeOrcaTerm{{handle: "term_persist", ptyID: ptyID, path: root, pid: pid}}
+
+	s1 := newServer(&Config{Root: root, ClaudeDir: claudeDir, TmuxBin: noTmux(t), Password: "x"})
+	s1.orca.names.set(ptyID, "cc-app-3011b358")
+	// 第一遍能拿到 shellPid：记进 orca-pids.json
+	if !s1.tmuxHas("cc-app-3011b358") {
+		t.Fatal("第一遍没认出 Orca 终端")
+	}
+
+	// 现在模拟部署重启 + inspectProcess 报 tty_boundary（不给 fence.shellPid）
+	f.mu.Lock()
+	f.terms[0].unverifiable = true
+	f.mu.Unlock()
+	s2 := newServer(&Config{Root: root, ClaudeDir: claudeDir, TmuxBin: noTmux(t), Password: "x"})
+	var got *TmuxSession
+	for _, ts := range s2.tmuxSessions() {
+		if ts.Name == "cc-app-3011b358" {
+			got = &ts
+		}
+	}
+	if got == nil || got.Via != viaOrca || got.Agent != agentClaude || got.SessionID != sid {
+		t.Fatalf("重启后 inspectProcess 回 unverifiable 时丢掉了 Orca 对话: %+v", got)
+	}
+	if name, ok := s2.orca.names.get(ptyID); !ok || name != "cc-app-3011b358" {
+		t.Fatalf("orca-names.json 被误删了: %q %v", name, ok)
+	}
+}
+
+// 就算还没有 orca-pids.json（首次启动 / 之前没缓存过），inspectProcess 回 tty_boundary 时
+// 也能从交互式 agent 的环境变量 ORCA_TERMINAL_HANDLE / ORCA_PANE_KEY 兜底找回，并跳过 TMUX 里的进程
+func TestOrcaEnvFallbackWhenInspectUnverifiable(t *testing.T) {
+	f := newFakeOrca(t)
+	state := t.TempDir()
+	t.Setenv("RCWEB_STATE_DIR", state)
+	root, claudeDir := t.TempDir(), t.TempDir()
+	exe, err := os.Executable()
+	must(t, err)
+
+	baseEnv := func(extra ...string) []string {
+		var out []string
+		for _, kv := range os.Environ() {
+			if strings.HasPrefix(kv, "ORCA_TERMINAL_HANDLE=") || strings.HasPrefix(kv, "ORCA_PANE_KEY=") || strings.HasPrefix(kv, "TMUX=") {
+				continue
+			}
+			out = append(out, kv)
+		}
+		return append(out, extra...)
+	}
+
+	// 启动一个不受 SIP 限制的假 claude 进程（带 ORCA_TERMINAL_HANDLE 和 ORCA_PANE_KEY）
+	cmd := exec.Command("/bin/bash", "-c", `exec -a claude "$1" -test.run=^TestOrcaSleepHelper$`, "_", exe)
+	cmd.Env = baseEnv("RCWEB_TEST_SLEEP=1", "ORCA_TERMINAL_HANDLE=term_unv", "ORCA_PANE_KEY=tab1:leaf1")
+	must(t, cmd.Start())
+	t.Cleanup(func() { cmd.Process.Kill(); cmd.Wait() })
+	pid := cmd.Process.Pid
+
+	// 再启动一个带 TMUX 的假 claude：绝不能被认成 Orca 终端
+	tmuxCmd := exec.Command("/bin/bash", "-c", `exec -a claude "$1" -test.run=^TestOrcaSleepHelper$`, "_", exe)
+	tmuxCmd.Env = baseEnv("RCWEB_TEST_SLEEP=1", "ORCA_TERMINAL_HANDLE=term_tmux", "ORCA_PANE_KEY=tab2:leaf2", "TMUX=/tmp/tmux-1/default,1,0")
+	must(t, tmuxCmd.Start())
+	t.Cleanup(func() { tmuxCmd.Process.Kill(); tmuxCmd.Wait() })
+
+	// 等子进程 exec 成 claude
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		procSnapshotFresh := func() bool {
+			agent, _ := procAgent(pid)
+			return agent == agentClaude
+		}
+		if procSnapshotFresh() {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	const sid = "33333333-2222-4333-8444-555555555555"
+	must(t, os.MkdirAll(filepath.Join(claudeDir, "sessions"), 0o755))
+	sess, _ := json.Marshal(map[string]any{"pid": pid, "sessionId": sid, "cwd": root, "kind": "interactive", "status": "idle", "procStart": procStart(pid)})
+	must(t, os.WriteFile(filepath.Join(claudeDir, "sessions", strconv.Itoa(pid)+".json"), sess, 0o600))
+
+	f.terms = []*fakeOrcaTerm{
+		{handle: "term_unv", ptyID: "r::" + root + "@@92eb6b4b", tabID: "tab1", leafID: "leaf1", path: root, unverifiable: true},
+		{handle: "term_tmux", ptyID: "r::" + root + "@@12345678", tabID: "tab2", leafID: "leaf2", path: root, unverifiable: true},
+	}
+
+	s := newServer(&Config{Root: root, ClaudeDir: claudeDir, TmuxBin: noTmux(t), Password: "x"})
+	var foundMain, foundTmux bool
+	for _, ts := range s.tmuxSessions() {
+		if ts.Name == "orca-92eb6b4b" && ts.Agent == agentClaude && ts.SessionID == sid {
+			foundMain = true
+		}
+		if ts.Name == "orca-12345678" {
+			foundTmux = true
+		}
+	}
+	if !foundMain {
+		t.Fatal("环境兜底没有按 ORCA_TERMINAL_HANDLE 找回 unverifiable 的 Orca 终端")
+	}
+	if foundTmux {
+		t.Fatal("跑在 TMUX 里的进程不该被认成 Orca 终端")
+	}
+
+	// 模拟 Orca 重启导致 handle 换了（term_unv → term_rotated），且清掉持久化缓存：按 ORCA_PANE_KEY 仍应找回
+	must(t, os.Remove(filepath.Join(state, "orca-pids.json")))
+	f.mu.Lock()
+	f.terms[0].handle = "term_rotated"
+	f.mu.Unlock()
+	s2 := newServer(&Config{Root: root, ClaudeDir: claudeDir, TmuxBin: noTmux(t), Password: "x"})
+	if !s2.tmuxHas("orca-92eb6b4b") {
+		t.Fatal("handle 换掉后按 ORCA_PANE_KEY 兜底没有找回终端")
+	}
+}
+
+// 终端仍在 terminal.list 里但拿不到 shellPid 时，orca-names.json 里的名字不能被误清；
+// 以及就算 orca-names.json 没记录，rcweb 起的 exec sh <stateDir>/orca/<name>.sh 也能自愈找回原名
+func TestOrcaNamesPreservedAndScriptNameRecovered(t *testing.T) {
+	f := newFakeOrca(t)
+	state := t.TempDir()
+	t.Setenv("RCWEB_STATE_DIR", state)
+	root := t.TempDir()
+
+	ptyID := "r::" + root + "@@aaaaaaaa"
+	f.terms = []*fakeOrcaTerm{{handle: "term_nopid", ptyID: ptyID, path: root, unverifiable: true}}
+
+	s := newServer(&Config{Root: root, TmuxBin: noTmux(t), Password: "x"})
+	// 故意放一条超过 orcaFresh 的老记录，验证 prune 看的是 terminal.list 而不是筛完 pid 后的 terms
+	s.orca.names.mu.Lock()
+	s.orca.names.M[ptyID] = orcaNameEntry{Name: "ag-demoapp-f413ab80", At: time.Now().Add(-time.Hour).UnixMilli()}
+	s.orca.names.saveLocked()
+	s.orca.names.mu.Unlock()
+
+	_ = s.tmuxSessions()
+	if name, ok := s.orca.names.get(ptyID); !ok || name != "ag-demoapp-f413ab80" {
+		t.Fatalf("终端还在 terminal.list 里，orca-names.json 不该被 prune: %q %v", name, ok)
+	}
+
+	// 验证 orcaScriptName：跑着 sh <stateDir>/orca/<name>.sh 的进程能恢复会话名
+	scripts := filepath.Join(state, "orca")
+	must(t, os.MkdirAll(scripts, 0o700))
+	script := filepath.Join(scripts, "ag-demoapp-f413ab80.sh")
+	must(t, os.WriteFile(script, []byte("#!/bin/sh\n/bin/sleep 30\n"), 0o700))
+	cmd := exec.Command("/bin/sh", script)
+	must(t, cmd.Start())
+	t.Cleanup(func() { cmd.Process.Kill(); cmd.Wait() })
+	time.Sleep(100 * time.Millisecond)
+	if got := orcaScriptName(cmd.Process.Pid); got != "ag-demoapp-f413ab80" {
+		t.Fatalf("orcaScriptName = %q, 要 ag-demoapp-f413ab80", got)
 	}
 }
