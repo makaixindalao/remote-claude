@@ -60,7 +60,8 @@ type orcaHub struct {
 	pids  map[string]int       // 句柄/化身 → shellPid（一个 PTY 的进程不会变，问一次就够）
 	fresh map[string]time.Time // 刚开的：列表里一时还没有也先留着
 
-	names *orcaNames
+	names    *orcaNames
+	pidStore *orcaPids
 
 	// Orca 的对话（orca_chat.go）：claude 的配置目录（认进程要读它的 sessions/<pid>.json），
 	// 下面这几个只在 fetch 里用（fetchMu 管着）
@@ -102,8 +103,10 @@ func orcaDataDir() string {
 }
 
 func newOrcaHub(dir string) *orcaHub {
+	sd := stateDir()
 	return &orcaHub{dir: dir, terms: map[string]*orcaTerm{}, pids: map[string]int{}, fresh: map[string]time.Time{},
-		names: loadOrcaNames(filepath.Join(stateDir(), "orca-names.json"))}
+		names:    loadOrcaNames(filepath.Join(sd, "orca-names.json")),
+		pidStore: loadOrcaPids(filepath.Join(sd, "orca-pids.json"))}
 }
 
 // ---- 连接 ----
@@ -233,7 +236,7 @@ func (o *orcaHub) list() map[string]*orcaTerm {
 	pids := o.pids
 	o.mu.Unlock()
 
-	terms, seen, err := o.fetch(pids)
+	terms, seen, livePty, err := o.fetch(pids)
 
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -256,47 +259,114 @@ func (o *orcaHub) list() map[string]*orcaTerm {
 			delete(o.fresh, name)
 		} else if t, ok := o.terms[name]; ok && terms[name] == nil {
 			terms[name] = t
+			if t.PtyID != "" {
+				livePty[t.PtyID] = true
+			}
 		}
 	}
 	o.terms, o.pids = terms, seen
-	o.names.prune(terms)
+	o.names.prune(livePty)
+	if o.pidStore != nil {
+		o.pidStore.prune(livePty)
+	}
 	return terms
 }
 
 // fetch 问一遍 Orca 里有哪些终端。pids 是上一遍问到的进程号
-func (o *orcaHub) fetch(pids map[string]int) (map[string]*orcaTerm, map[string]int, error) {
+func (o *orcaHub) fetch(pids map[string]int) (map[string]*orcaTerm, map[string]int, map[string]bool, error) {
+	type termRow struct {
+		Handle          string  `json:"handle"`
+		PtyID           string  `json:"ptyId"`
+		Incarnation     string  `json:"incarnationId"`
+		WorktreePath    string  `json:"worktreePath"`
+		TabID           string  `json:"tabId"`
+		LeafID          string  `json:"leafId"`
+		RecordedPaneKey string  `json:"recordedPaneKey"`
+		Title           *string `json:"title"`
+		Connected       bool    `json:"connected"`
+		LastOutputAt    int64   `json:"lastOutputAt"`
+		ExecutionHostID string  `json:"executionHostId"`
+	}
 	var res struct {
-		Terminals []struct {
-			Handle          string  `json:"handle"`
-			PtyID           string  `json:"ptyId"`
-			Incarnation     string  `json:"incarnationId"`
-			WorktreePath    string  `json:"worktreePath"`
-			Title           *string `json:"title"`
-			Connected       bool    `json:"connected"`
-			LastOutputAt    int64   `json:"lastOutputAt"`
-			ExecutionHostID string  `json:"executionHostId"`
-		} `json:"terminals"`
+		Terminals []termRow `json:"terminals"`
 	}
 	if err := o.call("terminal.list", map[string]any{"includePreview": false, "includeVisualLayouts": false}, &res, 5*time.Second); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	terms := map[string]*orcaTerm{}
-	seen := map[string]int{}
+	livePty := map[string]bool{}
+	type pendingTerm struct {
+		r   termRow
+		key string
+		pid int
+	}
+	rows := make([]pendingTerm, 0, len(res.Terminals))
+	resolvedPids := map[int]bool{}
+	missing := false
 	for _, r := range res.Terminals {
+		if r.PtyID != "" {
+			livePty[r.PtyID] = true
+		}
 		// 别的机器上的（SSH、配对的服务器）：进程不在这台上，认不了
 		if r.Handle == "" || r.PtyID == "" || !r.Connected || (r.ExecutionHostID != "" && r.ExecutionHostID != "local") {
 			continue
 		}
 		key := r.Handle + "/" + r.Incarnation
-		pid, ok := pids[key]
-		if !ok {
+		pid := pids[key]
+		if pid > 0 && !procAlive(pid) {
+			pid = 0
+		}
+		if pid <= 0 && o.pidStore != nil {
+			pid = o.pidStore.get(r.PtyID, r.Incarnation)
+		}
+		if pid <= 0 {
 			pid = o.shellPid(r.Handle)
+		}
+		if pid > 0 {
+			resolvedPids[pid] = true
+		} else {
+			missing = true
+		}
+		rows = append(rows, pendingTerm{r: r, key: key, pid: pid})
+	}
+	// Orca 的 terminal.inspectProcess 在 agent 开着子 PTY 命令时会回 verdict=unverifiable（tty_boundary），
+	// 不给 fence.shellPid；重启 rcweb 后内存缓存是空的，兜底从本机 agent 进程的环境和启动脚本里找回来
+	var envByHandle, envByPane map[string]int
+	if missing {
+		envByHandle, envByPane = orcaEnvShellPids(resolvedPids)
+	}
+	terms := map[string]*orcaTerm{}
+	seen := map[string]int{}
+	for _, item := range rows {
+		r, key, pid := item.r, item.key, item.pid
+		name, ours := o.names.get(r.PtyID)
+		if pid <= 0 {
+			pid = envByHandle[r.Handle]
+			if pid <= 0 {
+				paneKey := r.RecordedPaneKey
+				if paneKey == "" && r.TabID != "" && r.LeafID != "" {
+					paneKey = r.TabID + ":" + r.LeafID
+				}
+				if paneKey != "" {
+					pid = envByPane[paneKey]
+				}
+			}
+			if pid <= 0 && ours {
+				pid = orcaScriptShellPid(name)
+			}
 		}
 		if pid <= 0 {
 			continue
 		}
 		seen[key] = pid
-		name, ours := o.names.get(r.PtyID)
+		if o.pidStore != nil {
+			o.pidStore.set(r.PtyID, r.Incarnation, pid)
+		}
+		if !ours {
+			if recovered := orcaScriptName(pid); recovered != "" {
+				name, ours = recovered, true
+				o.names.set(r.PtyID, name)
+			}
+		}
 		agent, apid := paneAgent(pid)
 		if !ours && agent == "" {
 			continue // 普通 shell：不是对话，不接
@@ -328,7 +398,7 @@ func (o *orcaHub) fetch(pids map[string]int) (map[string]*orcaTerm, map[string]i
 	} else if err == nil {
 		o.chatsErr = ""
 	}
-	return terms, seen, nil
+	return terms, seen, livePty, nil
 }
 
 func (o *orcaHub) shellPid(handle string) int {
@@ -515,6 +585,9 @@ func (o *orcaHub) close(t *orcaTerm) error {
 	delete(o.fresh, t.Name)
 	o.mu.Unlock()
 	o.names.drop(t.PtyID)
+	if o.pidStore != nil {
+		o.pidStore.drop(t.PtyID)
+	}
 	return nil
 }
 
@@ -576,6 +649,9 @@ func (o *orcaHub) create(s *Server, name, dir, command string) error {
 	o.setTermLocked(name, t)
 	o.fresh[name] = time.Now()
 	o.mu.Unlock()
+	if t.pid > 0 && o.pidStore != nil {
+		o.pidStore.set(r.PtyID, r.Incarnation, t.pid)
+	}
 	return nil
 }
 
@@ -709,12 +785,9 @@ func (n *orcaNames) drop(ptyID string) {
 	}
 }
 
-// prune：列表里已经没有的终端忘掉（刚开的先留着：列表里一时可能还没有）
-func (n *orcaNames) prune(live map[string]*orcaTerm) {
-	alive := map[string]bool{}
-	for _, t := range live {
-		alive[t.PtyID] = true
-	}
+// prune：Orca 列表里已经没有的终端忘掉（刚开的先留着：列表里一时可能还没有）。
+// alive 是 terminal.list 回来的所有 ptyId，不是筛完进程后的 —— 拿不到 shellPid 时绝不能顺手把名字清掉
+func (n *orcaNames) prune(alive map[string]bool) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	changed := false
@@ -737,6 +810,218 @@ func (n *orcaNames) saveLocked() {
 			log.Printf("写 %s 失败: %v", n.path, err)
 		}
 	}
+}
+
+// orcaPids：每个 Orca 终端对应的 shellPid（ptyId →），存在 $RCWEB_STATE_DIR/orca-pids.json。
+// 部署重启 rcweb 后不用再依赖 terminal.inspectProcess（agent 跑子 PTY 命令时它会回 tty_boundary 拿不到 shellPid）
+type orcaPids struct {
+	path string
+	mu   sync.Mutex
+	M    map[string]orcaPidEntry `json:"pids"`
+}
+
+type orcaPidEntry struct {
+	Pid         int    `json:"pid"`
+	Start       string `json:"start,omitempty"`       // 进程启动时间，防 PID 被重用
+	Incarnation string `json:"incarnation,omitempty"` // PTY 化身 ID
+	At          int64  `json:"at"`
+}
+
+func loadOrcaPids(path string) *orcaPids {
+	p := &orcaPids{path: path, M: map[string]orcaPidEntry{}}
+	if data, err := os.ReadFile(path); err == nil {
+		_ = json.Unmarshal(data, p)
+		if p.M == nil {
+			p.M = map[string]orcaPidEntry{}
+		}
+	}
+	return p
+}
+
+func (p *orcaPids) get(ptyID, incarnation string) int {
+	p.mu.Lock()
+	e, ok := p.M[ptyID]
+	p.mu.Unlock()
+	if !ok || e.Pid <= 0 {
+		return 0
+	}
+	if e.Incarnation != "" && incarnation != "" && e.Incarnation != incarnation {
+		return 0
+	}
+	if !procAlive(e.Pid) {
+		return 0
+	}
+	if e.Start != "" && procStart(e.Pid) != e.Start {
+		return 0
+	}
+	return e.Pid
+}
+
+func (p *orcaPids) set(ptyID, incarnation string, pid int) {
+	if ptyID == "" || pid <= 0 {
+		return
+	}
+	start := procStart(pid)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if cur, ok := p.M[ptyID]; ok && cur.Pid == pid && cur.Start == start && cur.Incarnation == incarnation {
+		return
+	}
+	p.M[ptyID] = orcaPidEntry{Pid: pid, Start: start, Incarnation: incarnation, At: time.Now().UnixMilli()}
+	p.saveLocked()
+}
+
+func (p *orcaPids) drop(ptyID string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if _, ok := p.M[ptyID]; ok {
+		delete(p.M, ptyID)
+		p.saveLocked()
+	}
+}
+
+func (p *orcaPids) prune(alive map[string]bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	changed := false
+	for id, e := range p.M {
+		if !alive[id] && time.Since(time.UnixMilli(e.At)) > orcaFresh {
+			delete(p.M, id)
+			changed = true
+		}
+	}
+	if changed {
+		p.saveLocked()
+	}
+}
+
+func (p *orcaPids) saveLocked() {
+	data, _ := json.Marshal(p)
+	tmp := p.path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err == nil {
+		if err = os.Rename(tmp, p.path); err != nil {
+			log.Printf("写 %s 失败: %v", p.path, err)
+		}
+	}
+}
+
+// orcaEnvShellPids：兜底认 Orca 终端的 shellPid。从本机正在跑的交互式 agent 进程的环境里读
+// ORCA_TERMINAL_HANDLE / ORCA_PANE_KEY，顺着父进程找回所在终端的根进程（login / shell）。
+// known 是这一遍已经认出来的 shellPid，它们底下的进程跳过
+func orcaEnvShellPids(known map[int]bool) (byHandle, byPane map[string]int) {
+	byHandle, byPane = map[string]int{}, map[string]int{}
+	for _, pid := range procAllPids() {
+		agent, _ := procAgent(pid)
+		if agent == "" {
+			continue
+		}
+		spid := shellAncestor(pid)
+		if known[spid] {
+			continue
+		}
+		env := procEnvs(pid, "ORCA_TERMINAL_HANDLE", "ORCA_PANE_KEY", "TMUX")
+		if env["TMUX"] != "" {
+			continue // 跑在 tmux 会话里，不属于 Orca 终端本身
+		}
+		h, pk := env["ORCA_TERMINAL_HANDLE"], env["ORCA_PANE_KEY"]
+		if h == "" && pk == "" {
+			continue
+		}
+		if hasSameOrcaAgentAncestor(pid, h, pk) {
+			continue // 同一个 Orca 终端里主 agent 底下起的子进程（测试、子代理等），不能冒充主 agent
+		}
+		if h != "" && byHandle[h] == 0 {
+			byHandle[h] = spid
+		}
+		if pk != "" && byPane[pk] == 0 {
+			byPane[pk] = spid
+		}
+	}
+	return byHandle, byPane
+}
+
+// hasSameOrcaAgentAncestor：这个进程是不是同一个 Orca 终端里另一个 agent CLI 底下起出来的
+func hasSameOrcaAgentAncestor(pid int, handle, paneKey string) bool {
+	p := procParent(pid)
+	for range 16 {
+		if p <= 1 {
+			return false
+		}
+		if _, cli := procAgent(p); cli {
+			penv := procEnvs(p, "ORCA_TERMINAL_HANDLE", "ORCA_PANE_KEY")
+			ph, ppk := penv["ORCA_TERMINAL_HANDLE"], penv["ORCA_PANE_KEY"]
+			if (handle != "" && ph == handle) || (paneKey != "" && ppk == paneKey) || (ph == "" && ppk == "") {
+				return true
+			}
+		}
+		p = procParent(p)
+	}
+	return false
+}
+
+// shellAncestor：从 agent 进程往上找它所在终端的根进程（login / shell），最多跨 3 层（匹配 paneAgent 的深度限制）
+func shellAncestor(pid int) int {
+	cur := pid
+	for range 3 {
+		pp := procParent(cur)
+		if pp <= 1 || !isShellWrapper(pp) {
+			break
+		}
+		cur = pp
+	}
+	return cur
+}
+
+func isShellWrapper(pid int) bool {
+	args := procArgs(pid)
+	if len(args) == 0 {
+		return false
+	}
+	name := strings.TrimPrefix(filepath.Base(args[0]), "-")
+	switch name {
+	case "login", "sh", "bash", "zsh", "fish", "dash", "ash", "ksh", "tcsh", "csh", "env":
+		return true
+	}
+	return false
+}
+
+// orcaScriptName：rcweb 在 Orca 里开的终端跑的是 exec sh <stateDir>/orca/<name>.sh，
+// 顺着进程命令行找回原来的会话名（比如 orca-names.json 之前被误清掉的情况）
+func orcaScriptName(pid int) string {
+	dir := filepath.Join(stateDir(), "orca") + string(filepath.Separator)
+	queue := []int{pid}
+	for depth := 0; depth < 3 && len(queue) > 0; depth++ {
+		var next []int
+		for _, p := range queue {
+			for _, arg := range procArgs(p) {
+				if rest, ok := strings.CutPrefix(arg, dir); ok {
+					if name, ok := strings.CutSuffix(rest, ".sh"); ok && validTmuxName(name) {
+						return name
+					}
+				}
+			}
+			kids, _ := procChildren(p)
+			next = append(next, kids...)
+		}
+		queue = next[:min(len(next), 32)]
+	}
+	return ""
+}
+
+// orcaScriptShellPid：rcweb 自己开的终端还没认出 agent 且 inspectProcess 失败时，按启动脚本路径找回 shellPid
+func orcaScriptShellPid(name string) int {
+	if name == "" {
+		return 0
+	}
+	target := filepath.Join(stateDir(), "orca", name+".sh")
+	for _, pid := range procAllPids() {
+		for _, arg := range procArgs(pid) {
+			if arg == target {
+				return shellAncestor(pid)
+			}
+		}
+	}
+	return 0
 }
 
 // ---- 接到 rcweb 上 ----

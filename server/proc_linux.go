@@ -25,6 +25,58 @@ func procComm(pid int) string {
 	return strings.TrimSpace(string(data))
 }
 
+func procParent(pid int) int {
+	data, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
+	if err != nil {
+		return 0
+	}
+	i := strings.LastIndexByte(string(data), ')')
+	if i < 0 {
+		return 0
+	}
+	f := strings.Fields(string(data[i+1:]))
+	if len(f) < 2 {
+		return 0
+	}
+	ppid, _ := strconv.Atoi(f[1])
+	return ppid
+}
+
+func procAllPids() []int {
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return nil
+	}
+	var pids []int
+	for _, e := range entries {
+		if pid, err := strconv.Atoi(e.Name()); err == nil && pid > 0 {
+			pids = append(pids, pid)
+		}
+	}
+	return pids
+}
+
+func procEnvs(pid int, keys ...string) map[string]string {
+	if pid <= 0 || len(keys) == 0 {
+		return nil
+	}
+	data, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/environ")
+	if err != nil || len(data) == 0 {
+		return nil
+	}
+	want := make(map[string]bool, len(keys))
+	for _, k := range keys {
+		want[k] = true
+	}
+	res := map[string]string{}
+	for _, entry := range strings.Split(string(data), "\x00") {
+		if k, v, ok := strings.Cut(entry, "="); ok && want[k] {
+			res[k] = v
+		}
+	}
+	return res
+}
+
 // procStart：进程的启动时间（/proc/<pid>/stat 第 22 项），和 claude 记在 sessions/<pid>.json 里的 procStart 是同一个写法。
 // comm 里可能有空格和括号，从最后一个 ) 后面数
 func procStart(pid int) string {
