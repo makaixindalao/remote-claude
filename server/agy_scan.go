@@ -357,7 +357,12 @@ func (s *Server) agyConvState(p *agentProbe, id string, live agyLive) {
 		p.Status = "shell"
 		p.Doing = doing
 		if len(kids) > 0 {
-			p.Doing = cmp.Or(doing, agyChildName(kids[0])+"在跑")
+			who := cmp.Or(kids[0].role, agyChildName(kids[0]))
+			if len(kids) > 1 {
+				p.Doing = cmp.Or(doing, fmt.Sprintf("%d 个子代理在跑（%s 等）", len(kids), who))
+			} else {
+				p.Doing = cmp.Or(doing, who+"在跑")
+			}
 		} else if len(liveBg) > 0 {
 			b := liveBg[0]
 			p.Doing = cmp.Or(doing, oneLine(cmp.Or(b.title, b.command), 100))

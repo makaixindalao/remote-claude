@@ -476,3 +476,109 @@ func TestAgySystemNotes(t *testing.T) {
 		t.Fatalf("%s", got)
 	}
 }
+
+// 新版 agy 里子代理在 conversation_summaries.db 的 status 一直写 CASCADE_RUN_STATUS_IDLE：
+// 仍要按子代理会话库的未完成步骤 / 一轮中途步骤 / subagents/*.json 元信息正确识别在跑与等批准，
+// 同时过滤掉已结束、报错停下和已 KILLED 的子代理
+func TestAgySubagentsIdleSummaryAndMeta(t *testing.T) {
+	root, agyDir := t.TempDir(), t.TempDir()
+	sum := summariesDB(t, agyDir)
+	s := &Server{cfg: &Config{AgyDir: agyDir, Root: root}}
+	conv := filepath.Join(agyDir, "conversations")
+	metaDir := filepath.Join(agyDir, "brain", agyParentID, ".system_generated", "subagents")
+	must(t, os.MkdirAll(metaDir, 0o755))
+
+	const (
+		cidGen    = "00a74986-b1a1-4f91-8ae1-aa0ab6812070" // summary=IDLE，库里正在 GENERATING
+		cidMid    = "a49a124c-a83e-4f2c-a1b3-1a8e3f9e647b" // summary=IDLE，库里刚跑完工具（一轮中途）
+		cidNew    = "11111111-2222-4333-8444-555555555555" // summary 里还没有，只写在 subagents/*.json，且并行里前一步 WAITING
+		cidKilled = "22222222-2222-4333-8444-555555555555" // SUBAGENT_STATE_KILLED，即使库里留着 GENERATING 也不算
+		cidDone   = "33333333-2222-4333-8444-555555555555" // summary=IDLE，最终回复 DONE
+		cidErr    = "44444444-2222-4333-8444-555555555555" // summary=IDLE，可见报错停下
+	)
+	writeMeta := func(cid, typ, role, state string) {
+		body := `{"conversationId":"` + cid + `","subagentDescriptor":{"typeName":"` + typ + `","role":"` + role + `"},"state":"` + state + `"}`
+		must(t, os.WriteFile(filepath.Join(metaDir, cid+".json"), []byte(body), 0o600))
+	}
+
+	parentDB := agyTestDB(t, filepath.Join(conv, agyParentID+".db"))
+	putSummary(t, sum, agyParentID, root, "CASCADE_RUN_STATUS_IDLE", "", "")
+	putStep(t, parentDB, 0, userStep("并行派子代理"))
+	putStep(t, parentDB, 1, plannerStep(agyStDone, "", "派好了，等它们。"))
+
+	// 1. GENERATING（带 thinking）
+	dbGen := agyTestDB(t, filepath.Join(conv, cidGen+".db"))
+	putSummary(t, sum, cidGen, root, "CASCADE_RUN_STATUS_IDLE", "self", agyParentID)
+	writeMeta(cidGen, "self", "Round 5 Announce Slot Fixer", "SUBAGENT_STATE_ALIVE")
+	putStep(t, dbGen, 0, userStep("fix slot"))
+	putStep(t, dbGen, 1, plannerStep(agyStGenerating, "Switching sticky bind triggers...", ""))
+
+	// 2. 一轮中途刚跑完工具
+	dbMid := agyTestDB(t, filepath.Join(conv, cidMid+".db"))
+	putSummary(t, sum, cidMid, root, "CASCADE_RUN_STATUS_IDLE", "self", agyParentID)
+	writeMeta(cidMid, "self", "Round 5 Admin Fixer", "SUBAGENT_STATE_ALIVE")
+	putStep(t, dbMid, 0, userStep("fix admin"))
+	putStep(t, dbMid, 1, toolStep(agyStDone, "c1", "run_command", `{"CommandLine":"go test ./..."}`, "ok"))
+
+	// 3. 刚派出还没进 summaries，库里并行调用前一步 WAITING、后一步 DONE
+	dbNew := agyTestDB(t, filepath.Join(conv, cidNew+".db"))
+	writeMeta(cidNew, "research", "Security Auditor", "SUBAGENT_STATE_ALIVE")
+	putStep(t, dbNew, 0, userStep("audit"))
+	putStep(t, dbNew, 1, waitingStep(time.Now().Unix(), "cw", "rm -rf /tmp/x"))
+	putStep(t, dbNew, 2, toolStep(agyStDone, "c2", "read_file", `{"Path":"/a.go"}`, "pkg"))
+
+	// 4. 已 kill
+	dbKill := agyTestDB(t, filepath.Join(conv, cidKilled+".db"))
+	putSummary(t, sum, cidKilled, root, "CASCADE_RUN_STATUS_IDLE", "self", agyParentID)
+	writeMeta(cidKilled, "self", "Killed Worker", "SUBAGENT_STATE_KILLED")
+	putStep(t, dbKill, 0, plannerStep(agyStGenerating, "stuck", ""))
+
+	// 5. 正常结束
+	dbDone := agyTestDB(t, filepath.Join(conv, cidDone+".db"))
+	putSummary(t, sum, cidDone, root, "CASCADE_RUN_STATUS_IDLE", "self", agyParentID)
+	writeMeta(cidDone, "self", "Done Worker", "SUBAGENT_STATE_ALIVE")
+	putStep(t, dbDone, 0, userStep("done"))
+	putStep(t, dbDone, 1, plannerStep(agyStDone, "", "Completed fixes."))
+
+	// 6. 可见报错结束
+	dbErr := agyTestDB(t, filepath.Join(conv, cidErr+".db"))
+	putSummary(t, sum, cidErr, root, "CASCADE_RUN_STATUS_IDLE", "self", agyParentID)
+	writeMeta(cidErr, "self", "Errored Worker", "SUBAGENT_STATE_ALIVE")
+	putStep(t, dbErr, 0, userStep("err"))
+	putStep(t, dbErr, 1, errStep(time.Now().Unix(), "quota exceeded", true))
+
+	var r agyReader
+	tasks := s.agyTasks(&r, agyParentID, 0)
+	byID := map[string]Subagent{}
+	for _, tk := range tasks {
+		byID[tk.AgentID] = tk
+	}
+	if len(byID) != 3 {
+		t.Fatalf("应认出 3 个活跃子代理，实际 %d: %+v", len(byID), tasks)
+	}
+	if a := byID[cidGen]; a.Description != "Round 5 Announce Slot Fixer" || a.Step != "Switching sticky bind triggers..." {
+		t.Fatalf("GENERATING 子代理不正确: %+v", a)
+	}
+	if a := byID[cidMid]; a.Description != "Round 5 Admin Fixer" || !strings.Contains(a.Step, "go test ./...") {
+		t.Fatalf("一轮中途子代理不正确: %+v", a)
+	}
+	if a := byID[cidNew]; a.Description != "Security Auditor" || a.Type != "research" || a.Step != "等你批准运行 rm -rf /tmp/x" {
+		t.Fatalf("仅在 subagents/*.json 里的等批准子代理不正确: %+v", a)
+	}
+
+	// 主会话扫描：因为 cidNew 在等批准，主会话状态应为 waiting
+	var p agentProbe
+	s.agyConvState(&p, agyParentID, agyLive{where: "终端里"})
+	if p.Status != "waiting" || p.Detail != "在终端里等你批准子代理（research）运行 rm -rf /tmp/x" {
+		t.Fatalf("子代理等批准时主会话应为 waiting: %+v", p.scanInfo)
+	}
+
+	// cidNew 完成后，剩下 2 个在跑的子代理：主会话状态应为 shell 且 Doing 写明 2 个子代理
+	putStep(t, dbNew, 1, toolStep(agyStDone, "cw", "run_command", `{"CommandLine":"rm -rf /tmp/x"}`, "ok"))
+	putStep(t, dbNew, 3, plannerStep(agyStDone, "", "Audit finished."))
+	p = agentProbe{}
+	s.agyConvState(&p, agyParentID, agyLive{where: "终端里"})
+	if p.Status != "shell" || p.Doing != "2 个子代理在跑（Round 5 Announce Slot Fixer 等）" {
+		t.Fatalf("2 个子代理在跑时主会话应为 shell: %+v doing=%q", p.scanInfo, p.Doing)
+	}
+}
