@@ -8,3 +8,8 @@ server/ui/dist/
 server/ui/node_modules/
 # Claude 网页端的逐帧动画（Anthropic 的图稿，不随仓库分发；没有它就用官方标志呼吸，见 server/ui/src/components/spark.tsx）
 server/ui/src/lib/claude-frames.local.ts
+# go build 直接在 server/ 下编出来的程序、tsc 的增量缓存
+server/rcweb
+server/ui/tsconfig.tsbuildinfo
+# 设计评审和动画实验的本地产物
+.impeccable/
