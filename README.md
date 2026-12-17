@@ -97,6 +97,10 @@ remote-claude uninstall      # 卸载，项目文件不动
 
 [网页端](docs/06-web.md) · [代码同步](docs/01-code-sync.md) · [会话和 skills 同步](docs/04-claude-state.md) · [断线重连](docs/02-mosh-tmux.md) · [终端命令](docs/03-scc.md) · [参与开发](server/README.md)
 
+## 友情链接
+
+[LINUX DO](https://linux.do)：一个真诚、友善、专业的技术社区。
+
 ## 许可证
 
 个人和其他非商业用途免费，可以随意修改和分享，分享时带上许可证和版权声明。公司内部使用、用来接活赚钱、做进收费产品都算商业用途，请先发邮件到 makaixindalao@163.com 获得授权。
