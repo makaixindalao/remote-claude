@@ -8,6 +8,16 @@
 
 如果你习惯在本地写代码，还可以打开同步：本地和服务器上的项目保持一致，服务器上的 Claude 改完，本地编辑器里马上就能看到。
 
+![电脑上的对话页，Claude 正在等你批准一条命令](docs/images/desktop-chat.png)
+
+<p align="center">
+  <img src="docs/images/phone-home.png" width="31%" alt="手机上的对话列表">
+  <img src="docs/images/phone-chat.png" width="31%" alt="手机上批准命令">
+  <img src="docs/images/phone-chat-dark.png" width="31%" alt="手机上的深色模式">
+</p>
+
+<p align="center"><sub>截图里的项目和对话是演示数据</sub></p>
+
 ## 原理
 
 ```
