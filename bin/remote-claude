@@ -1,0 +1,474 @@
+#!/usr/bin/env bash
+# remote-claude — 统一入口：所有功能都从这一个命令进
+#
+#   remote-claude                  打开菜单（不用记命令）
+#
+# 第一次用
+#   remote-claude setup            安装向导：选项目 → 部署 VPS → 起同步 → 登录 Claude
+#   remote-claude doctor           体检：哪里不对、怎么修
+#
+# 每天用
+#   remote-claude run [参数]       在当前项目对应的 VPS 目录里跑 Claude（= scc）
+#   remote-claude ssh [参数]       连上 VPS，断网不丢现场（= sshv）
+#   remote-claude open             在浏览器里打开网页端
+#   remote-claude status           同步状态一览
+#
+# 同步
+#   remote-claude add [目录]       把一个项目加进同步（默认当前目录）
+#   remote-claude remove [目录]    停止同步一个项目（两端文件都不动）
+#   remote-claude list             正在管理哪些项目
+#   remote-claude sync [子命令]    不带参数 = 全部同步起来；其余见 remote-claude sync --help（= rcsync）
+#   remote-claude autosync on|off|status   开机自启 + 自动发现新会话（macOS）
+#
+# 其他
+#   remote-claude web <子命令>     网页端的部署和管理，见 remote-claude web --help（= rcweb）
+#   remote-claude local [参数]     在本机跑 Claude，用另一套账号（= ccv）
+#   remote-claude config           打开配置文件
+#   remote-claude update           升级到最新版
+#   remote-claude uninstall        卸载（不删项目文件）
+#   remote-claude version | help
+
+set -uo pipefail
+
+# ---- 定位仓库 ----
+self="$0"
+while [ -L "$self" ]; do
+    link="$(readlink "$self")"
+    case "$link" in
+        /*) self="$link" ;;
+        *)  self="$(dirname "$self")/$link" ;;
+    esac
+done
+BIN="$(cd "$(dirname "$self")" && pwd)"
+REPO="$(cd "$BIN/.." && pwd)"
+
+RC_HOME="${RC_HOME:-${XDG_CONFIG_HOME:-$HOME/.config}/remote-claude}"
+CFG="$RC_HOME/config"
+PLIST_LABEL=com.remote-claude.rcsync-autodiscover
+PLIST="$HOME/Library/LaunchAgents/$PLIST_LABEL.plist"
+
+ok()    { printf '  \033[32m✓\033[0m %s\n' "$*"; }
+warn()  { printf '  \033[33m!\033[0m %s\n' "$*" >&2; }
+info()  { printf '  \033[2m%s\033[0m\n' "$*"; }
+head_() { printf '\n\033[1m%s\033[0m\n' "$*"; }
+die()   { printf 'remote-claude: %s\n' "$*" >&2; exit 1; }
+
+usage() { awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$self"; }
+
+is_tty() { [ -t 0 ] && [ -t 1 ]; }
+
+# confirm 提示 [Y|N]：直接回车取默认值；输入被关掉（EOF）一律算"否"
+confirm() {
+    local a def="${2:-Y}" hint='[Y/n]'
+    [ "$def" = N ] && hint='[y/N]'
+    is_tty || return 1
+    printf '  %s %s ' "$1" "$hint"
+    IFS= read -r a || { echo; return 1; }
+    case "${a:-$def}" in y|Y|yes|YES) return 0 ;; *) return 1 ;; esac
+}
+
+# ---- 配置 ----
+
+# 取值放在子 shell 里 source，配置里的变量不会漏进来
+cfg_get() {
+    [ -f "$CFG" ] || return 0
+    ( set +u; . "$CFG" >/dev/null 2>&1; eval "printf '%s' \"\${$1:-}\"" )
+}
+cfg_projects() {
+    [ -f "$CFG" ] || return 0
+    ( set +u; RC_PROJECTS=(); . "$CFG" >/dev/null 2>&1
+      for p in "${RC_PROJECTS[@]}"; do [ -n "$p" ] && printf '%s\n' "$p"; done )
+}
+local_root() { local r; r="$(cfg_get RC_LOCAL_ROOT)"; printf '%s' "${r:-$HOME/workspace}"; }
+
+ensure_cfg() {
+    [ -f "$CFG" ] && return 0
+    mkdir -p "$RC_HOME" && cp "$REPO/config/config.example" "$CFG" || die "写不了 $CFG"
+    ok "生成配置 $CFG"
+}
+need_setup() {
+    [ -f "$CFG" ] && [ -n "$(cfg_get RC_HOST)" ] || die "还没配置过，先运行：remote-claude setup"
+}
+
+# 用 stdin 的内容替换配置文件：语法不对就不换；换之前留一份 config.bak
+cfg_replace() {
+    local tmp="$CFG.new.$$"
+    (umask 077; cat > "$tmp") || return 1
+    if [ ! -s "$tmp" ] || ! bash -n "$tmp" 2>/dev/null; then
+        rm -f "$tmp"; return 1
+    fi
+    cp -p "$CFG" "$CFG.bak" && cat "$tmp" > "$CFG"   # cat 回去：保留权限，配置是软链时也不断开
+    local rc=$?
+    rm -f "$tmp"
+    return $rc
+}
+
+cfg_set() {
+    K="$1" V="$2" awk '
+        BEGIN { k = ENVIRON["K"]; v = ENVIRON["V"] }
+        !done && $0 ~ "^[ \t]*" k "=" { print k "=" v; done = 1; next }
+        { print }
+        END { if (!done) print k "=" v }
+    ' "$CFG" | cfg_replace
+}
+
+# 改 RC_PROJECTS 数组：$1 = add|remove，$2 = 项目（本地名）。一行写完的数组会展开成一行一个
+cfg_edit_projects() {
+    ACT="$1" P="$2" awk '
+        function bare(s) {
+            sub(/^[ \t]+/, "", s); sub(/[ \t]*(#.*)?$/, "", s)
+            gsub(/["\047]/, "", s); sub(/:.*/, "", s); return s
+        }
+        function item(s) { if (act == "remove" && bare(s) == p) return; print "    " s }
+        function close_() { if (act == "add") print "    " p; print ")"; inside = 0; done = 1 }
+        BEGIN { act = ENVIRON["ACT"]; p = ENVIRON["P"] }
+        !done && !inside && /^[ \t]*RC_PROJECTS=\(/ {
+            print "RC_PROJECTS=("; inside = 1
+            rest = $0; sub(/^[ \t]*RC_PROJECTS=\(/, "", rest)
+            if (rest ~ /^[ \t]*(#.*)?$/) next
+            closed = (rest ~ /\)[ \t]*(#.*)?$/)
+            sub(/\)[ \t]*(#.*)?$/, "", rest)
+            n = split(rest, a, /[ \t]+/)
+            for (i = 1; i <= n; i++) if (a[i] != "") item(a[i])
+            if (closed) close_()
+            next
+        }
+        inside && /^[ \t]*\)/ { close_(); next }
+        inside && act == "remove" && bare($0) == p { next }
+        { print }
+        END { if (!done && !inside && act == "add") print "RC_PROJECTS=(\n    " p "\n)" }
+    ' "$CFG" | cfg_replace
+}
+
+has_project() { cfg_projects | sed 's/:.*//' | grep -qxF -- "$1"; }
+
+# 目录（或项目名）→ 相对本地项目根目录的名字
+project_name() {
+    local arg="${1:-$PWD}" root abs
+    root="$(local_root)"
+    if [ -d "$arg" ]; then
+        abs="$(cd "$arg" && pwd -P)"
+    elif [ -d "$root/$arg" ]; then
+        abs="$(cd "$root/$arg" && pwd -P)"
+    elif has_project "${arg%/}"; then
+        printf '%s' "${arg%/}"; return 0    # 本地目录已经删了，仍然能从配置里移除
+    else
+        die "没有这个目录：$arg"
+    fi
+    [ -d "$root" ] || die "项目根目录不存在：${root}（在 $CFG 里改 RC_LOCAL_ROOT）"
+    root="$(cd "$root" && pwd -P)"
+    case "$abs" in
+        "$root")   die "这是项目根目录本身，请进到某个项目里，或写明项目名" ;;
+        "$root"/*) abs="${abs#"$root"/}" ;;
+        *) die "${abs} 不在项目根目录 ${root} 下面。把项目移进去，或在 $CFG 里改 RC_LOCAL_ROOT" ;;
+    esac
+    [[ "$abs" =~ ^[A-Za-z0-9._/-]+$ ]] || die "项目路径只支持英文字母、数字和 . _ - /：$abs"
+    printf '%s' "$abs"
+}
+
+# rcsync 里的目标名（和它的 sanitize 一致）
+target_name() { printf '%s' "$1" | sed 's/[^A-Za-z0-9]/-/g; s/--*/-/g; s/^-//; s/-$//'; }
+
+# 一个项目对应的全部同步目标：代码、会话、它的 worktree 会话（名字里没有空格，可以直接展开）
+project_targets() {
+    local t; t="$(target_name "$1")"
+    "$BIN/rcsync" list | awk -v t="$t" '$1 == t || $1 == "sess-" t || index($1, "sess-" t "-wt-") == 1 { print $1 }'
+}
+
+# ---- 子命令 ----
+
+cmd_add() {
+    need_setup
+    local p; p="$(project_name "${1:-}")" || exit 1
+    if has_project "$p"; then
+        info "$p 已经在列表里"
+    else
+        cfg_edit_projects add "$p" && has_project "$p" || die "改不了 ${CFG}，请手动把 $p 加进 RC_PROJECTS"
+        ok "已加入 $p"
+    fi
+    "$BIN/rcsync" up $(project_targets "$p") || return 1
+    info "装了网页端的话，运行 remote-claude web deploy，让新项目出现在页面上"
+}
+
+cmd_remove() {
+    need_setup
+    local p; p="$(project_name "${1:-}")" || exit 1
+    has_project "$p" || die "$p 不在列表里（remote-claude list 看有哪些）"
+    # 先停同步再改配置：反过来的话 rcsync 就不认识这个目标，同步会一直留在后台
+    "$BIN/rcsync" down $(project_targets "$p") || die "没有停掉同步，配置保持不变"
+    cfg_edit_projects remove "$p" && ! has_project "$p" || die "改不了 ${CFG}，请手动从 RC_PROJECTS 里删掉 $p"
+    ok "已移除 ${p}（两端文件都还在）"
+}
+
+cmd_list() {
+    need_setup
+    local p n=0 root rroot
+    root="$(local_root)"; rroot="$(cfg_get RC_REMOTE_ROOT)"
+    while IFS= read -r p; do
+        [ -n "$p" ] || continue
+        n=$((n + 1))
+        printf '  %-24s %s  ⇄  %s:%s\n' "${p%%:*}" "${root/#$HOME/~}/${p%%:*}" "$(cfg_get RC_HOST)" "${rroot:-/root}/${p#*:}"
+    done <<LIST
+$(cfg_projects)
+LIST
+    [ "$n" -gt 0 ] || info "还没有项目。进到项目目录里运行：remote-claude add"
+}
+
+cmd_status() {
+    need_setup
+    head_ "VPS"
+    local host; host="$(cfg_get RC_HOST)"
+    if ssh -o BatchMode=yes -o ConnectTimeout=10 "$host" true 2>/dev/null; then
+        ok "$host 连得上"
+    else
+        warn "$host 连不上（remote-claude doctor 看原因）"
+    fi
+    head_ "同步"
+    "$BIN/rcsync" status
+    if [ -f "$REPO/server/.env" ]; then
+        head_ "网页端"
+        printf '  %s\n' "$("$BIN/rcweb" url)"
+        info "服务状态：remote-claude web status"
+    fi
+}
+
+cmd_autosync() {
+    [ "$(uname -s)" = Darwin ] || die "autosync 目前只支持 macOS（launchd）"
+    local dom; dom="gui/$(id -u)"
+    case "${1:-status}" in
+        on)
+            # Mutagen 默认不随系统启动，重启电脑后同步会停着，直到有人敲一次 mutagen
+            command -v mutagen >/dev/null 2>&1 || die "没装 mutagen，先运行 remote-claude setup"
+            if mutagen daemon register >/dev/null 2>&1; then ok "同步会随登录自动启动"
+            else warn "mutagen daemon register 没成功，重启电脑后要运行一次 remote-claude sync"; fi
+            if [ -f "$PLIST" ]; then
+                ok "自动发现已经装过，保留现有的：${PLIST/#$HOME/~}"
+            else
+                mkdir -p "$(dirname "$PLIST")" "$HOME/Library/Logs"
+                # launchd 不读 shell 配置，把 mutagen 所在目录显式放进它的 PATH
+                sed -e "s|__HOME__/.local/bin/rcsync|$BIN/rcsync|g" -e "s|__HOME__|$HOME|g" \
+                    -e "s|<string>/opt/homebrew/bin:|<string>$(dirname "$(command -v mutagen)"):/opt/homebrew/bin:|" \
+                    "$REPO/config/launchd/$PLIST_LABEL.plist" > "$PLIST" || die "写不了 $PLIST"
+            fi
+            launchctl print "$dom/$PLIST_LABEL" >/dev/null 2>&1 || launchctl bootstrap "$dom" "$PLIST" ||
+                die "launchd 没收下 $PLIST"
+            ok "每 5 分钟自动发现新的 worktree 会话" ;;
+        off)
+            launchctl bootout "$dom/$PLIST_LABEL" 2>/dev/null
+            rm -f "$PLIST"
+            ok "已关闭自动发现（正在跑的同步不受影响）" ;;
+        status)
+            if launchctl print "$dom/$PLIST_LABEL" >/dev/null 2>&1; then ok "自动发现：已开启"
+            else info "自动发现：没开（remote-claude autosync on）"; fi ;;
+        *) die "用法：remote-claude autosync on|off|status" ;;
+    esac
+}
+
+cmd_config() {
+    ensure_cfg
+    local ed="${VISUAL:-${EDITOR:-}}"
+    if ! is_tty; then printf '%s\n' "$CFG"; return 0; fi
+    if [ -n "$ed" ]; then
+        # shellcheck disable=SC2086 # EDITOR 可能带参数，如 "code -w"
+        $ed "$CFG"
+    elif command -v nano >/dev/null 2>&1; then nano "$CFG"
+    else vi "$CFG"; fi
+    bash -n "$CFG" || die "配置有语法错误，请再改一下：remote-claude config"
+}
+
+cmd_update() {
+    [ -d "$REPO/.git" ] || [ -f "$REPO/.git" ] || die "$REPO 不是 git 仓库，没法自动升级；请重新运行安装命令"
+    local old new
+    old="$(git -C "$REPO" rev-parse --short HEAD)"
+    git -C "$REPO" pull --ff-only || die "升级失败：多半是 $REPO 里有本地改动，先处理掉再试"
+    new="$(git -C "$REPO" rev-parse --short HEAD)"
+    "$REPO/install.sh" --keep-existing --no-ignores --no-setup || return 1
+    if [ "$old" = "$new" ]; then ok "已经是最新版（${new}）"; else
+        ok "已升级 $old → $new"
+        info "装了网页端的话，再运行一次 remote-claude web deploy"
+    fi
+}
+
+cmd_version() {
+    printf 'remote-claude %s\n%s\n' \
+        "$(git -C "$REPO" log -1 --format='%h (%cs)' 2>/dev/null || echo '未知版本')" "$REPO"
+}
+
+# ---- 安装向导 ----
+
+pick_root() {
+    local root a
+    root="$(local_root)"
+    printf '  你的项目都放在哪个目录下？[%s] ' "${root/#$HOME/~}"
+    IFS= read -r a || { echo; die "已取消"; }
+    [ -n "$a" ] || a="$root"
+    # shellcheck disable=SC2088 # 这里就是要匹配用户输入的波浪号
+    case "$a" in "~") a="$HOME" ;; "~/"*) a="$HOME/${a#\~/}" ;; /*) ;; *) a="$HOME/$a" ;; esac
+    a="${a%/}"
+    [[ "$a" =~ ^[A-Za-z0-9._/\ -]+$ ]] || die "目录只支持英文字母、数字、空格和 . _ - /"
+    if [ ! -d "$a" ]; then
+        confirm "${a/#$HOME/~} 不存在，现在创建？" || die "已取消"
+        mkdir -p "$a" || die "创建失败"
+    fi
+    if [ "$a" != "$root" ]; then
+        case "$a" in "$HOME"/*) root="\"\$HOME/${a#"$HOME"/}\"" ;; *) root="\"$a\"" ;; esac
+        cfg_set RC_LOCAL_ROOT "$root" || die "写不了 $CFG"
+    fi
+    ok "项目目录 ${a/#$HOME/~}"
+}
+
+pick_projects() {
+    local root d names=() ans x i=0
+    root="$(local_root)"
+    for d in "$root"/*/; do
+        [ -d "$d" ] || continue
+        d="$(basename "$d")"
+        [[ "$d" =~ ^[A-Za-z0-9._-]+$ ]] || continue
+        names+=("$d"); i=$((i + 1))
+        printf '   %2d) %s%s\n' "$i" "$d" "$(has_project "$d" && echo '  （已选）')"
+    done
+    if [ "$i" = 0 ]; then info "这个目录下还没有项目，以后进到项目里运行 remote-claude add 即可"; return 0; fi
+    printf '  要同步哪些？输入编号，空格隔开；a = 全部；直接回车 = 先不加: '
+    IFS= read -r ans || { echo; return 0; }
+    [ "$ans" = a ] && ans="$(seq 1 "$i")"
+    set -f
+    for x in $ans; do
+        if [[ "$x" =~ ^[0-9]{1,4}$ ]] && [ "$((10#$x))" -ge 1 ] && [ "$((10#$x))" -le "$i" ]; then
+            d="${names[$((10#$x - 1))]}"
+            has_project "$d" || cfg_edit_projects add "$d" || { warn "$d 没加上"; continue; }
+            ok "选了 $d"
+        else
+            warn "没有编号 ${x}，跳过"
+        fi
+    done
+    set +f
+}
+
+cmd_setup() {
+    is_tty || die "向导要在终端里运行。非交互部署请用：$REPO/deploy.sh -y root@1.2.3.4:22"
+    cat <<'TXT'
+
+  安装向导，一共 4 步。随时可以按 Ctrl-C 退出，重新运行会接着来，做过的步骤会跳过。
+  需要准备：一台 Linux VPS 的 IP、SSH 端口和登录密码（或已配好的密钥）。
+TXT
+    ensure_cfg
+
+    head_ "第 1 步 / 4：选项目"
+    pick_root
+    pick_projects
+
+    head_ "第 2 步 / 4：部署到 VPS"
+    local rc=0 host
+    # 上次选了不装网页端，这次给个改主意的机会（部署信息已经记在 .env 里，deploy.sh 不会再问）
+    if [ $# -eq 0 ] && grep -qs '^DEPLOY_WEB=0' "$REPO/.env" && [ ! -f "$REPO/server/.env" ] &&
+        confirm "上次没装网页端，这次装上？" N; then set -- --web; fi
+    RC_FROM_SETUP=1 "$REPO/deploy.sh" "$@" || rc=$?
+    host="$(cfg_get RC_HOST)"
+    if ! ssh -o BatchMode=yes -o ConnectTimeout=15 "$host" true 2>/dev/null; then
+        die "VPS 还连不上，按上面的提示处理后重新运行 remote-claude setup"
+    fi
+    [ "$rc" = 0 ] || warn "有几项没通过（见上面 ✗ / !），先继续；之后可以重新运行 remote-claude setup 补上"
+
+    head_ "第 3 步 / 4：开始同步"
+    if command -v mutagen >/dev/null 2>&1; then
+        "$BIN/rcsync" up || warn "同步没有全部建好，稍后运行 remote-claude sync 再试"
+        if [ "$(uname -s)" = Darwin ] && confirm "开机后自动继续同步？"; then (cmd_autosync on); fi
+    else
+        rc=1; warn "mutagen 没装上，跳过。装好后运行 remote-claude sync"
+    fi
+
+    head_ "第 4 步 / 4：登录 VPS 上的 Claude"
+    if ssh -o BatchMode=yes "$host" 'test -s "$HOME/.claude/.credentials.json"' 2>/dev/null; then
+        ok "已经登录"
+    elif confirm "现在登录？（会打开 Claude，按提示登录，完成后输入 /exit 回到这里）"; then
+        ssh -t "$host" 'bash -lc claude'
+    else
+        info "以后第一次运行 remote-claude run 时再登录也行"
+    fi
+
+    if [ "$rc" = 0 ]; then head_ "全部就绪"; else head_ "基本完成，还有没通过的项：remote-claude doctor 看详情"; fi
+    cat <<TXT
+  在 VPS 上跑 Claude：  cd $(local_root | sed "s|^$HOME|~|")/<项目> && remote-claude run
+  在浏览器里用：        $([ -f "$REPO/server/.env" ] && echo "remote-claude open" || echo "没装网页端，想装就再运行 remote-claude setup")
+  再加一个项目：        cd <项目> && remote-claude add
+  其他功能：            remote-claude（打开菜单）
+TXT
+    return "$rc"
+}
+
+# ---- 菜单 ----
+
+cmd_menu() {
+    is_tty || { usage; return 0; }
+    local a
+    if [ ! -f "$CFG" ]; then
+        info "第一次使用，先走一遍安装向导"
+        confirm "现在开始？" && { cmd_setup; return; }
+        return 0
+    fi
+    while :; do
+        cat <<TXT
+
+  remote-claude   VPS: $(cfg_get RC_HOST)   当前目录: ${PWD/#$HOME/~}
+
+    1) 在 VPS 上跑 Claude（当前项目）
+    2) 连上 VPS 的终端
+    3) 在浏览器里打开网页端
+    4) 查看状态
+    5) 把当前目录加进同步
+    6) 查看同步冲突
+    7) 体检
+    8) 升级
+    9) 重新运行安装向导
+    0) 退出
+
+TXT
+        printf '  选一个: '
+        IFS= read -r a || { echo; return 0; }
+        # 子 shell：某一项出错退出时回到菜单，而不是整个退掉
+        case "$a" in
+            1) exec "$BIN/scc" ;;
+            2) exec "$BIN/sshv" ;;
+            3) exec "$BIN/rcweb" open ;;
+            4) (cmd_status) ;;
+            5) (cmd_add) ;;
+            6) "$BIN/rcsync" conflicts ;;
+            7) "$BIN/rcsync" doctor ;;
+            8) cmd_update; return ;;   # 升级会换掉正在跑的这个脚本，做完就退
+            9) cmd_setup; return ;;
+            0|q|"") return 0 ;;
+            *) warn "没有这一项：$a" ;;
+        esac
+    done
+}
+
+main() {
+    local cmd="${1:-menu}"
+    [ $# -gt 0 ] && shift
+    case "$cmd" in
+        menu)            cmd_menu ;;
+        setup|init)      cmd_setup "$@" ;;
+        doctor)          need_setup; exec "$BIN/rcsync" doctor ;;
+        run)             need_setup; exec "$BIN/scc" "$@" ;;
+        ssh)             need_setup; exec "$BIN/sshv" "$@" ;;
+        local)           exec "$BIN/ccv" "$@" ;;
+        open)            need_setup; exec "$BIN/rcweb" open ;;
+        web)             exec "$BIN/rcweb" "$@" ;;
+        status|st)       cmd_status ;;
+        add)             cmd_add "$@" ;;
+        remove|rm)       cmd_remove "$@" ;;
+        list|ls)         cmd_list ;;
+        sync)            [ $# -gt 0 ] || set -- up
+                         exec "$BIN/rcsync" "$@" ;;
+        autosync)        cmd_autosync "$@" ;;
+        config)          cmd_config ;;
+        update|upgrade)  cmd_update ;;
+        uninstall)       exec "$REPO/uninstall.sh" "$@" ;;
+        version|-v|--version) cmd_version ;;
+        help|-h|--help)  usage ;;
+        *) printf 'remote-claude: 没有这个命令：%s（remote-claude help 看全部）\n' "$cmd" >&2; return 1 ;;
+    esac
+}
+
+# 放在同一行：update 会改写这个文件，bash 边读边执行，跑完必须立刻退出
+main "$@"; exit $?

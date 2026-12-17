@@ -1,11 +1,12 @@
-# remote-claude 配置 —— sshv / scc / ccv / rcsync 共用这一份
+# remote-claude 配置 —— 所有命令共用这一份
+# 一般不用手改：remote-claude setup 会填好，加减项目用 remote-claude add / remove
 # 安装到 ~/.config/remote-claude/config 后生效。
 # 它会被 shell source，所以写成变量赋值即可；$HOME 这类展开照常工作。
 
 # ---- 远端主机 ----
 # 必须是 ~/.ssh/config 里的 Host 别名，而不是裸 IP：
 # 保活、连接复用、端口、密钥都定义在那个 Host 块里，Mutagen 和 mosh 都要用到。
-RC_HOST=vps-64
+RC_HOST=my-vps
 
 # ---- 路径映射 ----
 # 本地 $RC_LOCAL_ROOT/X  ⇄  远端 $RC_REMOTE_ROOT/X
@@ -16,10 +17,12 @@ RC_REMOTE_ROOT=/root
 
 # ---- 要同步的项目 ----
 # 写目录名即可；两端不同名时写 本地名:远端名
+# 例：RC_PROJECTS=(
+#         myapp
+#         tools/mytool
+#         local_name:remote_name
+#     )
 RC_PROJECTS=(
-    myapp
-    mytool
-    my_sdk
 )
 
 # ---- Claude 状态同步 ----
@@ -51,6 +54,11 @@ RC_EXTRA_PAIRS=(
     # "agents|$HOME/.claude/agents|/root/.claude/agents"
     # "commands|$HOME/.claude/commands|/root/.claude/commands"
 )
+
+# ---- 网页端 ----
+# rcweb deploy 时顺带给 VPS 装终端状态栏 zhima-statusline（显示 5 小时 / 7 天额度），
+# 它会写 ~/.claude/settings.json 的 statusLine（已有的不动）。不想装就设成 0
+# RCWEB_STATUSLINE=0
 
 # Mutagen 会话名前缀（rcsync 新建的会话叫 <前缀>-<目标名>）
 RC_PREFIX=rc

@@ -11,7 +11,7 @@
 ## 第一层：~/.ssh/config
 
 ```
-Host vps-64
+Host my-vps
   # 每 15s 一次心跳，连续 8 次(2分钟)没响应才判死
   ServerAliveInterval 15
   ServerAliveCountMax 8

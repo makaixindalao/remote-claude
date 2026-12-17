@@ -28,7 +28,7 @@
 `~/.config/remote-claude/config`：
 
 ```sh
-RC_HOST=vps-64                    # ~/.ssh/config 里的别名
+RC_HOST=my-vps                    # ~/.ssh/config 里的别名
 RC_LOCAL_ROOT="$HOME/workspace"
 RC_REMOTE_ROOT=/root
 RC_PROJECTS=(

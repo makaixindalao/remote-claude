@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # deploy.sh — 一条命令把 remote-claude 部署到一台 VPS（在 Mac 上跑）
 #
+# 第一次用建议跑 remote-claude setup：它会调用这个脚本，并带你选项目、起同步、登录 Claude。
+#
 #   ./deploy.sh                    .env 里有 DEPLOY_TARGET 就按它一键部署，全程不确认；
 #                                  没有就交互式地问
 #   ./deploy.sh --no-env           不用 .env：交互式输入部署信息，每一步都确认
@@ -12,8 +14,9 @@
 #   --env FILE       部署信息文件（默认仓库根目录的 .env，模板见 .env.example）
 #   --alias NAME     ~/.ssh/config 里的 Host 别名（默认沿用已指向这台机器的，没有就新建）
 #   --key PATH       新建 Host 块时用的私钥（默认 ~/.ssh/id_ed25519，不存在就生成）
-#   --no-web         不部署网页端 rcweb
-#   --no-public      网页端只监听 127.0.0.1（走 rcweb tunnel / Tailscale），不开到公网 IP
+#   --web | --no-web 部署 / 不部署网页端 rcweb
+#   --public         网页端开到公网 IP（明文 HTTP，能登录就能在 VPS 上跑命令）
+#   --no-public      网页端只监听 127.0.0.1，走 SSH 隧道 / Tailscale（新装的默认）
 #
 # 一键模式下唯一可能要你动手的：公钥还没装到 VPS 时输一次 SSH 登录密码。
 #
@@ -22,7 +25,7 @@
 #   2. SSH：生成密钥、写 ~/.ssh/config 的 Host 块、把公钥装到 VPS（只有这一步要输一次密码）
 #   3. 本机配置：RC_HOST 指向这台机器，再跑 install.sh 装命令
 #   4. VPS：bash / curl / git / tmux / mosh、Claude Code、mosh 要的 UTF-8 locale 和防火墙
-#   5. 网页端：rcweb deploy（登录密码没设就问你，或自动生成），默认开在 http://<VPS IP>:7681
+#   5. 网页端：rcweb deploy（登录密码没设就问你，或自动生成），默认只能经 SSH 隧道打开
 
 set -uo pipefail
 
@@ -53,7 +56,9 @@ while [ $# -gt 0 ]; do
         --env)     [ $# -ge 2 ] || die "--env 需要参数"; ENV_FILE="$2"; ARG_ENV=1; shift 2 ;;
         --alias)   [ $# -ge 2 ] || die "--alias 需要参数"; ARG_ALIAS="$2"; shift 2 ;;
         --key)     [ $# -ge 2 ] || die "--key 需要参数"; ARG_KEY="$2"; shift 2 ;;
+        --web)     ARG_WEB=1; shift ;;
         --no-web)  ARG_WEB=0; shift ;;
+        --public)  ARG_PUBLIC=1; shift ;;
         --no-public) ARG_PUBLIC=0; shift ;;
         -h|--help) usage 0 ;;
         -*)        die "未知参数 ${1}（--help 看用法）" ;;
@@ -87,6 +92,14 @@ confirm() {
     printf '  %s [Y/n] ' "$1"
     IFS= read -r a || { echo; return 1; }
     case "$a" in ""|y|Y|yes|YES) return 0 ;; *) return 1 ;; esac
+}
+
+# 直接回车算"否"：有风险的选项用这个
+confirm_no() {
+    local a
+    printf '  %s [y/N] ' "$1"
+    IFS= read -r a || { echo; return 1; }
+    case "$a" in y|Y|yes|YES) return 0 ;; *) return 1 ;; esac
 }
 
 # .env 里某个键的值：最后一次赋值为准，去掉行尾注释和两侧引号
@@ -273,9 +286,11 @@ resolve_info() {
         if interactive && [ "$CHECK" != 1 ]; then confirm "部署网页端 rcweb？" || WEB=0; fi
     fi
     if [ "$WEB" = 1 ] && [ -z "$PUBLIC" ]; then
-        PUBLIC=1
-        if interactive && [ "$CHECK" != 1 ]; then
-            confirm "网页端直接用 $(web_url) 打开？（明文 HTTP；选 n 则只监听 127.0.0.1，走隧道 / Tailscale）" || PUBLIC=0
+        # 没说就保持 server/.env 现在的样子；新装的只监听回环 —— 能登录就能在 VPS 上跑命令，开公网要自己选
+        if listen_loopback "$(web_listen_cur)"; then PUBLIC=0; else PUBLIC=1; fi
+        if [ "$PUBLIC" = 0 ] && interactive && [ "$CHECK" != 1 ]; then
+            info "网页端默认只有你能打开（经 SSH 隧道，remote-claude open）"
+            confirm_no "要不要开到公网 $(web_url)？（手机能直接用，但是明文 HTTP，有风险）" && PUBLIC=1
         fi
     fi
 
@@ -510,6 +525,8 @@ setup_config() {
     fi
 
     cur="$(cfg_get RC_HOST)"
+    # 还是 config.example 里的示例值 = 没配过，直接填，不用问
+    [ "$cur" = my-vps ] && ! alias_defined my-vps && fresh=1
     if [ "$cur" = "$ALIAS" ]; then
         ok "RC_HOST=$ALIAS"
     elif [ "$CHECK" = 1 ]; then
@@ -539,14 +556,14 @@ setup_config() {
 
     local p
     p="$(cfg_get RC_PROJECTS)"
-    [ "$p" = myapp ] && warn "RC_PROJECTS 还是示例值（myapp mytool my_sdk），改成你要同步的项目"
+    [ -n "$p" ] || info "还没选要同步的项目（进到项目目录里运行 remote-claude add）"
 
     [ "$CHECK" = 1 ] && return 0
     head_ "安装命令（install.sh）"
     # --keep-existing：~/.local/bin 里已有的同名命令若不是本仓库的链接（自己改过的版本），
     # 一键部署不该悄悄把它换掉。--no-ignores：拷过去的忽略规则会盖住仓库里的，
     # 以后仓库改了规则也不生效；不拷的话 rcsync 自动用仓库里的
-    "$REPO/install.sh" --keep-existing --no-ignores || FAILED+=("install.sh")
+    "$REPO/install.sh" --keep-existing --no-ignores --no-setup || FAILED+=("install.sh")
 }
 
 # ---- VPS 环境 ----
@@ -794,7 +811,9 @@ web_password() {
         done
     fi
     if [ -z "$pw" ]; then
-        pw="$(LC_ALL=C tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 20)"
+        # 先取定量再过滤：反过来写的话，忽略 SIGPIPE 的环境里 tr 会一直读下去
+        pw="$(head -c 4096 /dev/urandom | LC_ALL=C tr -dc 'A-Za-z0-9' | cut -c1-20)"
+        [ ${#pw} = 20 ] || return 1
         gen=1
     fi
     set_kv "$WEB_ENV" RCWEB_PASSWORD "$pw" && chmod 600 "$WEB_ENV" || return 1
@@ -850,10 +869,12 @@ fi
 head_ "$([ "$CHECK" = 1 ] && echo '检测通过' || echo '部署完成')"
 [ "$CHECK" = 1 ] && exit 0
 [ -n "$WEB_URL" ] && printf '  网页端：浏览器开 %s ，密码是 server/.env 里的 RCWEB_PASSWORD\n\n' "$WEB_URL"
+# 从向导里调的：后面的步骤向导接着做，不重复提示
+[ -n "${RC_FROM_SETUP:-}" ] && exit 0
 cat <<TIP
   下一步：
     1. 远端 claude 没登录的话：ssh ${ALIAS}，运行一次 claude 按提示登录
-    2. 在 $(tildify "$CFG") 的 RC_PROJECTS 里写要同步的项目，然后 rcsync up
-    3. 进远端跑：cd ~/workspace/<项目> && scc
-    4. 全面体检：rcsync doctor；以后再跑 ./deploy.sh --check 只检测不改
+    2. 加要同步的项目：cd <项目目录> && remote-claude add
+    3. 在 VPS 上跑 Claude：cd <项目目录> && remote-claude run
+    4. 打开网页端：remote-claude open；体检：remote-claude doctor
 TIP
