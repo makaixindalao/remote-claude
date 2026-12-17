@@ -33,10 +33,11 @@ const base = (id: string) => id.replace(/\[[^\]]*\]$/, '').replace(/-\d{8}$/, ''
 
 export const sameModel = (a: string, b: string) => base(a) === base(b)
 
-// 常用的几个直接列在模型下拉里，其余收进「更多」（2026-10-19 提：「可选择模型太多了，只要 fable-5.1 / opus-5-5 / opus-5」）。
+// 常用的几个直接列在模型下拉里，其余收进「更多」（2026-10-19 提：「可选择模型太多了，只要 fable-5.1 / opus-5-5 / opus-5」；
+// 2026-12-17 Fable 换成 5.2）。
 // 按全名认，不按 opus、fable 这些别名：别名以后指到新模型时，这三个还从各自全名的那一项里认出来；
 // 带 [1m] 的算同一个模型（settings.json 里默认是 opus[1m] 时目录里多出的那一项，见 ../../catalog.go）
-export const FAVORITE_MODELS = ['claude-fable-5-1', 'claude-opus-5-5', 'claude-opus-5']
+export const FAVORITE_MODELS = ['claude-fable-5-2', 'claude-opus-5-5', 'claude-opus-5']
 
 // splitModels：目录拆成直接列出来的 main（常用的几个按上面的顺序；现在选的那个不在里面也带上，不然下拉里看不到勾）
 // 和收在「更多」里的 more。default 一律进「更多」—— 它解析到的模型和常用项一样时不重复列一遍。
