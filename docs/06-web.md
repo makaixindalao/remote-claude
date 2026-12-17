@@ -10,6 +10,9 @@
 ## 部署
 
 ```sh
+remote-claude setup    # 向导里会问要不要装网页端，密码可以自动生成
+
+# 或者手动：
 cp server/.env.example server/.env   # 改 RCWEB_PASSWORD（登录密码）
 rcweb deploy                         # 构建前端 + Linux 二进制 → 上传 → systemd 服务 → 健康检查
 ```
@@ -22,7 +25,7 @@ rcweb deploy                         # 构建前端 + Linux 二进制 → 上传
 对不上，人不在（页面在后台）或者刚切回来、输入框里也没有打了一半的字，就直接刷新；正看着的时候只在顶上弹一条
 「rcweb 更新了」让你自己点「刷新」。只改了后端的升级不用刷。（这个检查上线之前就开着的页面没有它，得手动刷一次。）
 
-`deploy.sh` 部署新 VPS 时也会顺带做这一步，默认开到公网 IP（见下面「怎么打开」），`--no-public` 则只监听回环。
+`deploy.sh` 部署新 VPS 时也会顺带做这一步，默认只监听回环，加 `--public` 才开到公网 IP（见下面「怎么打开」）。
 
 其余：`rcweb status | logs [-f] | restart | stop | start | uninstall`。
 
@@ -32,8 +35,8 @@ rcweb deploy                         # 构建前端 + Linux 二进制 → 上传
 
 | 方式 | 做法 |
 |---|---|
-| 公网 IP 直连（`deploy.sh` 默认） | `RCWEB_LISTEN=0.0.0.0:7681`，浏览器开 `http://<VPS IP>:7681`。`rcweb deploy` 会放行 VPS 上开着的 ufw / firewalld，再从本机连一次确认；云厂商的安全组要自己去控制台放行 TCP 7681 |
-| 临时隧道 | `RCWEB_LISTEN=127.0.0.1:7681`，`rcweb tunnel`，浏览器开 `http://localhost:7681` |
+| 公网 IP 直连（`deploy.sh --public`） | `RCWEB_LISTEN=0.0.0.0:7681`，浏览器开 `http://<VPS IP>:7681`。`rcweb deploy` 会放行 VPS 上开着的 ufw / firewalld，再从本机连一次确认；云厂商的安全组要自己去控制台放行 TCP 7681 |
+| SSH 隧道（默认） | `RCWEB_LISTEN=127.0.0.1:7681`，`remote-claude open` 自动建隧道并打开浏览器，Ctrl-C 断开 |
 | Tailscale | 同上只监听回环，VPS 上执行一次 `tailscale serve --bg 7681`；手机 / 其他电脑装上 Tailscale，开 `https://<机器名>.<tailnet>.ts.net` |
 
 公网直连走的是**明文 HTTP**：密码和登录 cookie 在路上都看得见，别在公共 Wi-Fi 上用；
@@ -45,54 +48,51 @@ rcweb deploy                         # 构建前端 + Linux 二进制 → 上传
 公网上别人乱试不会把你锁在外面；IPv6 按 /64 算）；子进程（claude、tmux、shell）
 的环境里摘掉了 `RCWEB_*`，密码不会漏进 Claude 跑的命令。
 
-## 主从部署（现在用的）
+## 多台机器：单独的网页主机
 
-从 2026-11-14 起：**网页主机**单独一台（公网那台 `203.0.113.10`），只管页面、登录、通知、置顶、把请求转给各台机器，
-自己不跑对话；**执行机**（dev、macs，以后想加几台加几台）上跑 claude / codex / tmux，每台都主动连到网页主机上挂着。
+> 只有一台 VPS 用不到这一节。
+
+**网页主机**单独一台，只管页面、登录、通知、置顶、把请求转给各台机器，自己不跑对话；**执行机**（下面例子里的 dev、macs，
+想加几台加几台）上跑 claude / codex / tmux，每台都主动连到网页主机上，所以执行机可以在 NAT 后面。
 
 ```
-浏览器 ──https──▶ 网页主机 https://203.0.113.10:7681（RCWEB_ROLE=hub）
-                     ▲ wss，每台一把自己的钥匙
+浏览器 ──http(s)──▶ 网页主机 203.0.113.10:7681（RCWEB_ROLE=hub）
+                     ▲ 每台一把自己的钥匙
           ┌──────────┼──────────┐
        dev（节点）  macs（节点）  新机器 …
 ```
 
-- **打开**：`https://203.0.113.10:7681`（密码和原来一样）。`rcweb.example.com` 会跳过来。地址里写着是哪台：`#/@dev/…`、`#/@macs/…`；
-  没写机器的旧链接（`#/c/…`、`#/s/…`）落到 dev（主机配置里的 `RCWEB_DEFAULT_NODE`），只开首页的回到上次看的那台。
+- **部署**：在 `~/.config/remote-claude/config` 里设 `RCWEB_HUB_TARGET=root@203.0.113.10`（网页主机的 ssh 地址，要 root），
+  然后 `rcweb deploy`。登录密码第一次取自 `server/.env` 的 `RCWEB_PASSWORD`。安全组要放行 TCP 7681（`RCWEB_HUB_PORT` 可改）。
+  已有的单机部署改成这种方式时，先 `rcweb uninstall` 卸掉原来那份，再把那台机器当节点加进来。
+- **地址**：里面写着是哪台机器：`#/@dev/…`、`#/@macs/…`。没写机器的链接落到主机配置里的 `RCWEB_DEFAULT_NODE`，
+  只开首页的回到上次看的那台。
 - **加一台机器**：页面「设置 → 机器 → 添加机器」，起个名字，拿到一条 `curl … | sh -s -- --name … --key …`，到那台机器的终端里跑。
   macOS 装成登录后自启的 launchd 服务，Linux 装成 systemd 服务（root 装系统服务）；要有 `curl`、`tmux`，装了 claude / codex 才能开对话。
   配置在一个环境文件里（macOS `~/.config/rcweb-node/env`，Linux root `/etc/rcweb-node.env`），再跑一遍命令只改主机地址、名字、钥匙，别的留着。
   卸掉：同一条命令换成 `--uninstall`。
-- **顺序**：侧栏里一台机器一组、机器下拉菜单，都照「设置 → 机器」列表的顺序摆；每台的 ⋯ 里有上移、下移（存在主机 `settings.json` 的
-  `machineOrder`，所有浏览器共用）。新加的、没排过的排在最后，互相按名字。
+- **顺序**：侧栏里一台机器一组、机器下拉菜单，都照「设置 → 机器」列表的顺序摆；每台的 ⋯ 里有上移、下移。新加的排在最后。
 - **钥匙**：每台一把，只在添加 / 重新生成时显示一次。连的时候只发拿钥匙算的签名（带时间和一次性随机数，见 `server/node_auth.go`），
   主机也回一句只有知道钥匙才算得出的话，节点据此确认对面真是主机。「重新生成安装命令」/「删除」，那台马上断开。
-- **升级**：在 Mac 上 `rcweb deploy`（`~/.config/remote-claude/config` 里设了 `RCWEB_HUB_TARGET`，deploy 就是部署网页主机）：
-  构建 linux / macOS 的 amd64、arm64 四份，装好网页主机、健康检查（不对就换回），四份新版本放在主机的 `/var/lib/rcweb/release/`。
+- **升级**：`rcweb deploy` 构建 linux / macOS 的 amd64、arm64 四份，升级网页主机并做健康检查（不对就换回）。
   节点连上时发现版本不一样，自己下载、对校验和、试跑、换上、重启（tmux 里的东西不受影响）；起来又倒下三次或十分钟都没连上，
-  换回原来的版本、这个版本以后不再试（`server/node_upgrade.go`）。「设置 → 机器」里能看到每台的版本，升级中标着。
+  换回原来的版本、这个版本以后不再试（`server/node_upgrade.go`）。「设置 → 机器」里能看到每台的版本。
   其余：`rcweb hub status | logs [-f] | restart`，`rcweb release` 只构建。
-- **https**：Let's Encrypt 的 IP 证书（shortlived，约 6 天），lego 签发，主机上 `rcweb-cert.timer` 每天两次检查、到期前一半续，
-  续好放到 `/var/lib/rcweb/tls/`，rcweb 自己换上不用重启。验证走 80 端口上 dev-tools 那个默认站点已有的 `/.well-known/acme-challenge/`。
-  同一个端口上来的明文 http 跳到 https。
-  可以挂几张证书：`RCWEB_TLS_CERT` / `RCWEB_TLS_KEY` 用逗号隔开、一一对应，按浏览器要的域名挑，用 IP 来的给第一张。
-  现在第二张是 `rcweb.example.com`（11-14 从 dev 的 1Panel 拷来，到 12-24，dev 上 1Panel 用腾讯云 DNS 接口续，**没有自动同步到主机**），
-  443 上另有 `/etc/nginx/conf.d/rcweb.conf` 把这个域名转给 7681。**但域名访问主机被阿里云的备案检查拦着**（不管哪个端口，
-  握手一开始就被掐），证书只是先备好；要用域名就得备案，或者把 A 记录指回 dev（dev 上 302 到 IP 地址）。
+- **https**：默认是明文 HTTP，公网上用请配证书。把证书和私钥的路径写进主机 `/etc/rcweb-hub.env` 的 `RCWEB_TLS_CERT` / `RCWEB_TLS_KEY`
+  （要让 `rcweb` 用户读得到），重启一次；以后证书文件更新了会自己换上。同一个端口上来的明文 http 跳到 https。
+  可以挂几张：用逗号隔开、一一对应，按浏览器要的域名挑，用 IP 来的给第一张。没有域名可以用 Let's Encrypt 的 IP 证书。
 - **代码走 git**：每台机器各有自己的 clone，靠 push / pull 交换。侧栏「项目」旁边的「从 git 克隆项目」在现在看的这台上 clone 一份
-  （用那台自己配好的 git 凭据），好了就出现在它的项目列表里；项目页顶上是 git 状态（分支、领先 / 落后、没提交的改动），落后了能「拉取」（只快进）。
+  （用那台自己配好的 git 凭据）；项目页顶上是 git 状态，落后了能「拉取」（只快进）。
 - **网页主机上的东西**：程序 `/usr/local/bin/rcweb-hub`，服务 `rcweb-hub.service`（用户 `rcweb`），配置 `/etc/rcweb-hub.env`，
-  状态 `/var/lib/rcweb`（登记的机器 `nodes.json`、通知和置顶在 `settings.json`）。只占几十 MB 内存，不碰那台上的 nginx 和别的服务。
-- **dev 当节点**：服务是 `rcweb-node.service`，只听 `127.0.0.1:7681`（正在跑的 claude 的 hooks 认这个地址）。原来的 `rcweb.service` 停用了，
-  它的程序和配置备份在 `/usr/local/bin/rcweb.bak-20261114-hub`、`/etc/rcweb.env.bak-20261114-hub`。
-- **网页主机挂了的后路**：每台节点本机的回环端口上是一份完整的页面（只有它自己）：`ssh -L 7681:127.0.0.1:7681 dev` 后开 `http://localhost:7681`，
-  macs 上直接开 `http://localhost:7682`，密码一样。
-- **安全**：能登录网页主机的人就能在每台节点的终端里打字。网页主机同时跑着别的对外服务，被攻破就等于每台节点都被攻破：
-  它用单独的 `rcweb` 用户跑、systemd 限了能写的目录；密码别用弱的。
+  状态 `/var/lib/rcweb`（登记的机器 `nodes.json`、通知和置顶在 `settings.json`）。
+- **网页主机挂了的后路**：每台节点本机的回环端口上是一份完整的页面（只有它自己），端口看那台环境文件里的 `RCWEB_LISTEN`，
+  用 `ssh -L` 转过来就能开。
+- **安全**：能登录网页主机的人就能在每台节点的终端里打字，网页主机被攻破就等于每台节点都被攻破。
+  它用单独的 `rcweb` 用户跑、systemd 限了能写的目录；密码别用弱的，最好别和其他对外服务放在一台上。
 
-## 多台机器（旧方式：经 SSH 接到 dev）
+## 多台机器：经 SSH 接到 VPS
 
-> 主从部署之前的做法，代码里还支持（没设钥匙的节点照旧经 SSH、拿共用 token 连）。现在的部署不用它了，见上一节。
+> 不想单独准备网页主机时用这种：VPS 自己当主机，别的机器经 SSH 接上来。和上一节二选一。
 
 rcweb 只装在 VPS 上的话，页面里只有 VPS 上的 tmux。别的机器（家里的 Mac Studio、手边的 MacBook）上 tmux 里跑着的
 Claude / Codex 也想在同一个页面里看、在同一个页面里用，就把那台机器**接到** VPS 的 rcweb 上：

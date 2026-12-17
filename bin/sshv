@@ -8,7 +8,7 @@
 #   sshv ls             列出所有会话
 #   sshv rm <name>      删除会话
 #
-#   --host/-H <host>    指定主机（默认 vps-64，或环境变量 SSHV_HOST）
+#   --host/-H <host>    指定主机（默认 my-vps，或环境变量 SSHV_HOST）
 #   --ssh               走 SSH 而非 mosh（需要端口转发时用）
 #   --predict <mode>    本地回显预测 always|adaptive|never（默认 always）
 #   --bare              不套 tmux，纯 mosh（预测效果最好，但无会话持久）
@@ -31,7 +31,7 @@ set -uo pipefail
 RC_HOME="${RC_HOME:-${XDG_CONFIG_HOME:-$HOME/.config}/remote-claude}"
 [ -f "$RC_HOME/config" ] && . "$RC_HOME/config"
 
-DEFAULT_HOST="${SSHV_HOST:-${RC_HOST:-vps-64}}"
+DEFAULT_HOST="${SSHV_HOST:-${RC_HOST:-my-vps}}"
 STATE_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/sshv"
 STATE_FILE="$STATE_DIR/last"
 ACTIVE_FILE="$STATE_DIR/active"

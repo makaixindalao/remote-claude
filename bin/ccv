@@ -24,7 +24,7 @@ RC_HOME="${RC_HOME:-${XDG_CONFIG_HOME:-$HOME/.config}/remote-claude}"
 [ -f "$RC_HOME/config" ] && . "$RC_HOME/config"
 
 CFG="${CCV_CONFIG_DIR:-$HOME/.claude-vps}"
-REMOTE="${SSHV_HOST:-${RC_HOST:-vps-64}}"
+REMOTE="${SSHV_HOST:-${RC_HOST:-my-vps}}"
 
 usage() { sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
 

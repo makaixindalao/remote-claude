@@ -6,6 +6,8 @@
 #   rcweb status           服务状态 + 健康检查
 #   rcweb logs [-f]        服务日志（-f 持续跟踪）
 #   rcweb restart|stop|start
+#   rcweb open             在浏览器里打开（只监听 127.0.0.1 时自动建隧道）
+#   rcweb url | password   打印访问地址 / 登录密码
 #   rcweb tunnel [端口]    SSH 隧道：本机 http://localhost:<端口> → VPS 上的 rcweb
 #   rcweb dev              在本机跑一份（用本地路径），调界面用
 #   rcweb node             把这台机器接到 VPS 的 rcweb 上：页面上多出这台机器，能看、能操作它 tmux 里的会话（前台跑）
@@ -41,12 +43,12 @@ info() { if [ -t 2 ]; then printf '\033[2m%s\033[0m\n' "$*" >&2; else printf '%s
 warn() { if [ -t 2 ]; then printf '\033[33m%s\033[0m\n' "$*" >&2; else printf '%s\n' "$*" >&2; fi; }
 ok()   { if [ -t 2 ]; then printf '\033[32m%s\033[0m\n' "$*" >&2; else printf '%s\n' "$*" >&2; fi; }
 
-usage() { sed -n '2,24p' "$self" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+usage() { awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$self"; exit "${1:-0}"; }
 
 RC_HOME="${RC_HOME:-${XDG_CONFIG_HOME:-$HOME/.config}/remote-claude}"
 # shellcheck disable=SC1091
 [ -f "$RC_HOME/config" ] && . "$RC_HOME/config"
-RC_HOST="${RC_HOST:-vps-64}"
+RC_HOST="${RC_HOST:-my-vps}"
 RC_LOCAL_ROOT="${RC_LOCAL_ROOT:-$HOME/workspace}"
 RC_REMOTE_ROOT="${RC_REMOTE_ROOT:-/root}"
 RC_LOCAL_CLAUDE="${RC_LOCAL_CLAUDE:-$HOME/.claude}"
@@ -65,7 +67,7 @@ envval() {
 }
 
 need_env() {
-    [ -f "$ENV_FILE" ] || die "没有 $ENV_FILE —— 先 cp server/.env.example server/.env 再改密码"
+    [ -f "$ENV_FILE" ] || die "网页端还没配置过，先运行：remote-claude setup"
     local pw
     pw="$(envval RCWEB_PASSWORD)"
     [ -n "$pw" ] || die "$ENV_FILE 里没设 RCWEB_PASSWORD"
@@ -207,6 +209,7 @@ build_go() {
 # 装上它终端里也看得到。已经装了就什么也不动；~/.claude/settings.json 里配了别的状态栏也不动它，只装 ccstatusline 那边。
 # 出了任何问题只提示，不让 deploy 失败。输出的是一段脚本，在目标机器上用 bash 跑
 statusline_script() {
+    [ "${RCWEB_STATUSLINE:-1}" != 0 ] || { echo "exit 0"; return 0; }
     cat <<'EOS'
 say() { printf '  %s\n' "$*" >&2; }
 dir="$HOME/.config/ccstatusline"
@@ -390,6 +393,49 @@ cmd_tunnel() {
     local lport="${1:-$PORT}"
     ok "http://localhost:$lport  → $RC_HOST 上的 rcweb（Ctrl-C 断开）"
     exec ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -L "$lport:$HC_ADDR" "$RC_HOST"
+}
+
+# 浏览器里开的地址：主从部署 = 网页主机；公网模式 = VPS；否则是隧道在本机的地址
+web_url() {
+    local h
+    if [ -n "${RCWEB_HUB_TARGET:-}" ]; then
+        # shellcheck disable=SC2086
+        h="$(ssh ${RCWEB_HUB_SSH_OPTS:-} -G "$RCWEB_HUB_TARGET" 2>/dev/null | awk '$1=="hostname" { print $2; exit }')"
+        case "$h" in *:*) h="[$h]" ;; esac
+        printf 'http://%s:%s' "$h" "${RCWEB_HUB_PORT:-7681}"   # 开了 https 的话主机自己会跳过去
+    elif [ "$PUBLIC" = 1 ]; then public_url
+    else printf 'http://localhost:%s' "$PORT"; fi
+}
+
+browse() {
+    if command -v open >/dev/null 2>&1; then open "$1"
+    elif command -v xdg-open >/dev/null 2>&1; then xdg-open "$1" >/dev/null 2>&1
+    else info "请用浏览器打开 $1"; fi
+}
+
+cmd_open() {
+    local url; url="$(web_url)"
+    if [ -z "${RCWEB_HUB_TARGET:-}" ]; then
+        [ -f "$ENV_FILE" ] || die "网页端还没部署，先运行：remote-claude setup"
+        info "登录密码：rcweb password 查看"
+        if [ "$PUBLIC" != 1 ]; then
+            # 等隧道通了再开浏览器，否则看到的是"无法连接"
+            ( for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+                  sleep 1
+                  curl -fsS -m 2 -o /dev/null "$url/healthz" 2>/dev/null && { browse "$url"; exit; }
+              done
+              warn "隧道没通，或者 VPS 上的网页端没在跑（rcweb status）" ) &
+            cmd_tunnel
+        fi
+    fi
+    ok "$url"
+    browse "$url"
+}
+
+cmd_password() {
+    local pw; pw="$(envval RCWEB_PASSWORD)"
+    [ -n "$pw" ] && [ "$pw" != change-me ] || die "还没设登录密码，先运行：remote-claude setup"
+    printf '%s\n' "$pw"
 }
 
 cmd_dev() {
@@ -692,6 +738,9 @@ case "${1:-}" in
     status)            cmd_status ;;
     logs)              shift; cmd_logs "$@" ;;
     restart|stop|start) remote_info; ssh_ "$SCTL $1 rcweb" && ok "rcweb 已 $1" ;;
+    open)              cmd_open ;;
+    url)               web_url; echo ;;
+    password)          cmd_password ;;
     tunnel)            shift; cmd_tunnel "$@" ;;
     dev)               cmd_dev ;;
     node)              shift; cmd_node "$@" ;;

@@ -56,11 +56,11 @@ if [ -z "$CONF" ]; then
     elif [ -f "$REPO_DIR/config/config" ]; then CONF="$REPO_DIR/config/config"
     fi
 fi
-[ -n "$CONF" ] && [ -f "$CONF" ] || die "没有配置文件。先跑 $REPO_DIR/install.sh，或 cp $REPO_DIR/config/config.example $RC_HOME/config"
+[ -n "$CONF" ] && [ -f "$CONF" ] || die "还没配置过，先运行：remote-claude setup"
 # shellcheck disable=SC1090
 . "$CONF"
 
-RC_HOST="${RC_HOST:-vps-64}"
+RC_HOST="${RC_HOST:-my-vps}"
 RC_LOCAL_ROOT="${RC_LOCAL_ROOT:-$HOME/workspace}"
 RC_REMOTE_ROOT="${RC_REMOTE_ROOT:-/root}"
 RC_LOCAL_CLAUDE="${RC_LOCAL_CLAUDE:-$HOME/.claude}"
@@ -97,7 +97,7 @@ QUIET=0         # 不报"已在同步"这类无事发生的消息（autodiscover
 # 当成一个分隔符，于是"空列"整列消失、后面的列全部前移。0x1F(US) 没这个毛病。
 SEP="$(printf '\037')"
 
-command -v mutagen >/dev/null 2>&1 || die "没装 mutagen（brew install mutagen-io/mutagen/mutagen）"
+command -v mutagen >/dev/null 2>&1 || die "没装 mutagen。运行 remote-claude setup 会自动装，或手动：brew install mutagen-io/mutagen/mutagen"
 
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/rcsync.XXXXXX")" || die "无法创建临时目录"
 trap 'rm -rf "$TMP"' EXIT INT TERM HUP
@@ -134,7 +134,7 @@ REMOTE_PROJECTS="$TMP/remote-projects"
 list_remote_projects() {
     [ -f "$REMOTE_PROJECTS" ] && return 0
     if ! ssh -n -o BatchMode=yes -o ConnectTimeout=10 "$RC_HOST" \
-            "ls -1 $(shq "$RC_REMOTE_CLAUDE/projects")" > "$REMOTE_PROJECTS" 2>/dev/null; then
+            "ls -1 $(shq "$RC_REMOTE_CLAUDE/projects") 2>/dev/null || true" > "$REMOTE_PROJECTS" 2>/dev/null; then
         : > "$REMOTE_PROJECTS"
         warn "连不上 ${RC_HOST}，worktree 会话只按本机这侧发现"
     fi
@@ -389,7 +389,8 @@ cmd_up() {
                 fi
             fi
         fi
-        [ "$mk" = 1 ] && remote_mkdir "$b"
+        # 代码目录只建上一级（a/b 这种带子目录的项目），本身由 Mutagen 建
+        if [ "$mk" = 1 ]; then remote_mkdir "$b"; else remote_mkdir "$(dirname "$b")"; fi
 
         mname="$RC_PREFIX-$name"
         # 名字被占（多半是上次留下的同名会话指向了别处）就退回让 Mutagen 自己起名
@@ -543,7 +544,7 @@ cmd_doctor() {
         if command -v "$c" >/dev/null 2>&1; then
             printf '  ✓ %-8s %s\n' "$c" "$(command -v "$c")"
         else
-            printf '  ✗ %-8s 缺失（brew install %s）\n' "$c" "$c"; bad=1
+            printf '  ✗ %-8s 缺失（运行 remote-claude setup 自动装）\n' "$c"; bad=1
         fi
     done
     case ":$PATH:" in
