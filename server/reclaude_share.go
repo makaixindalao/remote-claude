@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -18,7 +19,7 @@ import (
 )
 
 // reclaude v1.5 起每个组织一个绑定，各有一个 Claude Code 配置目录（~/.rec/claude/accounts/<绑定>/config，
-// 它起 claude 时设成 CLAUDE_CONFIG_DIR）。第一次整理时 ~/.claude 整个搬进了当时那个绑定，之后新绑定的组织
+// 它起 claude 时设成 CLAUDE_CONFIG_DIR；<绑定> v1.10 以前是设备编号，之后是 org-<组织编号>）。第一次整理时 ~/.claude 整个搬进了当时那个绑定，之后新绑定的组织
 // 从空目录开始：没有对话记录、设置、技能、memory，切过去之后旧对话也接不上。
 //
 // 用户要的是「切组织 = 换账号」，所以这里让所有绑定共用一份：最早那个绑定（装着原来的 ~/.claude）当主目录，
@@ -122,23 +123,39 @@ func (s *Server) shareNewBinding() {
 	s.shareReclaudeData()
 }
 
-// bindingIDs：有 config 目录的绑定，按编号从小到大（编号是 reclaude 发的，越早越小）
+// bindingIDs：有 config 目录的绑定（目录名），按设备编号从小到大（编号是 reclaude 发的，越早越小）。
+// 目录名 v1.10 以前就是设备编号，之后是 org-<组织编号>、设备编号在 device.json 里（读不出来的排最后）
 func bindingIDs(accounts string) []string {
+	type binding struct {
+		name string
+		dev  int64
+	}
 	ents, _ := os.ReadDir(accounts)
-	var ids []string
+	var bs []binding
 	for _, e := range ents {
-		if !bindingIDRe.MatchString(e.Name()) {
+		dev := ""
+		switch name := e.Name(); {
+		case bindingIDRe.MatchString(name):
+			dev = name
+		case orgBindingRe.MatchString(name):
+			dev = bindingDevice(filepath.Join(accounts, name))
+		default:
 			continue
 		}
-		if fi, err := os.Stat(filepath.Join(accounts, e.Name(), "config")); err == nil && fi.IsDir() {
-			ids = append(ids, e.Name())
+		if !isDir(filepath.Join(accounts, e.Name(), "config")) {
+			continue
 		}
+		n, err := strconv.ParseInt(dev, 10, 64)
+		if err != nil {
+			n = math.MaxInt64
+		}
+		bs = append(bs, binding{e.Name(), n})
 	}
-	sort.Slice(ids, func(i, j int) bool {
-		a, _ := strconv.Atoi(ids[i])
-		b, _ := strconv.Atoi(ids[j])
-		return a < b
-	})
+	sort.SliceStable(bs, func(i, j int) bool { return bs[i].dev < bs[j].dev })
+	ids := make([]string, len(bs))
+	for i, b := range bs {
+		ids[i] = b.name
+	}
 	return ids
 }
 

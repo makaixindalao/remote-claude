@@ -713,7 +713,9 @@ effort 还可以「跟着模型」（不指定，用模型自己的那一档）�
   在后台跑 `reclaude org bind <ID>`，页面上给出授权链接，在浏览器里授权完，列表自己刷新，再点「切换」。
   绑定要求 reclaude 先整理过一次目录，而这一步要等机器上的 claude 全部退出才会做；没整理过时绑定会失败并说明原因。
 - **reclaude 的多组织目录**：整理过之后，`~/.claude` 整个搬到 `~/.rec/claude/accounts/<绑定>/config`，
-  reclaude 起的 claude 用 `CLAUDE_CONFIG_DIR` 指到当前组织的那个目录。开着「用 reclaude 代替 claude」、
+  reclaude 起的 claude 用 `CLAUDE_CONFIG_DIR` 指到当前组织的那个目录。`~/.rec/claude/current` 里记的是设备编号：
+  v1.10 以前 `<绑定>` 就是它，v1.10 起改成 `org-<组织编号>`，设备编号在目录里的 `device.json`（`device_id`），
+  rcweb 两种都认（`bindingConfigDir`）。开着「用 reclaude 代替 claude」、
   又没另外设 `RCWEB_CLAUDE_DIR` 时，rcweb 读对话记录、输入历史、设置、额度都跟着当前组织的目录走。
   各组织共用一份数据：最早的那个绑定（装着原来的 `~/.claude`）当主目录，别的绑定里除了 `.credentials.json`、
   `.claude.json`、`backups` 等账号相关的几项，都换成指向主目录的链接，已经各自攒下的先并进去

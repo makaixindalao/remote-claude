@@ -298,10 +298,12 @@ func TestLimitsPerBinding(t *testing.T) {
 
 func TestBindingOf(t *testing.T) {
 	for in, want := range map[string]string{
-		"/Users/a/.rec/claude/accounts/10001/config/projects/-p/x.jsonl": "10001",
-		"/Users/a/.rec/claude/accounts/10001/config":                     "10001",
-		"/Users/a/.claude/projects/-p/x.jsonl":                           "",
-		"/Users/a/.rec/claude/accounts/10001/configx/projects":           "",
+		"/Users/a/.rec/claude/accounts/10001/config/projects/-p/x.jsonl":   "10001",
+		"/Users/a/.rec/claude/accounts/10001/config":                       "10001",
+		"/Users/a/.rec/claude/accounts/org-200/config/projects/-p/x.jsonl": "org-200",
+		"/Users/a/.rec/claude/accounts/org-/config":                        "",
+		"/Users/a/.claude/projects/-p/x.jsonl":                             "",
+		"/Users/a/.rec/claude/accounts/10001/configx/projects":             "",
 		"": "",
 	} {
 		if got := bindingOf(in); got != want {

@@ -748,6 +748,9 @@ func (s *Server) claudeJSONPath() string {
 
 var bindingIDRe = regexp.MustCompile(`^[0-9]+$`)
 
+// orgBindingRe：reclaude v1.10 起绑定目录按组织命名（accounts/org-<组织编号>/），不再用设备编号
+var orgBindingRe = regexp.MustCompile(`^org-[0-9]+$`)
+
 func (s *Server) reclaudeConfigDir() (string, bool) {
 	home, err := os.UserHomeDir()
 	if err != nil || s.cfg.ClaudeDir != filepath.Join(home, ".claude") || !s.settings.get().UseReclaude {
@@ -759,9 +762,53 @@ func (s *Server) reclaudeConfigDir() (string, bool) {
 	if err != nil || !bindingIDRe.MatchString(id) {
 		return "", false
 	}
-	dir := filepath.Join(root, "accounts", id, "config")
-	if fi, err := os.Stat(dir); err != nil || !fi.IsDir() {
-		return "", false
+	dir := bindingConfigDir(filepath.Join(root, "accounts"), id)
+	return dir, dir != ""
+}
+
+// bindingConfigDir：current 里记的绑定（设备编号）的配置目录，没有是空。v1.10 以前目录名就是设备编号；
+// v1.10 起改成 org-<组织编号>，设备编号只在里面的 device.json 里（升级后 current 还是设备编号，目录却改了名：
+// 只按目录名找就找不到，退回 ~/.claude，Orca 里自己开的 claude 全都认不出是哪个会话）
+func bindingConfigDir(accounts, id string) string {
+	if dir := filepath.Join(accounts, id, "config"); isDir(dir) {
+		return dir
 	}
-	return dir, true
+	c := &bindingDirCache
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.accounts == accounts && c.id == id && isDir(c.dir) {
+		return c.dir // 每扫一遍终端都要问好几次：别次次翻 device.json
+	}
+	dir := ""
+	ents, _ := os.ReadDir(accounts)
+	for _, e := range ents {
+		if orgBindingRe.MatchString(e.Name()) && bindingDevice(filepath.Join(accounts, e.Name())) == id {
+			if d := filepath.Join(accounts, e.Name(), "config"); isDir(d) {
+				dir = d
+				break
+			}
+		}
+	}
+	c.accounts, c.id, c.dir = accounts, id, dir
+	return dir
+}
+
+var bindingDirCache struct {
+	mu                sync.Mutex
+	accounts, id, dir string
+}
+
+// bindingDevice：org-<组织编号> 目录是哪个设备编号的绑定（device.json 的 device_id），读不出来是空
+func bindingDevice(dir string) string {
+	data, err := os.ReadFile(filepath.Join(dir, "device.json"))
+	if err != nil {
+		return ""
+	}
+	var d struct {
+		DeviceID json.Number `json:"device_id"`
+	}
+	if json.Unmarshal(data, &d) != nil || !bindingIDRe.MatchString(d.DeviceID.String()) {
+		return ""
+	}
+	return d.DeviceID.String()
 }

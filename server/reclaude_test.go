@@ -354,3 +354,63 @@ func TestReclaudeSwitch(t *testing.T) {
 		t.Fatal("重新读 settings.json 后开关丢了")
 	}
 }
+
+// reclaude v1.10 起绑定目录按组织命名：current 还是设备编号，目录是 org-<组织编号>，设备编号在 device.json 里
+// （只按目录名找时认不出来，退回 ~/.claude，Orca 里自己开的 claude 一个都对不上会话）
+func TestReclaudeConfigDirOrgLayout(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	s := &Server{cfg: &Config{ClaudeDir: filepath.Join(home, ".claude")}, settings: newSettingsStore(t.TempDir())}
+	must(t, s.settings.update(func(v *Settings) { v.UseReclaude = true }))
+	rec := filepath.Join(home, ".rec", "claude")
+	acc := filepath.Join(rec, "accounts")
+	writeFiles(t, acc, map[string]string{
+		"10001/config/projects/-p/a.jsonl": "a\n", // v1.10 以前的布局，留着没动的老绑定
+		"org-200/device.json":              `{"device_id": 10003, "org_id": 200}`,
+		"org-200/config/settings.json":     "{}",
+		"org-300/device.json":              `{"device_id": 10002, "org_id": 300}`,
+		"org-300/config/settings.json":     "{}",
+		"8999999999999999/device.json":     `{"device_id": 8999999999999999, "note": "给老版本 rec 的占位"}`,
+		"org-1/device.json":                `not json`,
+	})
+	writeFiles(t, rec, map[string]string{"current": "10003\n"})
+	if got, want := s.claudeDir(), filepath.Join(acc, "org-200", "config"); got != want {
+		t.Fatalf("claudeDir = %q，应该是 %q", got, want)
+	}
+	if got := s.limitsKey(); got != "org-200" {
+		t.Fatalf("limitsKey = %q", got)
+	}
+
+	// 切了组织：跟着走（缓存不能把上一个留住）
+	writeFiles(t, rec, map[string]string{"current": "10002"})
+	if got, want := s.claudeDir(), filepath.Join(acc, "org-300", "config"); got != want {
+		t.Fatalf("切组织后 claudeDir = %q，应该是 %q", got, want)
+	}
+
+	// 老布局的目录名就是设备编号，照旧认
+	writeFiles(t, rec, map[string]string{"current": "10001"})
+	if got, want := s.claudeDir(), filepath.Join(acc, "10001", "config"); got != want {
+		t.Fatalf("老布局 claudeDir = %q，应该是 %q", got, want)
+	}
+
+	// 哪个目录都对不上（device.json 坏了、占位目录没有 config）：退回 ~/.claude
+	for _, id := range []string{"1", "8999999999999999", "99999"} {
+		writeFiles(t, rec, map[string]string{"current": id})
+		if got := s.claudeDir(); got != s.cfg.ClaudeDir {
+			t.Fatalf("current=%s：claudeDir = %q，应该退回 ~/.claude", id, got)
+		}
+	}
+
+	// 目录被挪走了（缓存里那个不在了）：重新找
+	writeFiles(t, rec, map[string]string{"current": "10003"})
+	_ = s.claudeDir()
+	must(t, os.Rename(filepath.Join(acc, "org-200"), filepath.Join(acc, "org-201")))
+	if got, want := s.claudeDir(), filepath.Join(acc, "org-201", "config"); got != want {
+		t.Fatalf("目录改名后 claudeDir = %q，应该是 %q", got, want)
+	}
+
+	// 共用数据：老绑定和 org- 目录都算，按设备编号排，主目录还是装着原来 ~/.claude 的最早那个
+	if got := strings.Join(bindingIDs(acc), " "); got != "10001 org-300 org-201" {
+		t.Fatalf("bindingIDs = %s", got)
+	}
+}
