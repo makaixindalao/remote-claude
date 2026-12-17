@@ -443,6 +443,8 @@ TXT
 }
 
 main() {
+    # 这台是 VPS（vps.sh 装过）：命令都归它
+    [ ! -f "$RC_HOME/server" ] || exec "$REPO/vps.sh" "$@"
     local cmd="${1:-menu}"
     [ $# -gt 0 ] && shift
     case "$cmd" in

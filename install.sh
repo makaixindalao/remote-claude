@@ -7,6 +7,8 @@
 # 已经 clone 了仓库：
 #   ./install.sh              装命令 + 生成配置，然后问你要不要进入向导
 #   ./install.sh --no-setup   只装，不问
+#   ./install.sh --vps        这台是 VPS：装好网页端并打印同步命令（带 systemd 的 Linux 默认就是）
+#   ./install.sh --client     这台是自己的电脑，从这里部署到 VPS（macOS 默认就是）
 #   ./install.sh --force      覆盖已存在的配置文件（原来的留备份）
 #   ./install.sh --bin-dir D  命令装到 D（默认 ~/.local/bin）
 #   ./install.sh --no-path    不改 shell 配置里的 PATH
@@ -33,6 +35,13 @@ bootstrap() {
     local url="${RC_REPO_URL:-https://github.com/makaixindalao/remote-claude.git}"
     local dir="${RC_INSTALL_DIR:-$HOME/.local/share/remote-claude}"
     head_ "下载 remote-claude → $dir"
+    if ! command -v git >/dev/null 2>&1 && [ "$(id -u)" = 0 ]; then   # 新开的 VPS 常常没有 git
+        if command -v apt-get >/dev/null 2>&1; then apt-get update -qq >/dev/null && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq git ca-certificates >/dev/null 2>&1
+        elif command -v dnf >/dev/null 2>&1; then dnf install -y -q git
+        elif command -v yum >/dev/null 2>&1; then yum install -y -q git
+        elif command -v apk >/dev/null 2>&1; then apk add -q git
+        elif command -v pacman >/dev/null 2>&1; then pacman -Sy --noconfirm --needed git >/dev/null; fi
+    fi
     command -v git >/dev/null 2>&1 || die "需要 git。macOS 运行 xcode-select --install，Linux 用包管理器安装，然后重试"
     if [ -d "$dir/.git" ]; then
         git -C "$dir" pull --ff-only || die "更新失败：$dir 里可能有本地改动，处理后重试"
@@ -76,7 +85,10 @@ main() {
 
     BIN_DIR="${BIN_DIR:-$HOME/.local/bin}"
     local RC_HOME="${RC_HOME:-${XDG_CONFIG_HOME:-$HOME/.config}/remote-claude}"
-    local FORCE=0 KEEP=0 IGNORES=1 SETUP=1
+    local FORCE=0 KEEP=0 IGNORES=1 SETUP=1 ROLE=""
+    # 已经按客户端配过的 Linux 不改；WSL 当成自己的电脑
+    if [ "$(uname -s)" = Linux ] && [ -d /run/systemd/system ] && [ ! -f "$RC_HOME/config" ] &&
+        ! grep -qi microsoft /proc/version 2>/dev/null; then ROLE=vps; fi
     ADD_PATH=1 NEW_SHELL=0
     while [ $# -gt 0 ]; do
         case "$1" in
@@ -85,6 +97,8 @@ main() {
             --no-ignores)    IGNORES=0; shift ;;
             --no-path)       ADD_PATH=0; shift ;;
             --no-setup)      SETUP=0; shift ;;
+            --vps)           ROLE=vps; shift ;;
+            --client)        ROLE=client; shift ;;
             --bin-dir)       [ $# -ge 2 ] || die "--bin-dir 需要参数"; BIN_DIR="$2"; shift 2 ;;
             -h|--help)       awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$src"; exit 0 ;;
             *)               die "未知参数 ${1}（--help 看用法）" ;;
@@ -112,6 +126,11 @@ main() {
     done
     [ -z "$skipped" ] || warn "要换成本仓库的版本，运行 $REPO/install.sh（原文件会备份）"
     add_path
+
+    if [ "$ROLE" = vps ]; then
+        [ "$SETUP" = 1 ] || return 0
+        PATH="$BIN_DIR:$PATH" exec "$REPO/vps.sh" install
+    fi
 
     head_ "配置 → $RC_HOME"
     mkdir -p "$RC_HOME/ignores" || exit 1
