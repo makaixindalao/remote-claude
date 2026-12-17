@@ -175,9 +175,9 @@ func (s *Server) reclaudeUsageLimits() limits {
 	})
 }
 
-var bindingPathRe = regexp.MustCompile(`/\.rec/claude/accounts/([0-9]+)/config(?:/|$)`)
+var bindingPathRe = regexp.MustCompile(`/\.rec/claude/accounts/([0-9]+|org-[0-9]+)/config(?:/|$)`)
 
-// bindingOf：路径在哪个 reclaude 绑定的配置目录下（绑定编号）；不在任何绑定下是空
+// bindingOf：路径在哪个 reclaude 绑定的配置目录下（绑定的目录名：设备编号，v1.10 起是 org-<组织编号>）；不在任何绑定下是空
 func bindingOf(path string) string {
 	if m := bindingPathRe.FindStringSubmatch(path); m != nil {
 		return m[1]
