@@ -1,5 +1,8 @@
 # scc / ccv
 
+> 这些命令装在自己的电脑上（macOS / Linux）。macOS 用 README 里同一条安装命令，会进入向导，从电脑这边部署 VPS、配置同步；
+> Linux 电脑 clone 仓库后运行 `./install.sh --client`。装好后 `remote-claude run` = `scc`，`remote-claude ssh` = `sshv`。
+
 ## scc —— 在远端项目目录里跑 Claude Code
 
 ```sh

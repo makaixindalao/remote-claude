@@ -1,0 +1,22 @@
+# 推一个 v 开头的标签就构建网页端程序并发布；vps.sh 安装时从最新的 Release 下载
+name: release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version-file: server/go.mod, cache-dependency-path: server/go.sum }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm, cache-dependency-path: server/ui/package-lock.json }
+      - run: bin/rcweb release
+      - run: |
+          cd server/dist/release
+          sha256sum rcweb-* > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --generate-notes rcweb-linux-* rcweb-darwin-* SHA256SUMS
+        env: { GH_TOKEN: '${{ github.token }}' }

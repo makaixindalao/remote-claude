@@ -105,6 +105,9 @@ func (s *Server) projectList() []projRef {
 	for _, name := range s.settings.get().ExtraProjects { // 页面上克隆来的（projects_git.go）
 		add(name, false)
 	}
+	for _, name := range syncedProjects(s.cfg.Root) {
+		add(name, false)
+	}
 	for _, name := range s.discover() {
 		add(name, true)
 	}
@@ -137,6 +140,23 @@ func (s *Server) projectList() []projRef {
 			continue
 		}
 		add(rel, true)
+	}
+	return out
+}
+
+// syncedProjects：sync.sh / sync.ps1 从别的电脑同步过来的项目，一行一个（相对 Root），由它们经 SSH 追加。
+// 每次现读，加了项目不用重启；目录已经不在的不列
+func syncedProjects(root string) []string {
+	data, err := os.ReadFile(filepath.Join(stateDir(), "synced-projects"))
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, l := range strings.Split(string(data), "\n") {
+		l = strings.TrimSpace(l)
+		if l != "" && l != "." && filepath.IsLocal(l) && isDir(filepath.Join(root, l)) {
+			out = append(out, filepath.Clean(l))
+		}
 	}
 	return out
 }
