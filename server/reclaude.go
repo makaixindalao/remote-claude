@@ -53,6 +53,8 @@ type Settings struct {
 	ExtraProjects []string `json:"extraProjects,omitempty"`
 	// 机器的排列顺序（只存在主机上，见 machine_order.go）：侧栏、机器菜单、设置 → 机器都照它摆，名单外的排后面按名字
 	MachineOrder []string `json:"machineOrder,omitempty"`
+	// 自动翻译英文思考过程和模型回复（只存在主机上，所有机器共用，见 translate.go）
+	Translate *TranslateConfig `json:"translate,omitempty"`
 }
 
 type settingsStore struct {
