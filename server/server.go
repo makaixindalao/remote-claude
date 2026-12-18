@@ -37,6 +37,7 @@ type Server struct {
 	nodes      *nodeHub        // 这台是主机：连上来的节点（见 node.go）
 	uplink     *nodeUplink     // 这台是节点：到主机的连接（见 node_link.go）
 	orca       *orcaHub        // Orca 里的终端：当成另一种 tmux 会话接进来（见 orca.go）
+	translator *translator     // 英文自动翻译为中文（见 translate.go）
 
 	sessCache sessionCache
 }
@@ -53,8 +54,9 @@ func newServer(cfg *Config) *Server {
 		status:   newStatusStore(stateDir()),
 		open:     newOpenChats(stateDir()),
 		limits:   newStatusLimitStore(stateDir()),
-		orca:     newOrcaHub(orcaDataDir()),
-		catalogs: catalogCache{items: map[string]catalogItem{}},
+		orca:       newOrcaHub(orcaDataDir()),
+		translator: newTranslator(),
+		catalogs:   catalogCache{items: map[string]catalogItem{}},
 
 		previewKey: newPreviewKey(),
 	}
@@ -142,6 +144,10 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /api/prefs", a.require(s.handlePrefsSave))
 	mux.HandleFunc("GET /api/quick-commands", a.require(s.handleQuickCommands))
 	mux.HandleFunc("POST /api/quick-commands", a.require(s.handleQuickCommandsSave))
+	mux.HandleFunc("GET /api/translate/config", a.require(s.handleTranslateConfig))
+	mux.HandleFunc("POST /api/translate/config", a.require(s.handleTranslateConfigSave))
+	mux.HandleFunc("POST /api/translate", a.require(s.handleTranslate))
+	mux.HandleFunc("POST /api/translate/test", a.require(s.handleTranslateTest))
 	mux.HandleFunc("GET /api/chats", a.require(s.handleChats))
 	mux.HandleFunc("POST /api/chats", a.require(s.handleStartChat))
 	mux.HandleFunc("DELETE /api/chats/{id}", a.require(s.handleCloseChat))

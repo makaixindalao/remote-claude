@@ -36,6 +36,7 @@ import { NotifySettings } from '@/views/settings-notify'
 import { QuickCommandSettings } from '@/views/settings-quick'
 import { RemoteControlSettings } from '@/views/settings-rc'
 import { TermSettings } from '@/views/settings-term'
+import { TranslateSettings } from '@/views/settings-translate'
 import { ReclaudeSettings } from '@/views/settings-reclaude'
 
 // 设置页分几页：外观（主题、字体、字号，只存在这个浏览器里，改了当场生效），
@@ -54,6 +55,7 @@ const TABS: [SettingsTab, string, 'browser' | 'here' | 'hub' | 'shared' | 'machi
   ['appearance', '外观', 'browser'],
   ['machines', '机器', 'machines'],
   ['chat', '对话', 'here'],
+  ['translate', '翻译', 'shared'],
   ['quick', '快捷命令', 'shared'],
   ['term', '终端', 'here'],
   ['notify', '通知', 'hub'],
@@ -96,6 +98,8 @@ export function SettingsView({ tab }: { tab: SettingsTab }) {
           </nav>
           {tab === 'chat' ? (
             <ChatSettings />
+          ) : tab === 'translate' ? (
+            <TranslateSettings />
           ) : tab === 'quick' ? (
             <QuickCommandSettings />
           ) : tab === 'term' ? (

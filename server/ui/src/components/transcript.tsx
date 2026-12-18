@@ -1,15 +1,15 @@
 import { createContext, memo, useContext, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react'
-import { BrainIcon, CheckCheckIcon, CheckIcon, ChevronRightIcon, CircleDotIcon, CpuIcon, Loader2Icon, XIcon } from 'lucide-react'
+import { CheckCheckIcon, CheckIcon, ChevronRightIcon, CircleDotIcon, CpuIcon, Loader2Icon, XIcon } from 'lucide-react'
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible'
 import { AskedQuestion } from '@/components/ask-question'
 import { AttachmentList } from '@/components/attachments'
 import { ChangeCard } from '@/components/change-card'
 import { CopyButton } from '@/components/copy-button'
-import { Markdown } from '@/components/markdown'
 import { Pin, PinContext } from '@/components/pin'
 import { RewindButton } from '@/components/rewind'
 import { Spark } from '@/components/spark'
 import { SubagentLog } from '@/components/subagents'
+import { AssistantReply, ThinkingBlock } from '@/components/translated-block'
 import { useSubagentSource } from '@/lib/subagent-source'
 import { hasHunks, Pre, ToolInput, ToolResult, toolIcon, toolSummary } from '@/components/tool-view'
 import type { Block, Entry, Lead, ToolDetail } from '@/lib/api'
@@ -507,18 +507,9 @@ const RowView = memo(function RowView({ row, thinkingOpen, enter, copy }: { row:
     case 'output':
       return <Pre clamp={12}>{row.text}</Pre>
     case 'text':
-      if (!copy) return <Markdown text={row.text} className="text-sm leading-relaxed" />
-      // 按钮往左挪到和字对齐
-      return (
-        <>
-          <Markdown text={row.text} className="text-sm leading-relaxed" />
-          <div className="mt-1.5 -ml-2 flex">
-            <CopyButton text={row.text} pinned />
-          </div>
-        </>
-      )
+      return <AssistantReply text={row.text} copy={copy} />
     case 'thinking':
-      return <Thinking key={String(thinkingOpen)} text={row.text} open={thinkingOpen} />
+      return <ThinkingBlock key={String(thinkingOpen)} text={row.text} open={thinkingOpen} />
     case 'result':
       return <ToolResult text={row.block.text ?? ''} isError={row.block.isError} />
     case 'image':
@@ -551,21 +542,6 @@ const RowView = memo(function RowView({ row, thinkingOpen, enter, copy }: { row:
   }
   return null
 })
-
-function Thinking({ text, open }: { text: string; open: boolean }) {
-  return (
-    <Collapsible defaultOpen={open}>
-      <CollapsibleTrigger className="group flex items-center gap-2 py-1 text-xs text-muted-foreground hover:text-foreground">
-        <BrainIcon className="size-3.5" />
-        思考过程
-        <ChevronRightIcon className="size-3.5 transition-transform group-data-[state=open]:rotate-90" />
-      </CollapsibleTrigger>
-      <CollapsibleContent>
-        <Markdown text={text} className="mt-2 border-l-2 pl-3.5 text-xs text-muted-foreground" />
-      </CollapsibleContent>
-    </Collapsible>
-  )
-}
 
 const ToolCard = memo(function ToolCard({
   block,

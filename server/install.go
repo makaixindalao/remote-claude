@@ -22,6 +22,7 @@ func (s *Server) handleInstallScript(w http.ResponseWriter, r *http.Request) {
 // 页面经 /n/<机器名>/… 找它们；直接找主机的说清楚
 var hubOnlyPaths = []string{
 	"/api/login", "/api/logout", "/api/me", "/api/machines", "/api/machines/order", "/api/pins", "/api/quick-commands",
+	"/api/translate", "/api/translate/config", "/api/translate/test",
 	"/api/notify", "/api/notify/test", "/api/push/subscribe", "/api/push/unsubscribe",
 	"/api/nodes", "/ws/node/link", "/ws/node/conn",
 }

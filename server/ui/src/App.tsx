@@ -18,6 +18,7 @@ import { stopPrefetch } from '@/lib/chat-prefetch'
 import { type Machine } from '@/lib/api'
 import { DEFAULT_HOST, enterHost, HOST, HUB_ONLY, lastHost, legacyLink, onHostChange, setHub, useHostScope } from '@/lib/host'
 import { parseHash } from '@/lib/route'
+import { clearTranslateCache } from '@/lib/translate'
 import { ChatView } from '@/views/chat'
 import { HomeView } from '@/views/home'
 import { NewChatView } from '@/views/new-chat'
@@ -69,6 +70,7 @@ export default function App() {
     await fetch('/api/logout', { method: 'POST' }).catch(() => {})
     stopPrefetch()
     forgetChats()
+    clearTranslateCache()
     await clearCache() // 同一台电脑换人用，别留着上一个人的对话
     setAuth('out')
   }
