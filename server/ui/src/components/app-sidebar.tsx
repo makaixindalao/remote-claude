@@ -1,4 +1,6 @@
 import {
+  ArchiveIcon,
+  ArchiveRestoreIcon,
   ChevronDownIcon,
   ChevronRightIcon,
   EllipsisIcon,
@@ -6,6 +8,7 @@ import {
   FolderGit2Icon,
   LayoutGridIcon,
   ListFilterIcon,
+  Loader2Icon,
   LogOutIcon,
   MoonIcon,
   PlusIcon,
@@ -49,6 +52,7 @@ import { Glide } from '@/components/glide'
 import { HealthMark, healthText } from '@/components/agent-health'
 import { Logo } from '@/components/logo'
 import { MachineSwitcher, useChatGroups } from '@/components/machines'
+import { SidebarResizer } from '@/components/sidebar-resizer'
 import { AsleepMark, asleepHint, chatStatus } from '@/components/asleep-mark'
 import { ActivityDot, StatusDot } from '@/components/state-dot'
 import { TitleInput, useRenaming } from '@/components/title-input'
@@ -222,6 +226,8 @@ export function AppSidebar({ onLogout }: { onLogout: () => void }) {
           </SidebarMenuItem>
         </SidebarMenu>
       </SidebarFooter>
+      {/* 右边那条线能拖：调侧栏的宽度（components/sidebar-resizer.tsx） */}
+      <SidebarResizer />
     </Sidebar>
   )
 }
@@ -405,8 +411,15 @@ function FoldedChats({ chats, host, active, onNavigate }: { chats: TmuxSession[]
   )
 }
 
+// 对话、终端那几行行尾的按钮（归档、…）：
+//   · 鼠标悬停、键盘聚焦到这一行才出来；触屏没有悬停，一直摆着 —— 藏着却点得到的话，点一下行尾就把对话归档了
+//   · 开着的那一行，底色和按钮悬停的底色是同一个：再压深一层，才看得出鼠标落在哪个按钮上
+const rowAction =
+  'group-hover/menu-item:opacity-100 group-focus-within/menu-item:opacity-100 peer-data-active/menu-button:text-sidebar-accent-foreground peer-data-active/menu-button:hover:bg-sidebar-foreground/10 aria-expanded:opacity-100 md:pointer-fine:opacity-0'
+
 // 侧栏里的一个 tmux 会话。对话（认出了 CLI 的）：状态 · 目录 · 多久没动静，claude 点进去是对话页，codex / grok 是终端；
-// 普通终端：活跃度的点 · 在跑什么 · 多久没动静，闲着的写上什么时候自动关。右边的 … 里置顶 / 结束 / 删除 / 关闭。
+// 普通终端：活跃度的点 · 在跑什么 · 多久没动静，闲着的写上什么时候自动关。右边的 … 里置顶 / 结束 / 删除 / 关闭；
+// 归档另有一个单独的按钮摆在 … 左边，点一下就归档，不用先开菜单（… 里那一项也还在）。
 // host：别的机器上的（见 components/machines.tsx）—— 只是一个过去的入口，改名、结束这些到了那台再做。
 // device：写在状态标记下面的机器名，只有置顶那一组给（上面的 PinnedGroup）
 function TmuxItem({
@@ -437,6 +450,18 @@ function TmuxItem({
   const here = !remote && (active(href.chat(t.name)) || active(href.term(t.name)))
   // 关掉的正是开着的这一页：回首页
   const leave = (ok: boolean) => ok && here && navigate(href.home())
+  // 能归档的：这台机器上、说过话（有会话记录）的对话，和 … 里出不出「归档对话」一个口径
+  const canArchive = !remote && !!t.chat && !!sessionId
+  // 点了归档到这一行从列表里消失之间转圈，再点不算数（连点两下会发两次，第二次报找不到）；没归成才变回来
+  const [archiving, setArchiving] = useState(false)
+  const archive = () => {
+    if (archiving) return
+    setArchiving(true)
+    void closeChat(t, 'archive').then((ok) => {
+      leave(ok)
+      if (!ok) setArchiving(false)
+    })
+  }
   // 对话多久没用了按 used 算：lastActive 带着输出，claude 的状态栏一直在刷新
   const quiet = t.status !== 'running' && quietFor(agent ? (t.used ?? t.lastActive) : t.lastActive)
   // 置顶名单里记的是「哪台机器上的哪个会话」（lib/pins.ts）；别的机器上的也能置顶
@@ -444,7 +469,7 @@ function TmuxItem({
   const pinned = agent && isPinned(pins, pin)
   const closing = t.expiresAt ? `${timeUntil(t.expiresAt)}自动关闭` : ''
   // 停着没人用的对话到时间自动归档（../../../chat_archive.go）：悬停时写着；最后一天了才写进那一行
-  const archiving = t.archiveAt ? `${timeUntil(t.archiveAt)}自动归档` : ''
+  const autoArchive = t.archiveAt ? `${timeUntil(t.archiveAt)}自动归档` : ''
   const soon = !!t.archiveAt && t.archiveAt - Date.now() < 86_400_000
   // 再早一步是休眠（../../../chat_sleep.go）：只在悬停时写；睡着了名称后面挂一弯月亮
   const sleeping = t.asleep ? asleepHint : t.sleepAt ? `没人用的对话，${timeUntil(t.sleepAt)}休眠` : ''
@@ -452,7 +477,7 @@ function TmuxItem({
   const mark = t.status ? <StatusDot status={t.status} agent={agentOf(t.agent)} /> : <ActivityDot at={t.lastActive} />
   // 在跑的先写它在干什么（运行 cargo test / 思考中），再是目录和多久没动静
   const line = agent
-    ? [t.doing, t.path.split('/').filter(Boolean).pop(), quiet, soon && archiving]
+    ? [t.doing, t.path.split('/').filter(Boolean).pop(), quiet, soon && autoArchive]
     : [t.command, timeAgo(t.lastActive ?? 0), closing]
   return (
     <SidebarMenuItem>
@@ -475,7 +500,7 @@ function TmuxItem({
             t.path,
             closing && `闲置的终端，${closing}`,
             sleeping,
-            archiving && `没人用的对话，${archiving}`,
+            autoArchive && `没人用的对话，${autoArchive}`,
           ]
             .filter(Boolean)
             .join('\n')}
@@ -490,7 +515,13 @@ function TmuxItem({
             mark
           )}
           <div className="min-w-0">
-            <div className="flex items-center gap-1.5">
+            {/* 归档按钮和名称在同一行上：它摆出来的时候（悬停、聚焦；触屏上一直）名称给它让出位置，下面那行小字不用让 */}
+            <div
+              className={cn(
+                'flex items-center gap-1.5',
+                canArchive && 'max-md:pr-9 md:group-focus-within/menu-item:pr-6 md:group-hover/menu-item:pr-6 md:pointer-coarse:pr-6',
+              )}
+            >
               {renaming.editing && sessionId ? (
                 <TitleInput value={t.title ?? ''} onSave={(title) => renameSession(sessionId, title)} onClose={() => renaming.setEditing(false)} />
               ) : (
@@ -513,11 +544,23 @@ function TmuxItem({
           </div>
         </a>
       </SidebarMenuButton>
+      {/* 触屏上两个按钮隔开些，免得点错（同下面项目那一行） */}
+      {canArchive && (
+        <SidebarMenuAction
+          aria-label="归档对话"
+          aria-busy={archiving}
+          title="归档：结束对话，记录收进「已归档」"
+          onClick={archive}
+          className={cn(rowAction, 'right-10 md:right-8')}
+        >
+          {archiving ? <Loader2Icon className="animate-spin" /> : <ArchiveIcon />}
+        </SidebarMenuAction>
+      )}
       {/* 别的机器上的也有这个菜单，里面只有「置顶」：改名、结束这些到了那台再做 */}
       {(!remote || agent) && (
         <DropdownMenu onOpenChange={setMenu}>
           <DropdownMenuTrigger asChild>
-            <SidebarMenuAction showOnHover aria-label={agent ? '对话操作' : '终端操作'}>
+            <SidebarMenuAction aria-label={agent ? '对话操作' : '终端操作'} className={rowAction}>
               <EllipsisIcon />
             </SidebarMenuAction>
           </DropdownMenuTrigger>
@@ -616,13 +659,32 @@ function ProjectItem({ p, active, onNavigate }: { p: Project; active: (h: string
   )
 }
 
-// 侧栏里的一条会话：点进去看记录；正在 tmux 里跑的（hooks 报了状态）前面标状态，点进去是对话
+// 会话那一行行尾的两个小按钮（归档、…）：悬停才出来，键盘聚焦到其中一个时两个都出来，触屏上一直摆着。
+// 按钮本身 24px，触屏上用 ::after 把能点的范围撑到 40px 左右，外观不变
+const subAction =
+  'absolute top-1/2 -translate-y-1/2 rounded-md p-1 text-muted-foreground opacity-0 ring-sidebar-ring outline-hidden transition-[opacity,color,background-color] group-hover/sub:opacity-100 group-has-[button:focus-visible]/sub:opacity-100 hover:bg-sidebar-accent hover:text-foreground focus-visible:ring-2 data-[state=open]:opacity-100 pointer-coarse:opacity-100 pointer-coarse:after:absolute pointer-coarse:after:-inset-2'
+
+// 侧栏里的一条会话：点进去看记录；正在 tmux 里跑的（hooks 报了状态）前面标状态，点进去是对话。
+// 行尾两个按钮：归档 / 取消归档点一下就做（提示条上能撤销），其余的在 … 里
 function SessionItem({ project, s, active, onNavigate }: { project: string; s: SessionInfo; active: boolean; onNavigate: () => void }) {
   const { archiveSession, deleteSession, renameSession } = useData()
   const renaming = useRenaming()
+  // 请求在路上的时候转圈，再点不算数
+  const [busy, setBusy] = useState(false)
+  const toggleArchive = () => {
+    if (busy) return
+    setBusy(true)
+    void archiveSession(project, s, !s.archived).finally(() => setBusy(false))
+  }
+  const ArchiveMark = s.archived ? ArchiveRestoreIcon : ArchiveIcon
   return (
     <SidebarMenuSubItem className="group/sub relative">
-      <SidebarMenuSubButton asChild isActive={active} className="pr-8">
+      <SidebarMenuSubButton
+        asChild
+        isActive={active}
+        // 平时只给 … 留位置；两个按钮都摆出来的时候名称再让一格（触屏上一直是两个，隔得开些）
+        className="pr-8 pointer-coarse:pr-18 pointer-fine:group-hover/sub:pr-14 pointer-fine:group-has-[button:focus-visible]/sub:pr-14"
+      >
         <a
           href={s.tmux && s.status ? href.running(s.tmux, s.agent) : href.session(project, s.id, agentOf(s.agent))}
           onClick={(e) => (renaming.editing ? e.preventDefault() : onNavigate())}
@@ -640,13 +702,19 @@ function SessionItem({ project, s, active, onNavigate }: { project: string; s: S
           <AgentBadge agent={s.agent} />
         </a>
       </SidebarMenuSubButton>
+      <button
+        type="button"
+        aria-label={s.archived ? '取消归档' : '归档'}
+        aria-busy={busy}
+        title={s.archived ? '取消归档' : '归档'}
+        onClick={toggleArchive}
+        className={cn(subAction, 'right-7.5 pointer-coarse:right-11')}
+      >
+        {busy ? <Loader2Icon className="size-4 animate-spin" /> : <ArchiveMark className="size-4" />}
+      </button>
       <DropdownMenu>
         <DropdownMenuTrigger asChild>
-          <button
-            aria-label="会话操作"
-            // 按钮本身 24px，触屏上用 ::after 把能点的范围撑到 40px 左右，外观不变
-            className="absolute top-1/2 right-1 -translate-y-1/2 rounded-md p-1 text-muted-foreground opacity-0 transition-[opacity,color,background-color] group-hover/sub:opacity-100 hover:bg-sidebar-accent hover:text-foreground data-[state=open]:opacity-100 pointer-coarse:opacity-100 pointer-coarse:after:absolute pointer-coarse:after:-inset-2"
-          >
+          <button type="button" aria-label="会话操作" className={cn(subAction, 'right-1')}>
             <EllipsisIcon className="size-4" />
           </button>
         </DropdownMenuTrigger>

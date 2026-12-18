@@ -1,7 +1,7 @@
 import { Fragment, lazy, Suspense, useEffect, useState, type ReactNode } from 'react'
 import { ThemeProvider } from 'next-themes'
 import { toast } from 'sonner'
-import { SidebarInset, SidebarProvider } from '@/components/ui/sidebar'
+import { SidebarInset } from '@/components/ui/sidebar'
 import { Toaster } from '@/components/ui/sonner'
 import { TooltipProvider } from '@/components/ui/tooltip'
 import { AppSidebar } from '@/components/app-sidebar'
@@ -9,6 +9,7 @@ import { ConfirmHost } from '@/components/confirm'
 import { Login } from '@/components/login'
 import { OfflineView } from '@/components/machines'
 import { Panes } from '@/components/panes'
+import { ResizableSidebarProvider } from '@/components/sidebar-resizer'
 import { StatusBar } from '@/components/status-bar'
 import { DataProvider, useData } from '@/hooks/use-data'
 import { BUILD_TOAST } from '@/lib/build'
@@ -88,7 +89,7 @@ export default function App() {
           />
         )}
         {auth === 'in' && (
-          <SidebarProvider className="h-dvh min-h-0">
+          <ResizableSidebarProvider className="h-dvh min-h-0">
             <HostScope>
               <DataProvider>
                 <AppSidebar onLogout={logout} />
@@ -98,7 +99,7 @@ export default function App() {
                 </SidebarInset>
               </DataProvider>
             </HostScope>
-          </SidebarProvider>
+          </ResizableSidebarProvider>
         )}
         <Toaster position="top-center" />
         <ConfirmHost />
@@ -111,7 +112,7 @@ export default function App() {
 onHostChange(() => toast.getToasts().forEach((t) => t.id !== BUILD_TOAST && toast.dismiss(t.id)))
 
 // 和机器有关的页面都在这里面：换一台（lib/host.ts）就整个拆掉、按新的一台重建，里面记着的东西串不到另一台上去。
-// 留在外面的（登录、主题、侧栏开合）和看哪台无关，换的时候不动 —— 所以不用重新载入，页面不会白一下
+// 留在外面的（登录、主题、侧栏开合和宽度）和看哪台无关，换的时候不动 —— 所以不用重新载入，页面不会白一下
 function HostScope({ children }: { children: ReactNode }) {
   const host = useHostScope()
   if (host === null) return null
