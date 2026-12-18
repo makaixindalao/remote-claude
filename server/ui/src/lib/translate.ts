@@ -10,7 +10,7 @@ export { shouldTranslateToChinese }
 //   - shouldTranslateToChinese：剥离代码块、行内代码、链接与路径后再判断英文占比，避免把含代码的中文回复误判成英文
 //   - LRU 缓存 + 并发队列（最多 3 路，最新入队优先，确保对话底部最新消息先译出来）
 
-export type TranslateProvider = 'google' | 'openai'
+export type TranslateProvider = 'google' | 'microsoft' | 'volc' | 'openai'
 export type TranslateDisplay = 'replace' | 'bilingual'
 
 export type TranslateConfig = {
@@ -23,6 +23,12 @@ export type TranslateConfig = {
   model: string
   hasApiKey: boolean
   apiKeyHint?: string
+  volcAccessKeyId: string
+  hasVolcSecret: boolean
+  volcSecretHint?: string
+  hasMicrosoftKey: boolean
+  microsoftKeyHint?: string
+  microsoftRegion: string
 }
 
 export type TranslateConfigPatch = {
@@ -35,6 +41,12 @@ export type TranslateConfigPatch = {
   apiKey?: string
   clearApiKey?: boolean
   model?: string
+  volcAccessKeyId?: string
+  volcAccessKeySecret?: string
+  clearVolcSecret?: boolean
+  microsoftApiKey?: string
+  clearMicrosoftKey?: boolean
+  microsoftRegion?: string
 }
 
 export type TranslateTestResult = {
@@ -43,7 +55,13 @@ export type TranslateTestResult = {
   translated: string
   provider: TranslateProvider
   model?: string
+  azure?: boolean
   durationMs: number
+}
+
+function normProvider(p?: string): TranslateProvider {
+  if (p === 'microsoft' || p === 'volc' || p === 'openai') return p
+  return 'google'
 }
 
 function normalizeConfig(raw?: Partial<TranslateConfig> | null): TranslateConfig {
@@ -51,12 +69,18 @@ function normalizeConfig(raw?: Partial<TranslateConfig> | null): TranslateConfig
     enabled: !!raw?.enabled,
     thinking: raw?.thinking ?? true,
     reply: raw?.reply ?? true,
-    provider: raw?.provider === 'openai' ? 'openai' : 'google',
+    provider: normProvider(raw?.provider),
     display: raw?.display === 'bilingual' ? 'bilingual' : 'replace',
     baseUrl: raw?.baseUrl ?? '',
     model: raw?.model ?? '',
     hasApiKey: !!raw?.hasApiKey,
     apiKeyHint: raw?.apiKeyHint,
+    volcAccessKeyId: raw?.volcAccessKeyId ?? '',
+    hasVolcSecret: !!raw?.hasVolcSecret,
+    volcSecretHint: raw?.volcSecretHint,
+    hasMicrosoftKey: !!raw?.hasMicrosoftKey,
+    microsoftKeyHint: raw?.microsoftKeyHint,
+    microsoftRegion: raw?.microsoftRegion ?? '',
   }
 }
 
@@ -125,9 +149,17 @@ export function testTranslateConfig(patch?: TranslateConfigPatch): Promise<Trans
   return api<TranslateTestResult>('/api/translate/test', { method: 'POST', hub: true, body: patch ?? {} })
 }
 
-export function providerLabel(cfg: Pick<TranslateConfig, 'provider' | 'model'>): string {
-  if (cfg.provider === 'openai') return cfg.model ? `OpenAI · ${cfg.model}` : 'OpenAI 兼容 API'
-  return 'Google 翻译'
+export function providerLabel(cfg: Pick<TranslateConfig, 'provider' | 'model'> & { hasMicrosoftKey?: boolean }): string {
+  switch (cfg.provider) {
+    case 'microsoft':
+      return cfg.hasMicrosoftKey ? '微软翻译（Azure）' : '微软翻译'
+    case 'volc':
+      return '火山翻译'
+    case 'openai':
+      return cfg.model ? `OpenAI · ${cfg.model}` : 'OpenAI 兼容 API'
+    default:
+      return 'Google 翻译'
+  }
 }
 
 // ---- 前端 LRU 缓存 + 并发队列 ----
@@ -149,12 +181,26 @@ type QueueJob = {
 const queue: QueueJob[] = []
 let activeCount = 0
 
-function makeCacheKey(cfg: Pick<TranslateConfig, 'provider' | 'baseUrl' | 'model'>, text: string): string {
-  const scope = cfg.provider === 'openai' ? `${cfg.provider}\0${cfg.baseUrl}\0${cfg.model}` : cfg.provider
-  return `${scope}\0${text}`
+type CacheScopeCfg = Pick<TranslateConfig, 'provider' | 'baseUrl' | 'model' | 'volcAccessKeyId' | 'hasMicrosoftKey'>
+
+function makeScopeKey(cfg: CacheScopeCfg): string {
+  switch (cfg.provider) {
+    case 'openai':
+      return `${cfg.provider}\0${cfg.baseUrl}\0${cfg.model}`
+    case 'microsoft':
+      return `${cfg.provider}\0${cfg.hasMicrosoftKey ? 'azure' : 'free'}`
+    case 'volc':
+      return `${cfg.provider}\0${cfg.volcAccessKeyId}`
+    default:
+      return cfg.provider
+  }
 }
 
-export function peekTranslation(cfg: Pick<TranslateConfig, 'provider' | 'baseUrl' | 'model'>, text: string): string | undefined {
+function makeCacheKey(cfg: CacheScopeCfg, text: string): string {
+  return `${makeScopeKey(cfg)}\0${text}`
+}
+
+export function peekTranslation(cfg: CacheScopeCfg, text: string): string | undefined {
   const key = makeCacheKey(cfg, text)
   const hit = cache.get(key)
   if (hit !== undefined) {
@@ -212,11 +258,7 @@ function pumpQueue() {
   }
 }
 
-export function requestTranslation(
-  cfg: Pick<TranslateConfig, 'provider' | 'baseUrl' | 'model'>,
-  text: string,
-  signal?: AbortSignal,
-): Promise<string> {
+export function requestTranslation(cfg: CacheScopeCfg, text: string, signal?: AbortSignal): Promise<string> {
   const key = makeCacheKey(cfg, text)
   const cached = peekTranslation(cfg, text)
   if (cached !== undefined) return Promise.resolve(cached)
@@ -293,7 +335,7 @@ export function useTranslation(text: string, kind: 'thinking' | 'reply', active:
   const scopeOn = cfg.enabled && (kind === 'thinking' ? cfg.thinking : cfg.reply)
   const isEnglish = useMemo(() => (scopeOn ? shouldTranslateToChinese(text) : false), [scopeOn, text])
   const shouldTranslate = scopeOn && isEnglish
-  const cacheScope = `${cfg.provider}\0${cfg.provider === 'openai' ? `${cfg.baseUrl}\0${cfg.model}` : ''}`
+  const cacheScope = makeScopeKey(cfg)
   const syncHit = shouldTranslate ? peekTranslation(cfg, text) : undefined
 
   const [state, setState] = useState<{ key: string; status: 'idle' | 'loading' | 'done' | 'error'; translated?: string; error?: string }>({
@@ -328,7 +370,18 @@ export function useTranslation(text: string, kind: 'thinking' | 'reply', active:
       alive = false
       ctrl.abort()
     }
-  }, [shouldTranslate, active, targetKey, attempt, cfg.hasApiKey, cfg.apiKeyHint])
+  }, [
+    shouldTranslate,
+    active,
+    targetKey,
+    attempt,
+    cfg.hasApiKey,
+    cfg.apiKeyHint,
+    cfg.hasVolcSecret,
+    cfg.volcSecretHint,
+    cfg.hasMicrosoftKey,
+    cfg.microsoftKeyHint,
+  ])
 
   if (!shouldTranslate) {
     return { shouldTranslate: false, status: 'idle', retry }
