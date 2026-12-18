@@ -1,7 +1,11 @@
 package main
 
 import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -335,5 +339,235 @@ func TestTranslateHubOnlyAllowed(t *testing.T) {
 		if !hubOnlyAllowed(p) {
 			t.Errorf("expected %s to be allowed in hubOnly mode", p)
 		}
+	}
+}
+
+func TestTranslateVolcengine(t *testing.T) {
+	fixedTime := time.Date(2026, 12, 18, 17, 15, 0, 0, time.UTC)
+	const (
+		ak = "AKLTdemoAccessKeyID1234"
+		sk = "SKdemoAccessKeySecret9876"
+	)
+
+	var returnAPIError atomic.Bool
+	var verifiedSig atomic.Bool
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		must(t, err)
+
+		// 独立验算火山引擎 V4 HMAC-SHA256 签名
+		xDate := r.Header.Get("X-Date")
+		if xDate != "20261218T171500Z" {
+			t.Errorf("unexpected X-Date: %q", xDate)
+		}
+		sum := sha256.Sum256(body)
+		payloadHash := hex.EncodeToString(sum[:])
+		if got := r.Header.Get("X-Content-Sha256"); got != payloadHash {
+			t.Errorf("X-Content-Sha256 mismatch: got=%q want=%q", got, payloadHash)
+		}
+		canonHeaders := "content-type:application/json\nhost:" + r.Host + "\nx-content-sha256:" + payloadHash + "\nx-date:" + xDate + "\n"
+		signedHeaders := "content-type;host;x-content-sha256;x-date"
+		canonReq := strings.Join([]string{
+			"POST",
+			"/",
+			"Action=TranslateText&Version=2020-06-01",
+			canonHeaders,
+			signedHeaders,
+			payloadHash,
+		}, "\n")
+		canonSum := sha256.Sum256([]byte(canonReq))
+		scope := "20261218/cn-north-1/translate/request"
+		sts := strings.Join([]string{"HMAC-SHA256", xDate, scope, hex.EncodeToString(canonSum[:])}, "\n")
+		hm := func(k []byte, s string) []byte {
+			m := hmac.New(sha256.New, k)
+			m.Write([]byte(s))
+			return m.Sum(nil)
+		}
+		kSign := hm(hm(hm(hm([]byte(sk), "20261218"), "cn-north-1"), "translate"), "request")
+		wantSig := hex.EncodeToString(hm(kSign, sts))
+		wantAuth := "HMAC-SHA256 Credential=" + ak + "/" + scope + ", SignedHeaders=" + signedHeaders + ", Signature=" + wantSig
+		if got := r.Header.Get("Authorization"); got != wantAuth {
+			t.Errorf("Authorization mismatch:\n got: %s\nwant: %s", got, wantAuth)
+		} else {
+			verifiedSig.Store(true)
+		}
+
+		if returnAPIError.Load() {
+			w.WriteHeader(http.StatusUnauthorized)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ResponseMetadata": map[string]any{
+					"Error": map[string]string{"Code": "SignatureDoesNotMatch", "Message": "invalid signature"},
+				},
+			})
+			return
+		}
+
+		var req struct {
+			TargetLanguage string   `json:"TargetLanguage"`
+			TextList       []string `json:"TextList"`
+		}
+		must(t, json.Unmarshal(body, &req))
+		if req.TargetLanguage != "zh" {
+			t.Errorf("unexpected TargetLanguage: %q", req.TargetLanguage)
+		}
+		list := make([]map[string]string, len(req.TextList))
+		for i, s := range req.TextList {
+			list[i] = map[string]string{"Translation": "火山:" + s}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"TranslationList": list})
+	}))
+	defer upstream.Close()
+
+	s := newTestTranslateServer(t)
+	s.translator.volcURL = upstream.URL + "/?Action=TranslateText&Version=2020-06-01"
+	s.translator.now = func() time.Time { return fixedTime }
+
+	// 缺少 AK / SK 校验拦截
+	for name, body := range map[string]string{
+		"缺 AK": `{"provider":"volc","volcAccessKeyId":"","volcAccessKeySecret":"secret"}`,
+		"缺 SK": `{"provider":"volc","volcAccessKeyId":"AK123","volcAccessKeySecret":""}`,
+	} {
+		w := httptest.NewRecorder()
+		s.handleTranslateConfigSave(w, httptest.NewRequest(http.MethodPost, "/api/translate/config", strings.NewReader(body)))
+		if w.Code != http.StatusBadRequest {
+			t.Errorf("%s: expected 400, got %d %s", name, w.Code, w.Body.String())
+		}
+	}
+
+	// 保存火山配置并确认 Secret 不以明文回传
+	w := httptest.NewRecorder()
+	saveBody := `{"provider":"volc","volcAccessKeyId":"` + ak + `","volcAccessKeySecret":"` + sk + `"}`
+	s.handleTranslateConfigSave(w, httptest.NewRequest(http.MethodPost, "/api/translate/config", strings.NewReader(saveBody)))
+	if w.Code != http.StatusOK {
+		t.Fatalf("save volc failed: %d %s", w.Code, w.Body.String())
+	}
+	var rawResp map[string]any
+	must(t, json.Unmarshal(w.Body.Bytes(), &rawResp))
+	if _, leaked := rawResp["volcAccessKeySecret"]; leaked {
+		t.Fatalf("volcAccessKeySecret leaked in response: %+v", rawResp)
+	}
+	var view translateConfigView
+	must(t, json.Unmarshal(w.Body.Bytes(), &view))
+	if view.Provider != "volc" || view.VolcAccessKeyID != ak || !view.HasVolcSecret || view.VolcSecretHint != "SKd•••9876" {
+		t.Fatalf("unexpected volc config view: %+v", view)
+	}
+
+	// 翻译带代码块与行内代码的 Markdown
+	src := "## Overview\n- Check `server/translate.go`.\n\n```go\nvar x = 1\n```\n"
+	w2 := httptest.NewRecorder()
+	reqJSON, _ := json.Marshal(map[string]string{"text": src})
+	s.handleTranslate(w2, httptest.NewRequest(http.MethodPost, "/api/translate", strings.NewReader(string(reqJSON))))
+	if w2.Code != http.StatusOK {
+		t.Fatalf("volc translate failed: %d %s", w2.Code, w2.Body.String())
+	}
+	if !verifiedSig.Load() {
+		t.Fatal("Volcengine V4 signature was not verified")
+	}
+	var res struct {
+		Translated string `json:"translated"`
+		Provider   string `json:"provider"`
+	}
+	must(t, json.Unmarshal(w2.Body.Bytes(), &res))
+	if res.Provider != "volc" || !strings.Contains(res.Translated, "## 火山:Overview") || !strings.Contains(res.Translated, "`server/translate.go`") || !strings.Contains(res.Translated, "```go\nvar x = 1\n```") {
+		t.Fatalf("unexpected volc translation:\n%s", res.Translated)
+	}
+
+	// 上游报错正确透传
+	returnAPIError.Store(true)
+	w3 := httptest.NewRecorder()
+	s.handleTranslateTest(w3, httptest.NewRequest(http.MethodPost, "/api/translate/test", strings.NewReader(`{"provider":"volc"}`)))
+	if w3.Code != http.StatusBadGateway || !strings.Contains(w3.Body.String(), "SignatureDoesNotMatch") {
+		t.Fatalf("expected 502 with SignatureDoesNotMatch, got %d %s", w3.Code, w3.Body.String())
+	}
+}
+
+func TestTranslateMicrosoft(t *testing.T) {
+	var edgeCalls atomic.Int32
+	var azureCalls atomic.Int32
+	var gotAzureKey, gotAzureRegion string
+
+	edgeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		edgeCalls.Add(1)
+		var texts []string
+		must(t, json.NewDecoder(r.Body).Decode(&texts))
+		out := make([]map[string]any, len(texts))
+		for i, s := range texts {
+			out[i] = map[string]any{
+				"translations": []map[string]string{{"text": "微软免费:" + s, "to": "zh-Hans"}},
+			}
+		}
+		_ = json.NewEncoder(w).Encode(out)
+	}))
+	defer edgeSrv.Close()
+
+	azureSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		azureCalls.Add(1)
+		gotAzureKey = r.Header.Get("Ocp-Apim-Subscription-Key")
+		gotAzureRegion = r.Header.Get("Ocp-Apim-Subscription-Region")
+		var items []struct {
+			Text string `json:"Text"`
+		}
+		must(t, json.NewDecoder(r.Body).Decode(&items))
+		out := make([]map[string]any, len(items))
+		for i, it := range items {
+			out[i] = map[string]any{
+				"translations": []map[string]string{{"text": "微软Azure:" + it.Text, "to": "zh-Hans"}},
+			}
+		}
+		_ = json.NewEncoder(w).Encode(out)
+	}))
+	defer azureSrv.Close()
+
+	s := newTestTranslateServer(t)
+	s.translator.msEdgeURL = edgeSrv.URL
+	s.translator.msAzureURL = azureSrv.URL
+
+	// 1. 免密免费模式直接切换生效
+	w := httptest.NewRecorder()
+	s.handleTranslateConfigSave(w, httptest.NewRequest(http.MethodPost, "/api/translate/config", strings.NewReader(`{"provider":"microsoft"}`)))
+	if w.Code != http.StatusOK {
+		t.Fatalf("save free microsoft failed: %d %s", w.Code, w.Body.String())
+	}
+	w2 := httptest.NewRecorder()
+	s.handleTranslate(w2, httptest.NewRequest(http.MethodPost, "/api/translate", strings.NewReader(`{"text":"- Inspect `+"`main.go`"+` first."}`)))
+	if w2.Code != http.StatusOK || edgeCalls.Load() != 1 || azureCalls.Load() != 0 {
+		t.Fatalf("free microsoft translate failed: code=%d edge=%d azure=%d body=%s", w2.Code, edgeCalls.Load(), azureCalls.Load(), w2.Body.String())
+	}
+	if !strings.Contains(w2.Body.String(), "- 微软免费:Inspect `main.go` first.") {
+		t.Fatalf("unexpected free microsoft output: %s", w2.Body.String())
+	}
+
+	// 2. 填入 Azure API Key + Region 后走官方接口且缓存与免费版隔离
+	w3 := httptest.NewRecorder()
+	s.handleTranslateConfigSave(w3, httptest.NewRequest(http.MethodPost, "/api/translate/config", strings.NewReader(`{"provider":"microsoft","microsoftApiKey":"ms-secret-key-4321","microsoftRegion":"eastasia"}`)))
+	if w3.Code != http.StatusOK {
+		t.Fatalf("save azure microsoft failed: %d %s", w3.Code, w3.Body.String())
+	}
+	var view translateConfigView
+	must(t, json.Unmarshal(w3.Body.Bytes(), &view))
+	if !view.HasMicrosoftKey || view.MicrosoftKeyHint != "ms-•••4321" || view.MicrosoftRegion != "eastasia" {
+		t.Fatalf("unexpected microsoft view: %+v", view)
+	}
+
+	w4 := httptest.NewRecorder()
+	s.handleTranslate(w4, httptest.NewRequest(http.MethodPost, "/api/translate", strings.NewReader(`{"text":"- Inspect `+"`main.go`"+` first."}`)))
+	if w4.Code != http.StatusOK || azureCalls.Load() != 1 || gotAzureKey != "ms-secret-key-4321" || gotAzureRegion != "eastasia" {
+		t.Fatalf("azure translate failed: code=%d calls=%d key=%q region=%q body=%s", w4.Code, azureCalls.Load(), gotAzureKey, gotAzureRegion, w4.Body.String())
+	}
+	if !strings.Contains(w4.Body.String(), "- 微软Azure:Inspect `main.go` first.") {
+		t.Fatalf("unexpected azure output: %s", w4.Body.String())
+	}
+
+	// 3. 清除微软 Key 回到免费模式
+	w5 := httptest.NewRecorder()
+	s.handleTranslateConfigSave(w5, httptest.NewRequest(http.MethodPost, "/api/translate/config", strings.NewReader(`{"clearMicrosoftKey":true}`)))
+	if w5.Code != http.StatusOK {
+		t.Fatalf("clear microsoft key failed: %d", w5.Code)
+	}
+	var view2 translateConfigView
+	must(t, json.Unmarshal(w5.Body.Bytes(), &view2))
+	if view2.HasMicrosoftKey || view2.MicrosoftKeyHint != "" {
+		t.Fatalf("microsoft key should be cleared: %+v", view2)
 	}
 }

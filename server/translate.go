@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"container/list"
 	"context"
+	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -23,55 +24,81 @@ import (
 
 // 自动翻译模块：将英文思考过程与模型回复翻译为简体中文。
 //
-// 支持两种翻译引擎，存在主机的 settings.json（translate 下），所有机器与浏览器共用：
+// 支持四种翻译引擎，存在主机的 settings.json（translate 下），所有机器与浏览器共用：
 //   - google（默认）：内置免费 Google 翻译接口，开箱即用；自动保护代码块、行内代码、链接与路径
+//   - microsoft：微软翻译，留空密钥走免费 Edge 接口开箱即用，填 Azure API Key（及可选区域）走官方接口
+//   - volc：字节跳动火山引擎机器翻译（HMAC-SHA256 签名），填入 AccessKey ID 与 AccessKey Secret
 //   - openai：用户自配 OpenAI 兼容接口（Base URL + API Key + Model），适合 DeepSeek / GPT / Gemini / 本地 Ollama 等
 //
 // 为避免反复刷新或并发渲染打爆上游，服务端带单飞合并（singleflight）、有界 LRU 缓存与并发上限。
 
 const (
-	translateProviderGoogle = "google"
-	translateProviderOpenAI = "openai"
+	translateProviderGoogle    = "google"
+	translateProviderMicrosoft = "microsoft"
+	translateProviderVolc      = "volc"
+	translateProviderOpenAI    = "openai"
 
 	translateDisplayReplace   = "replace"
 	translateDisplayBilingual = "bilingual"
 
-	defaultGoogleTranslateURL = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=zh-CN&dt=t"
-	translateTestSample       = "Let's check `server/chat.go` and fix the race condition before running tests."
+	defaultGoogleTranslateURL  = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=zh-CN&dt=t"
+	defaultMSEdgeTranslateURL  = "https://edge.microsoft.com/translate/translatetext?from=&to=zh-Hans&isEnterpriseClient=false"
+	defaultMSAzureTranslateURL = "https://api.cognitive.microsofttranslator.com/translate?api-version=3.0&to=zh-Hans"
+	defaultVolcTranslateURL    = "https://translate.volcengineapi.com/?Action=TranslateText&Version=2020-06-01"
+	volcTranslateRegion        = "cn-north-1"
+	volcTranslateService       = "translate"
+
+	translateTestSample = "Let's check `server/chat.go` and fix the race condition before running tests."
 
 	translateCacheMax       = 512
 	translateMaxConcurrency = 4
 	translateMaxTextRunes   = 50000
 	translateMaxBodyBytes   = 256 << 10
 	googleChunkMaxBytes     = 3200
+	msBatchMaxItems         = 25
+	msBatchMaxBytes         = 4000
+	volcBatchMaxItems       = 16
+	volcBatchMaxBytes       = 4000
 	openAIChunkMaxBytes     = 10000
 	googleTimeout           = 15 * time.Second
+	msTimeout               = 15 * time.Second
+	volcTimeout             = 15 * time.Second
 	openAITimeout           = 45 * time.Second
 )
 
 // TranslateConfig 持久化在 settings.json 中；Thinking / Reply 为 nil 表示默认开启（true）。
 type TranslateConfig struct {
-	Enabled  bool   `json:"enabled"`
-	Thinking *bool  `json:"thinking,omitempty"`
-	Reply    *bool  `json:"reply,omitempty"`
-	Provider string `json:"provider,omitempty"` // google | openai
-	Display  string `json:"display,omitempty"`  // replace | bilingual
-	BaseURL  string `json:"baseUrl,omitempty"`
-	APIKey   string `json:"apiKey,omitempty"`
-	Model    string `json:"model,omitempty"`
+	Enabled             bool   `json:"enabled"`
+	Thinking            *bool  `json:"thinking,omitempty"`
+	Reply               *bool  `json:"reply,omitempty"`
+	Provider            string `json:"provider,omitempty"` // google | microsoft | volc | openai
+	Display             string `json:"display,omitempty"`  // replace | bilingual
+	BaseURL             string `json:"baseUrl,omitempty"`
+	APIKey              string `json:"apiKey,omitempty"`
+	Model               string `json:"model,omitempty"`
+	VolcAccessKeyID     string `json:"volcAccessKeyId,omitempty"`
+	VolcAccessKeySecret string `json:"volcAccessKeySecret,omitempty"`
+	MicrosoftAPIKey     string `json:"microsoftApiKey,omitempty"`
+	MicrosoftRegion     string `json:"microsoftRegion,omitempty"`
 }
 
-// translateConfigView 是下发给前端的视图，永远不返回明文 APIKey。
+// translateConfigView 是下发给前端的视图，永远不返回任何明文密钥。
 type translateConfigView struct {
-	Enabled    bool   `json:"enabled"`
-	Thinking   bool   `json:"thinking"`
-	Reply      bool   `json:"reply"`
-	Provider   string `json:"provider"`
-	Display    string `json:"display"`
-	BaseURL    string `json:"baseUrl"`
-	Model      string `json:"model"`
-	HasAPIKey  bool   `json:"hasApiKey"`
-	APIKeyHint string `json:"apiKeyHint,omitempty"`
+	Enabled          bool   `json:"enabled"`
+	Thinking         bool   `json:"thinking"`
+	Reply            bool   `json:"reply"`
+	Provider         string `json:"provider"`
+	Display          string `json:"display"`
+	BaseURL          string `json:"baseUrl"`
+	Model            string `json:"model"`
+	HasAPIKey        bool   `json:"hasApiKey"`
+	APIKeyHint       string `json:"apiKeyHint,omitempty"`
+	VolcAccessKeyID  string `json:"volcAccessKeyId"`
+	HasVolcSecret    bool   `json:"hasVolcSecret"`
+	VolcSecretHint   string `json:"volcSecretHint,omitempty"`
+	HasMicrosoftKey  bool   `json:"hasMicrosoftKey"`
+	MicrosoftKeyHint string `json:"microsoftKeyHint,omitempty"`
+	MicrosoftRegion  string `json:"microsoftRegion"`
 }
 
 func boolDefault(p *bool, def bool) bool {
@@ -87,6 +114,10 @@ func normTranslateProvider(p string) string {
 	switch strings.TrimSpace(strings.ToLower(p)) {
 	case "", translateProviderGoogle:
 		return translateProviderGoogle
+	case translateProviderMicrosoft:
+		return translateProviderMicrosoft
+	case translateProviderVolc:
+		return translateProviderVolc
 	case translateProviderOpenAI:
 		return translateProviderOpenAI
 	default:
@@ -127,20 +158,29 @@ func (c TranslateConfig) view() translateConfigView {
 		d = translateDisplayReplace
 	}
 	return translateConfigView{
-		Enabled:    c.Enabled,
-		Thinking:   boolDefault(c.Thinking, true),
-		Reply:      boolDefault(c.Reply, true),
-		Provider:   p,
-		Display:    d,
-		BaseURL:    strings.TrimSpace(c.BaseURL),
-		Model:      strings.TrimSpace(c.Model),
-		HasAPIKey:  strings.TrimSpace(c.APIKey) != "",
-		APIKeyHint: maskAPIKey(c.APIKey),
+		Enabled:          c.Enabled,
+		Thinking:         boolDefault(c.Thinking, true),
+		Reply:            boolDefault(c.Reply, true),
+		Provider:         p,
+		Display:          d,
+		BaseURL:          strings.TrimSpace(c.BaseURL),
+		Model:            strings.TrimSpace(c.Model),
+		HasAPIKey:        strings.TrimSpace(c.APIKey) != "",
+		APIKeyHint:       maskAPIKey(c.APIKey),
+		VolcAccessKeyID:  strings.TrimSpace(c.VolcAccessKeyID),
+		HasVolcSecret:    strings.TrimSpace(c.VolcAccessKeySecret) != "",
+		VolcSecretHint:   maskAPIKey(c.VolcAccessKeySecret),
+		HasMicrosoftKey:  strings.TrimSpace(c.MicrosoftAPIKey) != "",
+		MicrosoftKeyHint: maskAPIKey(c.MicrosoftAPIKey),
+		MicrosoftRegion:  strings.TrimSpace(c.MicrosoftRegion),
 	}
 }
 
+var msRegionRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
+
 func validateTranslateConfig(c TranslateConfig) error {
-	if normTranslateProvider(c.Provider) == "" {
+	p := normTranslateProvider(c.Provider)
+	if p == "" {
 		return fmt.Errorf("不支持的翻译引擎 %q", c.Provider)
 	}
 	if normTranslateDisplay(c.Display) == "" {
@@ -161,12 +201,32 @@ func validateTranslateConfig(c TranslateConfig) error {
 	if len(c.APIKey) > 512 || strings.ContainsFunc(c.APIKey, unicode.IsControl) {
 		return errors.New("API Key 格式不对")
 	}
-	if normTranslateProvider(c.Provider) == translateProviderOpenAI {
+	if len(c.VolcAccessKeyID) > 256 || strings.ContainsFunc(c.VolcAccessKeyID, unicode.IsControl) {
+		return errors.New("AccessKey ID 格式不对")
+	}
+	if len(c.VolcAccessKeySecret) > 512 || strings.ContainsFunc(c.VolcAccessKeySecret, unicode.IsControl) {
+		return errors.New("AccessKey Secret 格式不对")
+	}
+	if len(c.MicrosoftAPIKey) > 256 || strings.ContainsFunc(c.MicrosoftAPIKey, unicode.IsControl) {
+		return errors.New("微软 API Key 格式不对")
+	}
+	if c.MicrosoftRegion != "" && !msRegionRe.MatchString(c.MicrosoftRegion) {
+		return errors.New("微软区域（Region）格式不对，例如 eastasia 或 global")
+	}
+	switch p {
+	case translateProviderOpenAI:
 		if strings.TrimSpace(c.BaseURL) == "" {
 			return errors.New("使用 OpenAI 兼容接口时请填写接口地址（Base URL）")
 		}
 		if strings.TrimSpace(c.Model) == "" {
 			return errors.New("使用 OpenAI 兼容接口时请填写模型名")
+		}
+	case translateProviderVolc:
+		if strings.TrimSpace(c.VolcAccessKeyID) == "" {
+			return errors.New("使用火山翻译时请填写 AccessKey ID")
+		}
+		if strings.TrimSpace(c.VolcAccessKeySecret) == "" {
+			return errors.New("使用火山翻译时请填写 AccessKey Secret")
 		}
 	}
 	return nil
@@ -208,6 +268,10 @@ type translateFlight struct {
 
 type translator struct {
 	googleURL  string
+	msEdgeURL  string
+	msAzureURL string
+	volcURL    string
+	now        func() time.Time
 	httpClient *http.Client
 	sem        chan struct{}
 
@@ -220,6 +284,10 @@ type translator struct {
 func newTranslator() *translator {
 	return &translator{
 		googleURL:  defaultGoogleTranslateURL,
+		msEdgeURL:  defaultMSEdgeTranslateURL,
+		msAzureURL: defaultMSAzureTranslateURL,
+		volcURL:    defaultVolcTranslateURL,
+		now:        time.Now,
 		httpClient: &http.Client{},
 		sem:        make(chan struct{}, translateMaxConcurrency),
 		cache:      map[string]*list.Element{},
@@ -233,10 +301,18 @@ func (tr *translator) cacheKey(cfg TranslateConfig, text string) string {
 	provider := normTranslateProvider(cfg.Provider)
 	h.Write([]byte(provider))
 	h.Write([]byte{0})
-	if provider == translateProviderOpenAI {
+	switch provider {
+	case translateProviderOpenAI:
 		h.Write([]byte(strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")))
 		h.Write([]byte{0})
 		h.Write([]byte(strings.TrimSpace(cfg.Model)))
+		h.Write([]byte{0})
+	case translateProviderMicrosoft:
+		if strings.TrimSpace(cfg.MicrosoftAPIKey) != "" {
+			h.Write([]byte("azure"))
+		} else {
+			h.Write([]byte("free"))
+		}
 		h.Write([]byte{0})
 	}
 	h.Write([]byte(text))
@@ -346,6 +422,10 @@ func (tr *translator) run(ctx context.Context, cfg TranslateConfig, text string)
 	}
 
 	switch normTranslateProvider(cfg.Provider) {
+	case translateProviderMicrosoft:
+		return tr.translateMicrosoft(ctx, cfg, text)
+	case translateProviderVolc:
+		return tr.translateVolc(ctx, cfg, text)
 	case translateProviderOpenAI:
 		return tr.translateOpenAI(ctx, cfg, text)
 	default:
@@ -355,30 +435,26 @@ func (tr *translator) run(ctx context.Context, cfg TranslateConfig, text string)
 
 // ---- HTTP 接口 ----
 
-// GET /api/translate/config
-func (s *Server) handleTranslateConfig(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, s.translateConfig().view())
+type translateConfigPatch struct {
+	Enabled             *bool   `json:"enabled"`
+	Thinking            *bool   `json:"thinking"`
+	Reply               *bool   `json:"reply"`
+	Provider            *string `json:"provider"`
+	Display             *string `json:"display"`
+	BaseURL             *string `json:"baseUrl"`
+	APIKey              *string `json:"apiKey"`
+	ClearAPIKey         bool    `json:"clearApiKey"`
+	Model               *string `json:"model"`
+	VolcAccessKeyID     *string `json:"volcAccessKeyId"`
+	VolcAccessKeySecret *string `json:"volcAccessKeySecret"`
+	ClearVolcSecret     bool    `json:"clearVolcSecret"`
+	MicrosoftAPIKey     *string `json:"microsoftApiKey"`
+	ClearMicrosoftKey   bool    `json:"clearMicrosoftKey"`
+	MicrosoftRegion     *string `json:"microsoftRegion"`
 }
 
-// POST /api/translate/config：支持局部更新（如页头一键切换 enabled），未传 apiKey 时保留已存密钥
-func (s *Server) handleTranslateConfigSave(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		Enabled     *bool   `json:"enabled"`
-		Thinking    *bool   `json:"thinking"`
-		Reply       *bool   `json:"reply"`
-		Provider    *string `json:"provider"`
-		Display     *string `json:"display"`
-		BaseURL     *string `json:"baseUrl"`
-		APIKey      *string `json:"apiKey"`
-		ClearAPIKey bool    `json:"clearApiKey"`
-		Model       *string `json:"model"`
-	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&body); err != nil {
-		writeErr(w, http.StatusBadRequest, "请求格式不对")
-		return
-	}
-
-	next := s.translateConfig()
+func applyTranslatePatch(base TranslateConfig, body translateConfigPatch) (TranslateConfig, error) {
+	next := base
 	if body.Enabled != nil {
 		next.Enabled = *body.Enabled
 	}
@@ -391,16 +467,14 @@ func (s *Server) handleTranslateConfigSave(w http.ResponseWriter, r *http.Reques
 	if body.Provider != nil {
 		p := normTranslateProvider(*body.Provider)
 		if p == "" {
-			writeErr(w, http.StatusBadRequest, "不支持的翻译引擎")
-			return
+			return TranslateConfig{}, errors.New("不支持的翻译引擎")
 		}
 		next.Provider = p
 	}
 	if body.Display != nil {
 		d := normTranslateDisplay(*body.Display)
 		if d == "" {
-			writeErr(w, http.StatusBadRequest, "不支持的展示方式")
-			return
+			return TranslateConfig{}, errors.New("不支持的展示方式")
 		}
 		next.Display = d
 	}
@@ -415,8 +489,42 @@ func (s *Server) handleTranslateConfigSave(w http.ResponseWriter, r *http.Reques
 	} else if body.APIKey != nil && strings.TrimSpace(*body.APIKey) != "" {
 		next.APIKey = strings.TrimSpace(*body.APIKey)
 	}
-
+	if body.VolcAccessKeyID != nil {
+		next.VolcAccessKeyID = strings.TrimSpace(*body.VolcAccessKeyID)
+	}
+	if body.ClearVolcSecret {
+		next.VolcAccessKeySecret = ""
+	} else if body.VolcAccessKeySecret != nil && strings.TrimSpace(*body.VolcAccessKeySecret) != "" {
+		next.VolcAccessKeySecret = strings.TrimSpace(*body.VolcAccessKeySecret)
+	}
+	if body.ClearMicrosoftKey {
+		next.MicrosoftAPIKey = ""
+	} else if body.MicrosoftAPIKey != nil && strings.TrimSpace(*body.MicrosoftAPIKey) != "" {
+		next.MicrosoftAPIKey = strings.TrimSpace(*body.MicrosoftAPIKey)
+	}
+	if body.MicrosoftRegion != nil {
+		next.MicrosoftRegion = strings.TrimSpace(*body.MicrosoftRegion)
+	}
 	if err := validateTranslateConfig(next); err != nil {
+		return TranslateConfig{}, err
+	}
+	return next, nil
+}
+
+// GET /api/translate/config
+func (s *Server) handleTranslateConfig(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, s.translateConfig().view())
+}
+
+// POST /api/translate/config：支持局部更新（如页头一键切换 enabled），未传密钥时保留已存密钥
+func (s *Server) handleTranslateConfigSave(w http.ResponseWriter, r *http.Request) {
+	var body translateConfigPatch
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&body); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求格式不对")
+		return
+	}
+	next, err := applyTranslatePatch(s.translateConfig(), body)
+	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -472,40 +580,15 @@ func (s *Server) handleTranslate(w http.ResponseWriter, r *http.Request) {
 
 // POST /api/translate/test：用当前配置（或表单里的临时值）试译一句英文技术例句，不走缓存
 func (s *Server) handleTranslateTest(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		Provider    *string `json:"provider"`
-		BaseURL     *string `json:"baseUrl"`
-		APIKey      *string `json:"apiKey"`
-		ClearAPIKey bool    `json:"clearApiKey"`
-		Model       *string `json:"model"`
-	}
+	var body translateConfigPatch
 	if r.Body != nil {
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
 			writeErr(w, http.StatusBadRequest, "请求格式不对")
 			return
 		}
 	}
-	cfg := s.translateConfig()
-	if body.Provider != nil {
-		p := normTranslateProvider(*body.Provider)
-		if p == "" {
-			writeErr(w, http.StatusBadRequest, "不支持的翻译引擎")
-			return
-		}
-		cfg.Provider = p
-	}
-	if body.BaseURL != nil {
-		cfg.BaseURL = strings.TrimSpace(*body.BaseURL)
-	}
-	if body.Model != nil {
-		cfg.Model = strings.TrimSpace(*body.Model)
-	}
-	if body.ClearAPIKey {
-		cfg.APIKey = ""
-	} else if body.APIKey != nil && strings.TrimSpace(*body.APIKey) != "" {
-		cfg.APIKey = strings.TrimSpace(*body.APIKey)
-	}
-	if err := validateTranslateConfig(cfg); err != nil {
+	cfg, err := applyTranslatePatch(s.translateConfig(), body)
+	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -516,15 +599,19 @@ func (s *Server) handleTranslateTest(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadGateway, err.Error())
 		return
 	}
+	p := normTranslateProvider(cfg.Provider)
 	resp := map[string]any{
 		"ok":         true,
 		"sample":     translateTestSample,
 		"translated": out,
-		"provider":   normTranslateProvider(cfg.Provider),
+		"provider":   p,
 		"durationMs": time.Since(start).Milliseconds(),
 	}
-	if normTranslateProvider(cfg.Provider) == translateProviderOpenAI {
+	if p == translateProviderOpenAI {
 		resp["model"] = cfg.Model
+	}
+	if p == translateProviderMicrosoft && strings.TrimSpace(cfg.MicrosoftAPIKey) != "" {
+		resp["azure"] = true
 	}
 	writeJSON(w, resp)
 }
@@ -719,23 +806,7 @@ func hasTranslatableLetters(s, sentinel string) bool {
 	return false
 }
 
-func (tr *translator) translateGoogle(ctx context.Context, text string) (string, error) {
-	segs := splitFencedCode(text)
-	var b strings.Builder
-	b.Grow(len(text))
-	for _, seg := range segs {
-		if seg.isCode || strings.TrimSpace(seg.text) == "" {
-			b.WriteString(seg.text)
-			continue
-		}
-		translated, err := tr.translateGoogleProse(ctx, seg.text)
-		if err != nil {
-			return "", err
-		}
-		b.WriteString(translated)
-	}
-	return b.String(), nil
-}
+// ---- 通用 Markdown 保护与分批管线（Google / 微软 / 火山共用） ----
 
 type proseLine struct {
 	prefix string
@@ -744,7 +815,39 @@ type proseLine struct {
 	skip   bool
 }
 
-func (tr *translator) translateGoogleProse(ctx context.Context, prose string) (string, error) {
+// translateProtectedMarkdown 先拆分围栏代码块，再对正文段保护行内代码、链接与路径并保留行首 Markdown 标记，
+// 按批调用 batchFn 翻译后精准还原。
+func translateProtectedMarkdown(
+	ctx context.Context,
+	text string,
+	maxItems int,
+	maxBytes int,
+	batchFn func(context.Context, []string) ([]string, error),
+) (string, error) {
+	segs := splitFencedCode(text)
+	var b strings.Builder
+	b.Grow(len(text))
+	for _, seg := range segs {
+		if seg.isCode || strings.TrimSpace(seg.text) == "" {
+			b.WriteString(seg.text)
+			continue
+		}
+		translated, err := translateProtectedProse(ctx, seg.text, maxItems, maxBytes, batchFn)
+		if err != nil {
+			return "", err
+		}
+		b.WriteString(translated)
+	}
+	return b.String(), nil
+}
+
+func translateProtectedProse(
+	ctx context.Context,
+	prose string,
+	maxItems int,
+	maxBytes int,
+	batchFn func(context.Context, []string) ([]string, error),
+) (string, error) {
 	sentinel := pickSentinel(prose, "ZXQ")
 	protected, held := protectInlineTokens(prose, sentinel)
 
@@ -777,22 +880,62 @@ func (tr *translator) translateGoogleProse(ctx context.Context, prose string) (s
 		activeIdx = append(activeIdx, i)
 	}
 
-	// 按字节上限分批调用 Google 翻译，减少往返次数
+	// 单行超长时按句/空白二次切分；常规行按条数与字节上限合并批量请求
+	translateOversized := func(s string) (string, error) {
+		chunks := splitLongText(s, maxBytes)
+		var sb strings.Builder
+		for _, ch := range chunks {
+			res, err := batchFn(ctx, []string{ch})
+			if err != nil {
+				return "", err
+			}
+			if len(res) != 1 {
+				return "", errors.New("翻译接口返回条数不匹配")
+			}
+			sb.WriteString(res[0])
+		}
+		return sb.String(), nil
+	}
+
 	for pos := 0; pos < len(activeIdx); {
+		first := activeIdx[pos]
+		if len(lines[first].body) > maxBytes {
+			out, err := translateOversized(lines[first].body)
+			if err != nil {
+				return "", err
+			}
+			lines[first].body = out
+			pos++
+			continue
+		}
 		var batch []int
 		batchBytes := 0
 		for pos < len(activeIdx) {
 			idx := activeIdx[pos]
 			need := len(lines[idx].body) + 1
-			if len(batch) > 0 && batchBytes+need > googleChunkMaxBytes {
+			if len(lines[idx].body) > maxBytes {
+				break
+			}
+			if len(batch) > 0 && ((maxItems > 0 && len(batch) >= maxItems) || batchBytes+need > maxBytes) {
 				break
 			}
 			batch = append(batch, idx)
 			batchBytes += need
 			pos++
 		}
-		if err := tr.translateGoogleBatch(ctx, lines, batch); err != nil {
+		parts := make([]string, len(batch))
+		for i, idx := range batch {
+			parts[i] = lines[idx].body
+		}
+		got, err := batchFn(ctx, parts)
+		if err != nil {
 			return "", err
+		}
+		if len(got) != len(batch) {
+			return "", errors.New("翻译接口返回条数与请求不一致")
+		}
+		for i, idx := range batch {
+			lines[idx].body = got[i]
 		}
 	}
 
@@ -806,58 +949,38 @@ func (tr *translator) translateGoogleProse(ctx context.Context, prose string) (s
 	return restoreInlineTokens(out.String(), sentinel, held), nil
 }
 
-func (tr *translator) translateGoogleBatch(ctx context.Context, lines []proseLine, batch []int) error {
-	if len(batch) == 1 {
-		idx := batch[0]
-		res, err := tr.translateGoogleSingle(ctx, lines[idx].body)
-		if err != nil {
-			return err
-		}
-		lines[idx].body = res
-		return nil
-	}
-	parts := make([]string, len(batch))
-	for i, idx := range batch {
-		parts[i] = lines[idx].body
-	}
-	joined := strings.Join(parts, "\n")
-	res, err := tr.translateGoogleSingle(ctx, joined)
-	if err != nil {
-		return err
-	}
-	got := strings.Split(res, "\n")
-	if len(got) == len(batch) {
-		for i, idx := range batch {
-			lines[idx].body = got[i]
-		}
-		return nil
-	}
-	// 极少数情况 Google 合并或拆开了换行：逐行翻译兜底，保证前缀绝不错位
-	for _, idx := range batch {
-		one, err := tr.translateGoogleSingle(ctx, lines[idx].body)
-		if err != nil {
-			return err
-		}
-		lines[idx].body = one
-	}
-	return nil
+// ---- 引擎 1：内置免费 Google 翻译 ----
+
+func (tr *translator) translateGoogle(ctx context.Context, text string) (string, error) {
+	return translateProtectedMarkdown(ctx, text, 0, googleChunkMaxBytes, tr.translateGoogleBatch)
 }
 
-// translateGoogleSingle 翻译单段（超长时按句/空白二次切片）
-func (tr *translator) translateGoogleSingle(ctx context.Context, text string) (string, error) {
-	if len(text) <= googleChunkMaxBytes {
-		return tr.callGoogle(ctx, text)
-	}
-	chunks := splitLongText(text, googleChunkMaxBytes)
-	var b strings.Builder
-	for _, ch := range chunks {
-		part, err := tr.callGoogle(ctx, ch)
+func (tr *translator) translateGoogleBatch(ctx context.Context, parts []string) ([]string, error) {
+	if len(parts) == 1 {
+		res, err := tr.callGoogle(ctx, parts[0])
 		if err != nil {
-			return "", err
+			return nil, err
 		}
-		b.WriteString(part)
+		return []string{res}, nil
 	}
-	return b.String(), nil
+	res, err := tr.callGoogle(ctx, strings.Join(parts, "\n"))
+	if err != nil {
+		return nil, err
+	}
+	got := strings.Split(res, "\n")
+	if len(got) == len(parts) {
+		return got, nil
+	}
+	// 极少数情况 Google 合并或拆开了换行：逐行翻译兜底，保证前缀绝不错位
+	out := make([]string, len(parts))
+	for i, p := range parts {
+		one, err := tr.callGoogle(ctx, p)
+		if err != nil {
+			return nil, err
+		}
+		out[i] = one
+	}
+	return out, nil
 }
 
 func (tr *translator) callGoogle(ctx context.Context, text string) (string, error) {
@@ -885,7 +1008,7 @@ func (tr *translator) callGoogle(ctx context.Context, text string) (string, erro
 	}
 	if resp.StatusCode != http.StatusOK {
 		if resp.StatusCode == http.StatusTooManyRequests {
-			return "", errors.New("Google 翻译触发频控（429），请稍后再试或在设置中改用 OpenAI 兼容 API")
+			return "", errors.New("Google 翻译触发频控（429），请稍后再试或在设置中改用微软、火山或 OpenAI 兼容 API")
 		}
 		return "", fmt.Errorf("Google 翻译返回 %d：%s", resp.StatusCode, oneLine(string(raw), 160))
 	}
@@ -911,7 +1034,242 @@ func (tr *translator) callGoogle(ctx context.Context, text string) (string, erro
 	return out.String(), nil
 }
 
-// ---- 引擎 2：OpenAI 兼容 API ----
+// ---- 引擎 2：微软翻译（默认免费 Edge 接口，填 API Key 后自动切官方 Azure Translator） ----
+
+func (tr *translator) translateMicrosoft(ctx context.Context, cfg TranslateConfig, text string) (string, error) {
+	return translateProtectedMarkdown(ctx, text, msBatchMaxItems, msBatchMaxBytes, func(c context.Context, parts []string) ([]string, error) {
+		return tr.callMicrosoft(c, cfg, parts)
+	})
+}
+
+func (tr *translator) callMicrosoft(ctx context.Context, cfg TranslateConfig, parts []string) ([]string, error) {
+	reqCtx, cancel := context.WithTimeout(ctx, msTimeout)
+	defer cancel()
+
+	key := strings.TrimSpace(cfg.MicrosoftAPIKey)
+	var (
+		endpoint  string
+		bodyBytes []byte
+		err       error
+	)
+	if key != "" {
+		endpoint = tr.msAzureURL
+		items := make([]struct {
+			Text string `json:"Text"`
+		}, len(parts))
+		for i, p := range parts {
+			items[i].Text = p
+		}
+		bodyBytes, err = json.Marshal(items)
+	} else {
+		endpoint = tr.msEdgeURL
+		bodyBytes, err = json.Marshal(parts)
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json; charset=utf-8")
+	req.Header.Set("Accept", "application/json")
+	if key != "" {
+		req.Header.Set("Ocp-Apim-Subscription-Key", key)
+		if region := strings.TrimSpace(cfg.MicrosoftRegion); region != "" {
+			req.Header.Set("Ocp-Apim-Subscription-Region", region)
+		}
+	}
+
+	resp, err := tr.httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("连接微软翻译失败：%w", err)
+	}
+	defer resp.Body.Close()
+
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return nil, fmt.Errorf("读取微软翻译响应失败：%w", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		switch resp.StatusCode {
+		case http.StatusTooManyRequests:
+			return nil, errors.New("微软翻译触发频控（429），请稍后再试或填写 Azure API Key / 切换其他引擎")
+		case http.StatusUnauthorized, http.StatusForbidden:
+			return nil, fmt.Errorf("微软翻译认证失败（%d），请检查 Azure API Key 与区域设置：%s", resp.StatusCode, extractOpenAIError(raw))
+		default:
+			return nil, fmt.Errorf("微软翻译返回 %d：%s", resp.StatusCode, extractOpenAIError(raw))
+		}
+	}
+
+	var parsed []struct {
+		Translations []struct {
+			Text string `json:"text"`
+		} `json:"translations"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return nil, fmt.Errorf("解析微软翻译响应失败：%w", err)
+	}
+	if len(parsed) != len(parts) {
+		return nil, fmt.Errorf("微软翻译返回条数不匹配（期望 %d，收到 %d）", len(parts), len(parsed))
+	}
+	out := make([]string, len(parts))
+	for i, item := range parsed {
+		if len(item.Translations) == 0 {
+			return nil, errors.New("微软翻译返回结果为空")
+		}
+		out[i] = item.Translations[0].Text
+	}
+	return out, nil
+}
+
+// ---- 引擎 3：火山翻译（Volcengine TranslateText 2020-06-01，HMAC-SHA256 V4 签名） ----
+
+func (tr *translator) translateVolc(ctx context.Context, cfg TranslateConfig, text string) (string, error) {
+	return translateProtectedMarkdown(ctx, text, volcBatchMaxItems, volcBatchMaxBytes, func(c context.Context, parts []string) ([]string, error) {
+		return tr.callVolc(c, cfg, parts)
+	})
+}
+
+func sha256Hex(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+func hmacSHA256Bytes(key []byte, data string) []byte {
+	m := hmac.New(sha256.New, key)
+	m.Write([]byte(data))
+	return m.Sum(nil)
+}
+
+func signVolcRequest(req *http.Request, body []byte, accessKeyID, accessKeySecret string, now time.Time) {
+	t := now.UTC()
+	xDate := t.Format("20060102T150405Z")
+	shortDate := t.Format("20060102")
+	payloadHash := sha256Hex(body)
+	contentType := "application/json"
+
+	host := req.URL.Host
+	canonicalURI := req.URL.EscapedPath()
+	if canonicalURI == "" {
+		canonicalURI = "/"
+	}
+	// url.Values.Encode() 自动按字典序排列 query 键
+	canonicalQuery := req.URL.Query().Encode()
+
+	canonicalHeaders := fmt.Sprintf(
+		"content-type:%s\nhost:%s\nx-content-sha256:%s\nx-date:%s\n",
+		contentType, host, payloadHash, xDate,
+	)
+	signedHeaders := "content-type;host;x-content-sha256;x-date"
+	canonicalReq := strings.Join([]string{
+		req.Method,
+		canonicalURI,
+		canonicalQuery,
+		canonicalHeaders,
+		signedHeaders,
+		payloadHash,
+	}, "\n")
+
+	credScope := fmt.Sprintf("%s/%s/%s/request", shortDate, volcTranslateRegion, volcTranslateService)
+	stringToSign := strings.Join([]string{
+		"HMAC-SHA256",
+		xDate,
+		credScope,
+		sha256Hex([]byte(canonicalReq)),
+	}, "\n")
+
+	// 火山引擎 V4 签名密钥链：首层直接以原始 AccessKeySecret 作为 HMAC 密钥（不加 AWS4 前缀）
+	kDate := hmacSHA256Bytes([]byte(accessKeySecret), shortDate)
+	kRegion := hmacSHA256Bytes(kDate, volcTranslateRegion)
+	kService := hmacSHA256Bytes(kRegion, volcTranslateService)
+	kSigning := hmacSHA256Bytes(kService, "request")
+	signature := hex.EncodeToString(hmacSHA256Bytes(kSigning, stringToSign))
+
+	req.Header.Set("Content-Type", contentType)
+	req.Header.Set("X-Date", xDate)
+	req.Header.Set("X-Content-Sha256", payloadHash)
+	req.Header.Set("Authorization", fmt.Sprintf(
+		"HMAC-SHA256 Credential=%s/%s, SignedHeaders=%s, Signature=%s",
+		accessKeyID, credScope, signedHeaders, signature,
+	))
+}
+
+func (tr *translator) callVolc(ctx context.Context, cfg TranslateConfig, parts []string) ([]string, error) {
+	reqCtx, cancel := context.WithTimeout(ctx, volcTimeout)
+	defer cancel()
+
+	bodyBytes, err := json.Marshal(struct {
+		TargetLanguage string   `json:"TargetLanguage"`
+		TextList       []string `json:"TextList"`
+	}{
+		TargetLanguage: "zh",
+		TextList:       parts,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, tr.volcURL, bytes.NewReader(bodyBytes))
+	if err != nil {
+		return nil, err
+	}
+	nowFn := tr.now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	signVolcRequest(req, bodyBytes, strings.TrimSpace(cfg.VolcAccessKeyID), strings.TrimSpace(cfg.VolcAccessKeySecret), nowFn())
+
+	resp, err := tr.httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("连接火山翻译失败：%w", err)
+	}
+	defer resp.Body.Close()
+
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return nil, fmt.Errorf("读取火山翻译响应失败：%w", err)
+	}
+
+	var parsed struct {
+		TranslationList []struct {
+			Translation string `json:"Translation"`
+		} `json:"TranslationList"`
+		ResponseMetadata struct {
+			Error *struct {
+				Code    string `json:"Code"`
+				Message string `json:"Message"`
+			} `json:"Error"`
+		} `json:"ResponseMetadata"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return nil, fmt.Errorf("火山翻译返回 %d：%s", resp.StatusCode, oneLine(string(raw), 180))
+		}
+		return nil, fmt.Errorf("解析火山翻译响应失败：%w", err)
+	}
+	if e := parsed.ResponseMetadata.Error; e != nil {
+		msg := oneLine(e.Message, 200)
+		if e.Code != "" {
+			return nil, fmt.Errorf("火山翻译报错（%s）：%s", e.Code, msg)
+		}
+		return nil, fmt.Errorf("火山翻译报错：%s", msg)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("火山翻译返回 %d：%s", resp.StatusCode, oneLine(string(raw), 180))
+	}
+	if len(parsed.TranslationList) != len(parts) {
+		return nil, fmt.Errorf("火山翻译返回条数不匹配（期望 %d，收到 %d）", len(parts), len(parsed.TranslationList))
+	}
+	out := make([]string, len(parts))
+	for i, item := range parsed.TranslationList {
+		out[i] = item.Translation
+	}
+	return out, nil
+}
+
+// ---- 引擎 4：OpenAI 兼容 API ----
 
 const openAITranslateSystemPrompt = `你是专业的技术文档与软件工程翻译助手。将用户提供的英文内容准确、自然、简洁地翻译为简体中文。
 严格遵守以下规则：
