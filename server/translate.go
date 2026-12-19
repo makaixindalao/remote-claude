@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"net/http"
 	"net/url"
@@ -24,9 +25,10 @@ import (
 
 // 自动翻译模块：将英文思考过程与模型回复翻译为简体中文。
 //
-// 支持四种翻译引擎，存在主机的 settings.json（translate 下），所有机器与浏览器共用：
+// 支持五种翻译引擎，存在主机的 settings.json（translate 下），所有机器与浏览器共用：
 //   - google（默认）：内置免费 Google 翻译接口，开箱即用；自动保护代码块、行内代码、链接与路径
 //   - microsoft：微软翻译，留空密钥走免费 Edge 接口开箱即用，填 Azure API Key（及可选区域）走官方接口
+//   - mymemory：MyMemory 免费翻译，匿名每天 5000 字符，填邮箱（de 参数）提升到每天 5 万字符；可填多个，用完一个换下一个
 //   - volc：字节跳动火山引擎机器翻译（HMAC-SHA256 签名），填入 AccessKey ID 与 AccessKey Secret
 //   - openai：用户自配 OpenAI 兼容接口（Base URL + API Key + Model），适合 DeepSeek / GPT / Gemini / 本地 Ollama 等
 //
@@ -37,6 +39,7 @@ const (
 	translateProviderMicrosoft = "microsoft"
 	translateProviderVolc      = "volc"
 	translateProviderOpenAI    = "openai"
+	translateProviderMyMemory  = "mymemory"
 
 	translateDisplayReplace   = "replace"
 	translateDisplayBilingual = "bilingual"
@@ -45,6 +48,12 @@ const (
 	defaultMSEdgeTranslateURL  = "https://edge.microsoft.com/translate/translatetext?from=&to=zh-Hans&isEnterpriseClient=false"
 	defaultMSAzureTranslateURL = "https://api.cognitive.microsofttranslator.com/translate?api-version=3.0&to=zh-Hans"
 	defaultVolcTranslateURL    = "https://translate.volcengineapi.com/?Action=TranslateText&Version=2020-06-01"
+	defaultMyMemoryURL         = "https://api.mymemory.translated.net/get"
+	myMemoryLangPair           = "en|zh-CN"
+	myMemoryQuotaAnon          = 5000
+	myMemoryQuotaEmail         = 50000
+	myMemoryMaxEmails          = 20
+	myMemoryDefaultCooldown    = time.Hour // 额度用完但没解析出恢复时间时，隔多久再试这个邮箱
 	volcTranslateRegion        = "cn-north-1"
 	volcTranslateService       = "translate"
 
@@ -60,45 +69,59 @@ const (
 	volcBatchMaxItems       = 16
 	volcBatchMaxBytes       = 4000
 	openAIChunkMaxBytes     = 10000
+	myMemoryBatchMaxItems   = 16
+	myMemoryBatchMaxBytes   = 4000
+	myMemoryQueryMaxBytes   = 480 // 官方单次 q 上限 500 字符，留点余量
+	myMemoryMaxParallel     = 4
 	googleTimeout           = 15 * time.Second
 	msTimeout               = 15 * time.Second
 	volcTimeout             = 15 * time.Second
+	myMemoryTimeout         = 15 * time.Second
 	openAITimeout           = 45 * time.Second
 )
 
 // TranslateConfig 持久化在 settings.json 中；Thinking / Reply 为 nil 表示默认开启（true）。
 type TranslateConfig struct {
-	Enabled             bool   `json:"enabled"`
-	Thinking            *bool  `json:"thinking,omitempty"`
-	Reply               *bool  `json:"reply,omitempty"`
-	Provider            string `json:"provider,omitempty"` // google | microsoft | volc | openai
-	Display             string `json:"display,omitempty"`  // replace | bilingual
-	BaseURL             string `json:"baseUrl,omitempty"`
-	APIKey              string `json:"apiKey,omitempty"`
-	Model               string `json:"model,omitempty"`
-	VolcAccessKeyID     string `json:"volcAccessKeyId,omitempty"`
-	VolcAccessKeySecret string `json:"volcAccessKeySecret,omitempty"`
-	MicrosoftAPIKey     string `json:"microsoftApiKey,omitempty"`
-	MicrosoftRegion     string `json:"microsoftRegion,omitempty"`
+	Enabled             bool     `json:"enabled"`
+	Thinking            *bool    `json:"thinking,omitempty"`
+	Reply               *bool    `json:"reply,omitempty"`
+	Provider            string   `json:"provider,omitempty"` // google | microsoft | volc | openai
+	Display             string   `json:"display,omitempty"`  // replace | bilingual
+	BaseURL             string   `json:"baseUrl,omitempty"`
+	APIKey              string   `json:"apiKey,omitempty"`
+	Model               string   `json:"model,omitempty"`
+	VolcAccessKeyID     string   `json:"volcAccessKeyId,omitempty"`
+	VolcAccessKeySecret string   `json:"volcAccessKeySecret,omitempty"`
+	MicrosoftAPIKey     string   `json:"microsoftApiKey,omitempty"`
+	MicrosoftRegion     string   `json:"microsoftRegion,omitempty"`
+	MyMemoryEmails      []string `json:"myMemoryEmails,omitempty"`
 }
 
 // translateConfigView 是下发给前端的视图，永远不返回任何明文密钥。
 type translateConfigView struct {
-	Enabled          bool   `json:"enabled"`
-	Thinking         bool   `json:"thinking"`
-	Reply            bool   `json:"reply"`
-	Provider         string `json:"provider"`
-	Display          string `json:"display"`
-	BaseURL          string `json:"baseUrl"`
-	Model            string `json:"model"`
-	HasAPIKey        bool   `json:"hasApiKey"`
-	APIKeyHint       string `json:"apiKeyHint,omitempty"`
-	VolcAccessKeyID  string `json:"volcAccessKeyId"`
-	HasVolcSecret    bool   `json:"hasVolcSecret"`
-	VolcSecretHint   string `json:"volcSecretHint,omitempty"`
-	HasMicrosoftKey  bool   `json:"hasMicrosoftKey"`
-	MicrosoftKeyHint string `json:"microsoftKeyHint,omitempty"`
-	MicrosoftRegion  string `json:"microsoftRegion"`
+	Enabled          bool     `json:"enabled"`
+	Thinking         bool     `json:"thinking"`
+	Reply            bool     `json:"reply"`
+	Provider         string   `json:"provider"`
+	Display          string   `json:"display"`
+	BaseURL          string   `json:"baseUrl"`
+	Model            string   `json:"model"`
+	HasAPIKey        bool     `json:"hasApiKey"`
+	APIKeyHint       string   `json:"apiKeyHint,omitempty"`
+	VolcAccessKeyID  string   `json:"volcAccessKeyId"`
+	HasVolcSecret    bool     `json:"hasVolcSecret"`
+	VolcSecretHint   string   `json:"volcSecretHint,omitempty"`
+	HasMicrosoftKey  bool     `json:"hasMicrosoftKey"`
+	MicrosoftKeyHint string   `json:"microsoftKeyHint,omitempty"`
+	MicrosoftRegion  string   `json:"microsoftRegion"`
+	MyMemoryEmails   []string `json:"myMemoryEmails"`
+	// 今天额度已用完、正在冷却的身份（email 为空 = 匿名），不落盘，重启后第一次请求会重新探到
+	MyMemoryExhausted []myMemoryExhaustedView `json:"myMemoryExhausted,omitempty"`
+}
+
+type myMemoryExhaustedView struct {
+	Email string    `json:"email"`
+	Until time.Time `json:"until"`
 }
 
 func boolDefault(p *bool, def bool) bool {
@@ -120,6 +143,8 @@ func normTranslateProvider(p string) string {
 		return translateProviderVolc
 	case translateProviderOpenAI:
 		return translateProviderOpenAI
+	case translateProviderMyMemory:
+		return translateProviderMyMemory
 	default:
 		return ""
 	}
@@ -173,10 +198,15 @@ func (c TranslateConfig) view() translateConfigView {
 		HasMicrosoftKey:  strings.TrimSpace(c.MicrosoftAPIKey) != "",
 		MicrosoftKeyHint: maskAPIKey(c.MicrosoftAPIKey),
 		MicrosoftRegion:  strings.TrimSpace(c.MicrosoftRegion),
+		MyMemoryEmails:   normMyMemoryEmails(c.MyMemoryEmails),
 	}
 }
 
-var msRegionRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
+var (
+	msRegionRe      = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
+	simpleEmailRe   = regexp.MustCompile(`^[^\s@]+@[^\s@]+\.[^\s@]+$`)
+	myMemoryRetryRe = regexp.MustCompile(`(?i)NEXT AVAILABLE IN\s+(\d+)\s+HOURS?\s+(\d+)\s+MINUTES?(?:\s+(\d+)\s+SECONDS?)?`)
+)
 
 func validateTranslateConfig(c TranslateConfig) error {
 	p := normTranslateProvider(c.Provider)
@@ -212,6 +242,14 @@ func validateTranslateConfig(c TranslateConfig) error {
 	}
 	if c.MicrosoftRegion != "" && !msRegionRe.MatchString(c.MicrosoftRegion) {
 		return errors.New("微软区域（Region）格式不对，例如 eastasia 或 global")
+	}
+	if len(c.MyMemoryEmails) > myMemoryMaxEmails {
+		return fmt.Errorf("MyMemory 邮箱最多填 %d 个", myMemoryMaxEmails)
+	}
+	for _, e := range c.MyMemoryEmails {
+		if len(e) > 254 || !simpleEmailRe.MatchString(e) {
+			return fmt.Errorf("邮箱格式不对：%q，例如 name@example.com", oneLine(e, 60))
+		}
 	}
 	switch p {
 	case translateProviderOpenAI:
@@ -271,9 +309,14 @@ type translator struct {
 	msEdgeURL  string
 	msAzureURL string
 	volcURL    string
+	mmURL      string
 	now        func() time.Time
 	httpClient *http.Client
 	sem        chan struct{}
+	mmSem      chan struct{} // MyMemory 不支持批量，一行一请求，单独限流免得被封 IP
+
+	mmMu        sync.Mutex
+	mmExhausted map[string]time.Time // 小写邮箱（"" = 匿名）→ 额度恢复时间
 
 	mu       sync.Mutex
 	cache    map[string]*list.Element
@@ -283,16 +326,19 @@ type translator struct {
 
 func newTranslator() *translator {
 	return &translator{
-		googleURL:  defaultGoogleTranslateURL,
-		msEdgeURL:  defaultMSEdgeTranslateURL,
-		msAzureURL: defaultMSAzureTranslateURL,
-		volcURL:    defaultVolcTranslateURL,
-		now:        time.Now,
-		httpClient: &http.Client{},
-		sem:        make(chan struct{}, translateMaxConcurrency),
-		cache:      map[string]*list.Element{},
-		order:      list.New(),
-		inflight:   map[string]*translateFlight{},
+		googleURL:   defaultGoogleTranslateURL,
+		msEdgeURL:   defaultMSEdgeTranslateURL,
+		msAzureURL:  defaultMSAzureTranslateURL,
+		volcURL:     defaultVolcTranslateURL,
+		mmURL:       defaultMyMemoryURL,
+		now:         time.Now,
+		httpClient:  &http.Client{},
+		sem:         make(chan struct{}, translateMaxConcurrency),
+		mmSem:       make(chan struct{}, myMemoryMaxParallel),
+		mmExhausted: map[string]time.Time{},
+		cache:       map[string]*list.Element{},
+		order:       list.New(),
+		inflight:    map[string]*translateFlight{},
 	}
 }
 
@@ -388,7 +434,9 @@ func (tr *translator) translate(ctx context.Context, cfg TranslateConfig, text s
 
 	// 上游调用独立设超时，不因单个前端取消而连累合并等待的其它请求
 	timeout := googleTimeout * 2
-	if normTranslateProvider(cfg.Provider) == translateProviderOpenAI {
+	switch normTranslateProvider(cfg.Provider) {
+	case translateProviderOpenAI, translateProviderMyMemory:
+		// MyMemory 逐行请求，长回复要几十次往返，给足时间
 		timeout = openAITimeout * 2
 	}
 	go func() {
@@ -428,6 +476,8 @@ func (tr *translator) run(ctx context.Context, cfg TranslateConfig, text string)
 		return tr.translateVolc(ctx, cfg, text)
 	case translateProviderOpenAI:
 		return tr.translateOpenAI(ctx, cfg, text)
+	case translateProviderMyMemory:
+		return tr.translateMyMemory(ctx, cfg, text)
 	default:
 		return tr.translateGoogle(ctx, text)
 	}
@@ -436,21 +486,22 @@ func (tr *translator) run(ctx context.Context, cfg TranslateConfig, text string)
 // ---- HTTP 接口 ----
 
 type translateConfigPatch struct {
-	Enabled             *bool   `json:"enabled"`
-	Thinking            *bool   `json:"thinking"`
-	Reply               *bool   `json:"reply"`
-	Provider            *string `json:"provider"`
-	Display             *string `json:"display"`
-	BaseURL             *string `json:"baseUrl"`
-	APIKey              *string `json:"apiKey"`
-	ClearAPIKey         bool    `json:"clearApiKey"`
-	Model               *string `json:"model"`
-	VolcAccessKeyID     *string `json:"volcAccessKeyId"`
-	VolcAccessKeySecret *string `json:"volcAccessKeySecret"`
-	ClearVolcSecret     bool    `json:"clearVolcSecret"`
-	MicrosoftAPIKey     *string `json:"microsoftApiKey"`
-	ClearMicrosoftKey   bool    `json:"clearMicrosoftKey"`
-	MicrosoftRegion     *string `json:"microsoftRegion"`
+	Enabled             *bool     `json:"enabled"`
+	Thinking            *bool     `json:"thinking"`
+	Reply               *bool     `json:"reply"`
+	Provider            *string   `json:"provider"`
+	Display             *string   `json:"display"`
+	BaseURL             *string   `json:"baseUrl"`
+	APIKey              *string   `json:"apiKey"`
+	ClearAPIKey         bool      `json:"clearApiKey"`
+	Model               *string   `json:"model"`
+	VolcAccessKeyID     *string   `json:"volcAccessKeyId"`
+	VolcAccessKeySecret *string   `json:"volcAccessKeySecret"`
+	ClearVolcSecret     bool      `json:"clearVolcSecret"`
+	MicrosoftAPIKey     *string   `json:"microsoftApiKey"`
+	ClearMicrosoftKey   bool      `json:"clearMicrosoftKey"`
+	MicrosoftRegion     *string   `json:"microsoftRegion"`
+	MyMemoryEmails      *[]string `json:"myMemoryEmails"`
 }
 
 func applyTranslatePatch(base TranslateConfig, body translateConfigPatch) (TranslateConfig, error) {
@@ -505,15 +556,27 @@ func applyTranslatePatch(base TranslateConfig, body translateConfigPatch) (Trans
 	if body.MicrosoftRegion != nil {
 		next.MicrosoftRegion = strings.TrimSpace(*body.MicrosoftRegion)
 	}
+	if body.MyMemoryEmails != nil {
+		next.MyMemoryEmails = normMyMemoryEmails(*body.MyMemoryEmails)
+	}
 	if err := validateTranslateConfig(next); err != nil {
 		return TranslateConfig{}, err
 	}
 	return next, nil
 }
 
+// translateView 在配置视图上补一份 MyMemory 各邮箱的冷却状态（只在内存里，配置本身不存）
+func (s *Server) translateView(c TranslateConfig) translateConfigView {
+	v := c.view()
+	if normTranslateProvider(c.Provider) == translateProviderMyMemory {
+		v.MyMemoryExhausted = s.translator.myMemoryExhaustedList(c)
+	}
+	return v
+}
+
 // GET /api/translate/config
 func (s *Server) handleTranslateConfig(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, s.translateConfig().view())
+	writeJSON(w, s.translateView(s.translateConfig()))
 }
 
 // POST /api/translate/config：支持局部更新（如页头一键切换 enabled），未传密钥时保留已存密钥
@@ -533,7 +596,7 @@ func (s *Server) handleTranslateConfigSave(w http.ResponseWriter, r *http.Reques
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, saved.view())
+	writeJSON(w, s.translateView(saved))
 }
 
 // POST /api/translate：{text} → {translated, cached, provider, model}
@@ -612,6 +675,9 @@ func (s *Server) handleTranslateTest(w http.ResponseWriter, r *http.Request) {
 	}
 	if p == translateProviderMicrosoft && strings.TrimSpace(cfg.MicrosoftAPIKey) != "" {
 		resp["azure"] = true
+	}
+	if p == translateProviderMyMemory {
+		resp["dailyQuota"] = myMemoryDailyQuota(cfg)
 	}
 	writeJSON(w, resp)
 }
@@ -806,7 +872,7 @@ func hasTranslatableLetters(s, sentinel string) bool {
 	return false
 }
 
-// ---- 通用 Markdown 保护与分批管线（Google / 微软 / 火山共用） ----
+// ---- 通用 Markdown 保护与分批管线（Google / 微软 / 火山 / MyMemory 共用） ----
 
 type proseLine struct {
 	prefix string
@@ -1124,7 +1190,280 @@ func (tr *translator) callMicrosoft(ctx context.Context, cfg TranslateConfig, pa
 	return out, nil
 }
 
-// ---- 引擎 3：火山翻译（Volcengine TranslateText 2020-06-01，HMAC-SHA256 V4 签名） ----
+// ---- 引擎 3：MyMemory（GET /get?q=&langpair=en|zh-CN&de=邮箱） ----
+//
+// 免费额度按「源文字符数」每天计：匿名 5000，带 de=有效邮箱 提升到 5 万，无需注册。
+// 可填多个邮箱：按填写顺序用，某个报额度用完就记下恢复时间、换下一个，全用完再退回匿名额度。
+// 实测把多行用 \n 拼成一次请求时会漏译某些行，单次 q 又限 500 字符，所以每行（及长行切出的每段）
+// 单独请求，并发由 mmSem 统一限流。额度按字符算，不做失败后逐行重试那种会重复计费的兜底。
+
+// errMyMemoryQuota 表示当前身份今天的额度用完了，retryAfter 是 MyMemory 告诉的恢复等待时间（解析不出为 0）
+type errMyMemoryQuota struct {
+	retryAfter time.Duration
+}
+
+func (e *errMyMemoryQuota) Error() string { return "MyMemory 额度已用完" }
+
+func normMyMemoryEmails(in []string) []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, raw := range in {
+		// 兼容一行里用逗号、分号或空格隔开好几个
+		for _, e := range strings.FieldsFunc(raw, func(r rune) bool {
+			return r == ',' || r == ';' || r == '，' || r == '；' || unicode.IsSpace(r)
+		}) {
+			k := strings.ToLower(e)
+			if seen[k] {
+				continue
+			}
+			seen[k] = true
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+func myMemoryDailyQuota(cfg TranslateConfig) int {
+	if n := len(normMyMemoryEmails(cfg.MyMemoryEmails)); n > 0 {
+		return n * myMemoryQuotaEmail
+	}
+	return myMemoryQuotaAnon
+}
+
+// myMemoryIdentities 是按优先级排好的身份：先各个邮箱，最后匿名（""）
+func myMemoryIdentities(cfg TranslateConfig) []string {
+	return append(normMyMemoryEmails(cfg.MyMemoryEmails), "")
+}
+
+// pickMyMemoryIdentity 返回第一个还没用完的身份；都在冷却时 ok=false，earliest 是最早恢复的时间
+func (tr *translator) pickMyMemoryIdentity(cfg TranslateConfig) (id string, ok bool, earliest time.Time) {
+	now := tr.now()
+	tr.mmMu.Lock()
+	defer tr.mmMu.Unlock()
+	for _, cand := range myMemoryIdentities(cfg) {
+		until, cooling := tr.mmExhausted[strings.ToLower(cand)]
+		if !cooling || !now.Before(until) {
+			delete(tr.mmExhausted, strings.ToLower(cand))
+			return cand, true, time.Time{}
+		}
+		if earliest.IsZero() || until.Before(earliest) {
+			earliest = until
+		}
+	}
+	return "", false, earliest
+}
+
+func (tr *translator) markMyMemoryExhausted(id string, retryAfter time.Duration) {
+	if retryAfter <= 0 {
+		retryAfter = myMemoryDefaultCooldown
+	}
+	tr.mmMu.Lock()
+	tr.mmExhausted[strings.ToLower(id)] = tr.now().Add(retryAfter)
+	tr.mmMu.Unlock()
+}
+
+func (tr *translator) myMemoryExhaustedList(cfg TranslateConfig) []myMemoryExhaustedView {
+	now := tr.now()
+	tr.mmMu.Lock()
+	defer tr.mmMu.Unlock()
+	var out []myMemoryExhaustedView
+	for _, id := range myMemoryIdentities(cfg) {
+		if until, ok := tr.mmExhausted[strings.ToLower(id)]; ok && now.Before(until) {
+			out = append(out, myMemoryExhaustedView{Email: id, Until: until})
+		}
+	}
+	return out
+}
+
+func (tr *translator) translateMyMemory(ctx context.Context, cfg TranslateConfig, text string) (string, error) {
+	return translateProtectedMarkdown(ctx, text, myMemoryBatchMaxItems, myMemoryBatchMaxBytes, func(c context.Context, parts []string) ([]string, error) {
+		return tr.translateMyMemoryParts(c, cfg, parts)
+	})
+}
+
+// translateMyMemoryParts 把每条再切成 ≤480 字节的小段，全部并发请求后按原顺序拼回。
+func (tr *translator) translateMyMemoryParts(ctx context.Context, cfg TranslateConfig, parts []string) ([]string, error) {
+	type piece struct {
+		part int
+		text string
+		out  string
+	}
+	var pieces []*piece
+	for i, p := range parts {
+		for _, ch := range splitLongText(p, myMemoryQueryMaxBytes) {
+			pieces = append(pieces, &piece{part: i, text: ch})
+		}
+	}
+
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var (
+		wg       sync.WaitGroup
+		errOnce  sync.Once
+		firstErr error
+	)
+	for _, pc := range pieces {
+		if strings.TrimSpace(pc.text) == "" {
+			pc.out = pc.text
+			continue
+		}
+		wg.Add(1)
+		go func(pc *piece) {
+			defer wg.Done()
+			select {
+			case tr.mmSem <- struct{}{}:
+				defer func() { <-tr.mmSem }()
+			case <-ctx.Done():
+				return
+			}
+			out, err := tr.translateMyMemoryOne(ctx, cfg, pc.text)
+			if err != nil {
+				errOnce.Do(func() {
+					firstErr = err
+					cancel()
+				})
+				return
+			}
+			pc.out = out
+		}(pc)
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return nil, firstErr
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	out := make([]strings.Builder, len(parts))
+	for _, pc := range pieces {
+		out[pc.part].WriteString(pc.out)
+	}
+	res := make([]string, len(parts))
+	for i := range out {
+		res[i] = out[i].String()
+	}
+	return res, nil
+}
+
+// translateMyMemoryOne 用当前可用的身份翻一段；撞上额度用完就记冷却、换下一个身份重试同一段
+func (tr *translator) translateMyMemoryOne(ctx context.Context, cfg TranslateConfig, text string) (string, error) {
+	for range len(myMemoryIdentities(cfg)) + 1 {
+		id, ok, earliest := tr.pickMyMemoryIdentity(cfg)
+		if !ok {
+			return "", myMemoryAllExhaustedError(cfg, earliest.Sub(tr.now()))
+		}
+		out, err := tr.callMyMemory(ctx, id, text)
+		var qe *errMyMemoryQuota
+		if errors.As(err, &qe) {
+			tr.markMyMemoryExhausted(id, qe.retryAfter)
+			continue
+		}
+		return out, err
+	}
+	_, _, earliest := tr.pickMyMemoryIdentity(cfg)
+	return "", myMemoryAllExhaustedError(cfg, earliest.Sub(tr.now()))
+}
+
+func (tr *translator) callMyMemory(ctx context.Context, email, text string) (string, error) {
+	reqCtx, cancel := context.WithTimeout(ctx, myMemoryTimeout)
+	defer cancel()
+
+	q := url.Values{}
+	q.Set("q", text)
+	q.Set("langpair", myMemoryLangPair)
+	if email != "" {
+		q.Set("de", email)
+	}
+	endpoint := tr.mmURL
+	if strings.Contains(endpoint, "?") {
+		endpoint += "&" + q.Encode()
+	} else {
+		endpoint += "?" + q.Encode()
+	}
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; rcweb/1.0)")
+
+	resp, err := tr.httpClient.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("连接 MyMemory 失败：%w", err)
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	if err != nil {
+		return "", fmt.Errorf("读取 MyMemory 响应失败：%w", err)
+	}
+
+	var parsed struct {
+		ResponseData struct {
+			TranslatedText string `json:"translatedText"`
+		} `json:"responseData"`
+		// 实测成功时是数字 200，出错时是字符串 "403"，两种都要接住
+		ResponseStatus  json.RawMessage `json:"responseStatus"`
+		ResponseDetails string          `json:"responseDetails"`
+		QuotaFinished   *bool           `json:"quotaFinished"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		if resp.StatusCode == http.StatusTooManyRequests {
+			return "", &errMyMemoryQuota{}
+		}
+		return "", fmt.Errorf("MyMemory 返回 %d：%s", resp.StatusCode, oneLine(string(raw), 160))
+	}
+	status, _ := strconv.Atoi(strings.Trim(strings.TrimSpace(string(parsed.ResponseStatus)), `"`))
+	translated := parsed.ResponseData.TranslatedText
+	detail := strings.TrimSpace(parsed.ResponseDetails)
+	if detail == "" {
+		detail = translated
+	}
+	quotaHit := status == http.StatusTooManyRequests || resp.StatusCode == http.StatusTooManyRequests ||
+		(parsed.QuotaFinished != nil && *parsed.QuotaFinished) ||
+		strings.HasPrefix(strings.ToUpper(strings.TrimSpace(translated)), "MYMEMORY WARNING")
+	if quotaHit {
+		return "", &errMyMemoryQuota{retryAfter: parseMyMemoryRetry(detail)}
+	}
+	if status != http.StatusOK {
+		if strings.Contains(strings.ToUpper(detail), "INVALID EMAIL") {
+			return "", fmt.Errorf("MyMemory 不认邮箱 %q（INVALID EMAIL PROVIDED），请换一个有效邮箱", email)
+		}
+		return "", fmt.Errorf("MyMemory 返回 %d：%s", status, oneLine(detail, 160))
+	}
+	// 个别结果会带 HTML 实体（&#39; 等）；原文本身含 & 时不动，免得误伤
+	if !strings.Contains(text, "&") {
+		translated = html.UnescapeString(translated)
+	}
+	return translated, nil
+}
+
+// parseMyMemoryRetry 从 "NEXT AVAILABLE IN  10 HOURS 22 MINUTES 33 SECONDS" 里取出等待时间
+func parseMyMemoryRetry(detail string) time.Duration {
+	m := myMemoryRetryRe.FindStringSubmatch(detail)
+	if m == nil {
+		return 0
+	}
+	h, _ := strconv.Atoi(m[1])
+	mi, _ := strconv.Atoi(m[2])
+	sec, _ := strconv.Atoi(m[3])
+	return time.Duration(h)*time.Hour + time.Duration(mi)*time.Minute + time.Duration(sec)*time.Second
+}
+
+func myMemoryAllExhaustedError(cfg TranslateConfig, wait time.Duration) error {
+	when := "稍后恢复"
+	if wait > 0 {
+		h, m := int(wait/time.Hour), int(wait%time.Hour/time.Minute)
+		when = fmt.Sprintf("约 %d 小时 %d 分钟后恢复", h, m)
+	}
+	n := len(normMyMemoryEmails(cfg.MyMemoryEmails))
+	if n == 0 {
+		return fmt.Errorf("MyMemory 今天的匿名额度（5000 字符）用完了，%s；在设置里填邮箱可提升到每天 5 万字符", when)
+	}
+	return fmt.Errorf("MyMemory 的 %d 个邮箱和匿名额度今天都用完了，%s；可先切换 Google / 微软翻译", n, when)
+}
+
+// ---- 引擎 4：火山翻译（Volcengine TranslateText 2020-06-01，HMAC-SHA256 V4 签名） ----
 
 func (tr *translator) translateVolc(ctx context.Context, cfg TranslateConfig, text string) (string, error) {
 	return translateProtectedMarkdown(ctx, text, volcBatchMaxItems, volcBatchMaxBytes, func(c context.Context, parts []string) ([]string, error) {
@@ -1269,7 +1608,7 @@ func (tr *translator) callVolc(ctx context.Context, cfg TranslateConfig, parts [
 	return out, nil
 }
 
-// ---- 引擎 4：OpenAI 兼容 API ----
+// ---- 引擎 5：OpenAI 兼容 API ----
 
 const openAITranslateSystemPrompt = `你是专业的技术文档与软件工程翻译助手。将用户提供的英文内容准确、自然、简洁地翻译为简体中文。
 严格遵守以下规则：

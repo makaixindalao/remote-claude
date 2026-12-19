@@ -571,3 +571,183 @@ func TestTranslateMicrosoft(t *testing.T) {
 		t.Fatalf("microsoft key should be cleared: %+v", view2)
 	}
 }
+
+func TestTranslateMyMemory(t *testing.T) {
+	var calls atomic.Int32
+	var mu sync.Mutex
+	var gotEmails []string
+	exhausted := map[string]bool{} // 上游视角里今天用完的身份（"" = 匿名）
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		q := r.URL.Query()
+		if q.Get("langpair") != "en|zh-CN" {
+			t.Errorf("unexpected langpair: %q", q.Get("langpair"))
+		}
+		text := q.Get("q")
+		if len(text) > 500 {
+			t.Errorf("query too long for MyMemory: %d bytes", len(text))
+		}
+		if strings.Contains(text, "\n") {
+			t.Errorf("MyMemory should get one line per request, got %q", text)
+		}
+		de := q.Get("de")
+		mu.Lock()
+		gotEmails = append(gotEmails, de)
+		out := exhausted[de]
+		mu.Unlock()
+		if out {
+			// 实测额度用完时 responseStatus 是字符串，译文字段塞的是警告
+			warn := "MYMEMORY WARNING: YOU USED ALL AVAILABLE FREE TRANSLATIONS FOR TODAY. NEXT AVAILABLE IN  10 HOURS 22 MINUTES 33 SECONDS"
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"responseData":    map[string]any{"translatedText": warn},
+				"quotaFinished":   true,
+				"responseStatus":  "429",
+				"responseDetails": warn,
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"responseData":   map[string]any{"translatedText": "译:" + text, "match": 0.85},
+			"quotaFinished":  false,
+			"responseStatus": 200,
+		})
+	}))
+	defer upstream.Close()
+
+	now := time.Date(2026, 12, 19, 8, 0, 0, 0, time.UTC)
+	s := newTestTranslateServer(t)
+	s.translator.mmURL = upstream.URL + "/get"
+	s.translator.now = func() time.Time { return now }
+
+	save := func(body string) (int, translateConfigView) {
+		w := httptest.NewRecorder()
+		s.handleTranslateConfigSave(w, httptest.NewRequest(http.MethodPost, "/api/translate/config", strings.NewReader(body)))
+		var v translateConfigView
+		_ = json.Unmarshal(w.Body.Bytes(), &v)
+		return w.Code, v
+	}
+	getView := func() translateConfigView {
+		w := httptest.NewRecorder()
+		s.handleTranslateConfig(w, httptest.NewRequest(http.MethodGet, "/api/translate/config", nil))
+		var v translateConfigView
+		must(t, json.Unmarshal(w.Body.Bytes(), &v))
+		return v
+	}
+	translate := func(text string) *httptest.ResponseRecorder {
+		b, _ := json.Marshal(map[string]string{"text": text})
+		w := httptest.NewRecorder()
+		s.handleTranslate(w, httptest.NewRequest(http.MethodPost, "/api/translate", strings.NewReader(string(b))))
+		return w
+	}
+	takeEmails := func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		out := gotEmails
+		gotEmails = nil
+		return out
+	}
+	setExhausted := func(ids ...string) {
+		mu.Lock()
+		defer mu.Unlock()
+		clear(exhausted)
+		for _, id := range ids {
+			exhausted[id] = true
+		}
+	}
+
+	// 1. 不填邮箱直接切换生效（匿名额度），多行 + 超长段落按行、按 480 字节切开逐个请求
+	if code, v := save(`{"provider":"mymemory"}`); code != http.StatusOK || v.Provider != "mymemory" || len(v.MyMemoryEmails) != 0 {
+		t.Fatalf("switch to mymemory failed: %d %+v", code, v)
+	}
+	long := strings.Repeat("The quick brown fox jumps over the lazy dog. ", 25) // ~1100 字节
+	w := translate("## Plan\n\n- Inspect `main.go` first.\n\n" + long)
+	if w.Code != http.StatusOK {
+		t.Fatalf("mymemory translate failed: %d %s", w.Code, w.Body.String())
+	}
+	var res struct {
+		Translated string `json:"translated"`
+		Provider   string `json:"provider"`
+	}
+	must(t, json.Unmarshal(w.Body.Bytes(), &res))
+	if res.Provider != "mymemory" || !strings.HasPrefix(res.Translated, "## 译:Plan\n\n- 译:Inspect `main.go` first.\n\n译:The quick") {
+		t.Fatalf("unexpected mymemory output: %+v", res)
+	}
+	if n := calls.Load(); n < 5 {
+		t.Fatalf("expected long paragraph to be split into several requests, got %d calls", n)
+	}
+	for _, e := range takeEmails() {
+		if e != "" {
+			t.Fatalf("anonymous mode should not send de=, got %q", e)
+		}
+	}
+
+	// 2. 邮箱校验：任何一个格式不对都拒绝
+	if code, _ := save(`{"myMemoryEmails":["ok@example.com","not-an-email"]}`); code != http.StatusBadRequest {
+		t.Fatalf("invalid email should be rejected, got %d", code)
+	}
+
+	// 3. 多个邮箱：逗号 / 换行都能分，忽略大小写去重；试译报告理论每日额度
+	code, v := save(`{"myMemoryEmails":["a@example.com, b@example.com\nA@example.com"]}`)
+	if code != http.StatusOK || strings.Join(v.MyMemoryEmails, ",") != "a@example.com,b@example.com" {
+		t.Fatalf("save emails failed: %d %+v", code, v)
+	}
+	wt := httptest.NewRecorder()
+	s.handleTranslateTest(wt, httptest.NewRequest(http.MethodPost, "/api/translate/test", strings.NewReader(`{}`)))
+	if wt.Code != http.StatusOK || !strings.Contains(wt.Body.String(), `"dailyQuota":100000`) || !strings.Contains(wt.Body.String(), "`server/chat.go`") {
+		t.Fatalf("mymemory test endpoint failed: %d %s", wt.Code, wt.Body.String())
+	}
+	for _, e := range takeEmails() {
+		if e != "a@example.com" {
+			t.Fatalf("should use the first email while it has quota, got %q", e)
+		}
+	}
+
+	// 4. 第一个用完：同一段自动换第二个重试，并记下冷却时间，之后直接用第二个
+	setExhausted("a@example.com")
+	if w := translate("First rotation sentence."); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "译:First rotation sentence.") {
+		t.Fatalf("failover to second email failed: %d %s", w.Code, w.Body.String())
+	}
+	if got := strings.Join(takeEmails(), ","); got != "a@example.com,b@example.com" {
+		t.Fatalf("unexpected failover order: %s", got)
+	}
+	if w := translate("Second rotation sentence."); w.Code != http.StatusOK {
+		t.Fatalf("translate after failover failed: %d %s", w.Code, w.Body.String())
+	}
+	if got := strings.Join(takeEmails(), ","); got != "b@example.com" {
+		t.Fatalf("cooling email should be skipped, got %s", got)
+	}
+	cool := getView().MyMemoryExhausted
+	wantUntil := now.Add(10*time.Hour + 22*time.Minute + 33*time.Second)
+	if len(cool) != 1 || cool[0].Email != "a@example.com" || !cool[0].Until.Equal(wantUntil) {
+		t.Fatalf("unexpected cooldown view: %+v", cool)
+	}
+
+	// 5. 全部用完（含匿名）：报中文错误，不把警告当译文缓存
+	setExhausted("a@example.com", "b@example.com", "")
+	wq := translate("Quota exhausted sentence.")
+	if wq.Code != http.StatusBadGateway || !strings.Contains(wq.Body.String(), "2 个邮箱和匿名额度今天都用完了") || !strings.Contains(wq.Body.String(), "10 小时 22 分钟") {
+		t.Fatalf("unexpected quota error: %d %s", wq.Code, wq.Body.String())
+	}
+	takeEmails()
+	// 冷却期内不再打上游
+	if wq2 := translate("Quota exhausted sentence."); wq2.Code != http.StatusBadGateway {
+		t.Fatalf("expected quota error while cooling, got %d", wq2.Code)
+	}
+	if got := takeEmails(); len(got) != 0 {
+		t.Fatalf("should not hit upstream while every identity is cooling, got %v", got)
+	}
+
+	// 6. 过了恢复时间，从第一个邮箱重新开始
+	setExhausted()
+	now = now.Add(11 * time.Hour)
+	if wr := translate("Quota exhausted sentence."); wr.Code != http.StatusOK || !strings.Contains(wr.Body.String(), "译:Quota exhausted sentence.") {
+		t.Fatalf("should recover after cooldown: %d %s", wr.Code, wr.Body.String())
+	}
+	if got := strings.Join(takeEmails(), ","); got != "a@example.com" {
+		t.Fatalf("should restart from the first email, got %s", got)
+	}
+	if len(getView().MyMemoryExhausted) != 0 {
+		t.Fatal("cooldown list should be empty after recovery")
+	}
+}

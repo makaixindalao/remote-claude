@@ -4,6 +4,7 @@ import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Input } from '@/components/ui/input'
+import { Textarea } from '@/components/ui/textarea'
 import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group'
 import { Markdown } from '@/components/markdown'
 import { SettingsSection as Section } from '@/components/settings-section'
@@ -21,8 +22,28 @@ import {
 import { Field } from '@/views/settings-rc'
 
 // 设置页的「翻译」一页：勾选开启后，检测到英文思考过程或模型回复自动译为简体中文。
-// 支持免费 Google 翻译、微软翻译（免密 Edge / 官方 Azure）、火山翻译（AccessKey ID/Secret）与 OpenAI 兼容 API，
+// 支持免费 Google 翻译、微软翻译（免密 Edge / 官方 Azure）、MyMemory（每个邮箱每天 5 万字符，可填多个轮换）、火山翻译（AccessKey ID/Secret）与 OpenAI 兼容 API，
 // 存在主机上（见 ../../translate.go），所有机器共用。
+
+// 一行一个，也认逗号 / 分号 / 空格；忽略大小写去重，和服务端 normMyMemoryEmails 一致
+function parseEmails(text: string): string[] {
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const e of text.split(/[\s,;，；]+/)) {
+    if (!e || seen.has(e.toLowerCase())) continue
+    seen.add(e.toLowerCase())
+    out.push(e)
+  }
+  return out
+}
+
+function untilText(iso: string): string {
+  const ms = new Date(iso).getTime() - Date.now()
+  if (!(ms > 0)) return '即将恢复'
+  const h = Math.floor(ms / 3_600_000)
+  const m = Math.floor((ms % 3_600_000) / 60_000)
+  return h > 0 ? `约 ${h} 小时 ${m} 分钟后恢复` : `约 ${m} 分钟后恢复`
+}
 
 const PRESETS: { name: string; baseUrl: string; model: string }[] = [
   { name: 'OpenAI', baseUrl: 'https://api.openai.com/v1', model: 'gpt-4o-mini' },
@@ -51,6 +72,9 @@ export function TranslateSettings() {
   const [clearMsKey, setClearMsKey] = useState(false)
   const [msRegion, setMsRegion] = useState(cfg.microsoftRegion)
 
+  // MyMemory：每个邮箱每天 5 万字符，按顺序用，用完一个换下一个
+  const [mmEmails, setMmEmails] = useState(cfg.myMemoryEmails.join('\n'))
+
   const [busy, setBusy] = useState('') // save | test | toggle
   const [testRes, setTestRes] = useState<TranslateTestResult | null>(null)
 
@@ -67,6 +91,7 @@ export function TranslateSettings() {
       setMsKey('')
       setClearMsKey(false)
       setMsRegion(fresh.microsoftRegion)
+      setMmEmails(fresh.myMemoryEmails.join('\n'))
     })
   }, [])
 
@@ -88,6 +113,9 @@ export function TranslateSettings() {
     msRegion.trim() !== cfg.microsoftRegion ||
     msKey.trim() !== '' ||
     clearMsKey
+
+  const mmList = parseEmails(mmEmails)
+  const mmDirty = provider !== cfg.provider || mmList.join('\n') !== cfg.myMemoryEmails.join('\n')
 
   async function patchNow(patch: TranslateConfigPatch, okMsg?: string) {
     setBusy('toggle')
@@ -112,6 +140,14 @@ export function TranslateSettings() {
       await patchNow({ provider: 'microsoft' }, cfg.hasMicrosoftKey ? '已切换为微软翻译（Azure）' : '已切换为微软翻译（免费）')
       return
     }
+    if (next === 'mymemory') {
+      // 不填邮箱也能用（匿名额度），所以直接生效；表单里改了邮箱还没保存时等用户点保存
+      if (mmList.join('\n') === cfg.myMemoryEmails.join('\n')) {
+        const n = cfg.myMemoryEmails.length
+        await patchNow({ provider: 'mymemory' }, n ? `已切换为 MyMemory（${n} 个邮箱，每天约 ${n * 5} 万字符）` : '已切换为 MyMemory（匿名每天 5000 字符）')
+      }
+      return
+    }
     if (next === 'volc') {
       if (cfg.volcAccessKeyId && cfg.hasVolcSecret && volcAK.trim() === cfg.volcAccessKeyId && !volcSK.trim() && !clearVolcSK) {
         await patchNow({ provider: 'volc' }, '已切换为火山翻译')
@@ -134,6 +170,8 @@ export function TranslateSettings() {
           microsoftRegion: msRegion.trim(),
           ...(clearMsKey ? { clearMicrosoftKey: true } : msKey.trim() ? { microsoftApiKey: msKey.trim() } : {}),
         }
+      case 'mymemory':
+        return { provider: 'mymemory', myMemoryEmails: mmList }
       case 'volc':
         return {
           provider: 'volc',
@@ -165,6 +203,7 @@ export function TranslateSettings() {
       setMsKey('')
       setClearMsKey(false)
       setMsRegion(saved.microsoftRegion)
+      setMmEmails(saved.myMemoryEmails.join('\n'))
       toast.success('翻译引擎已保存')
     } catch (e) {
       toast.error(`没存上：${(e as Error).message}`)
@@ -245,11 +284,12 @@ export function TranslateSettings() {
         </RadioGroup>
       </Section>
 
-      <Section title="翻译引擎" desc="Google 与微软翻译均可免费开箱即用；也可配置火山翻译或 OpenAI 兼容 API 获得更稳定的吞吐与排版">
+      <Section title="翻译引擎" desc="Google、微软与 MyMemory 均可免费开箱即用；也可配置火山翻译或 OpenAI 兼容 API 获得更稳定的吞吐与排版">
         <div className="space-y-4">
           <RadioGroup value={provider} onValueChange={(v) => void onProviderChange(v as TranslateProvider)} className="grid-cols-1 sm:grid-cols-2">
             <Choice value="google" title="Google 翻译（免费）" hint="开箱即用，无需 API Key" />
             <Choice value="microsoft" title="微软翻译" hint="免密开箱即用，可选填 Azure API Key" />
+            <Choice value="mymemory" title="MyMemory 翻译（免费）" hint="填个邮箱每天 5 万字符，无需注册" />
             <Choice value="volc" title="火山翻译" hint="字节跳动机器翻译，填 AccessKey" />
             <Choice value="openai" title="OpenAI 兼容 API" hint="DeepSeek / GPT / Gemini / 本地 Ollama" />
           </RadioGroup>
@@ -295,6 +335,51 @@ export function TranslateSettings() {
                 <Button variant="outline" disabled={!!busy} onClick={() => void runTest()}>
                   {busy === 'test' && <Loader2Icon className="animate-spin" />} 试一下微软翻译
                 </Button>
+              </div>
+            </div>
+          )}
+
+          {provider === 'mymemory' && (
+            <div className="space-y-3">
+              <div className="divide-y rounded-xl border">
+                <Field
+                  label="邮箱"
+                  hint="可选，一行一个。留空按匿名算，每天 5000 字符；每个有效邮箱（随请求作为 de 参数发给 MyMemory，无需注册）每天 5 万字符。按填写顺序使用，用完一个自动换下一个，全部用完再退回匿名额度。按英文原文字符数计，缓存命中不计"
+                >
+                  <div className="space-y-2">
+                    <Textarea
+                      value={mmEmails}
+                      placeholder={'name@example.com\nname+2@example.com'}
+                      autoComplete="off"
+                      spellCheck={false}
+                      onChange={(e) => setMmEmails(e.target.value)}
+                    />
+                    {cfg.provider === 'mymemory' && cfg.myMemoryExhausted.length > 0 && (
+                      <ul className="space-y-0.5 text-xs text-muted-foreground">
+                        {cfg.myMemoryExhausted.map((x) => (
+                          <li key={x.email || 'anon'}>
+                            今日已用完：{x.email || '匿名额度'}（{untilText(x.until)}）
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                </Field>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <Button disabled={!mmDirty || !!busy} onClick={() => void saveCurrentProvider()}>
+                  {busy === 'save' && <Loader2Icon className="animate-spin" />} 保存
+                </Button>
+                <Button variant="outline" disabled={!!busy} onClick={() => void runTest()}>
+                  {busy === 'test' && <Loader2Icon className="animate-spin" />} 试一下 MyMemory
+                </Button>
+                <span className="text-xs text-muted-foreground">
+                  {cfg.provider === 'mymemory' && !mmDirty
+                    ? cfg.myMemoryEmails.length
+                      ? `${cfg.myMemoryEmails.length} 个邮箱，理论每天约 ${cfg.myMemoryEmails.length * 5} 万字符`
+                      : '当前额度：匿名每天 5000 字符'
+                    : '改完邮箱点「保存」生效'}
+                </span>
               </div>
             </div>
           )}
@@ -406,7 +491,8 @@ export function TranslateSettings() {
               <div className="flex items-center gap-1.5 font-medium text-foreground">
                 <LanguagesIcon className="size-3.5 text-primary" />
                 <span>
-                  测试通过 · {providerLabel({ provider: testRes.provider, model: testRes.model ?? '', hasMicrosoftKey: !!testRes.azure })} · {testRes.durationMs}ms
+                  测试通过 · {providerLabel({ provider: testRes.provider, model: testRes.model ?? '', hasMicrosoftKey: !!testRes.azure })}
+                  {testRes.dailyQuota ? ` · 每天 ${testRes.dailyQuota.toLocaleString()} 字符` : ''} · {testRes.durationMs}ms
                 </span>
               </div>
               <div className="text-muted-foreground">原文：{testRes.sample}</div>

@@ -10,7 +10,7 @@ export { shouldTranslateToChinese }
 //   - shouldTranslateToChinese：剥离代码块、行内代码、链接与路径后再判断英文占比，避免把含代码的中文回复误判成英文
 //   - LRU 缓存 + 并发队列（最多 3 路，最新入队优先，确保对话底部最新消息先译出来）
 
-export type TranslateProvider = 'google' | 'microsoft' | 'volc' | 'openai'
+export type TranslateProvider = 'google' | 'microsoft' | 'mymemory' | 'volc' | 'openai'
 export type TranslateDisplay = 'replace' | 'bilingual'
 
 export type TranslateConfig = {
@@ -29,6 +29,9 @@ export type TranslateConfig = {
   hasMicrosoftKey: boolean
   microsoftKeyHint?: string
   microsoftRegion: string
+  myMemoryEmails: string[]
+  // 今天额度已用完、在冷却的身份（email 为空 = 匿名），until 是 ISO 时间
+  myMemoryExhausted: { email: string; until: string }[]
 }
 
 export type TranslateConfigPatch = {
@@ -47,6 +50,7 @@ export type TranslateConfigPatch = {
   microsoftApiKey?: string
   clearMicrosoftKey?: boolean
   microsoftRegion?: string
+  myMemoryEmails?: string[]
 }
 
 export type TranslateTestResult = {
@@ -56,11 +60,12 @@ export type TranslateTestResult = {
   provider: TranslateProvider
   model?: string
   azure?: boolean
+  dailyQuota?: number
   durationMs: number
 }
 
 function normProvider(p?: string): TranslateProvider {
-  if (p === 'microsoft' || p === 'volc' || p === 'openai') return p
+  if (p === 'microsoft' || p === 'mymemory' || p === 'volc' || p === 'openai') return p
   return 'google'
 }
 
@@ -81,6 +86,8 @@ function normalizeConfig(raw?: Partial<TranslateConfig> | null): TranslateConfig
     hasMicrosoftKey: !!raw?.hasMicrosoftKey,
     microsoftKeyHint: raw?.microsoftKeyHint,
     microsoftRegion: raw?.microsoftRegion ?? '',
+    myMemoryEmails: Array.isArray(raw?.myMemoryEmails) ? raw.myMemoryEmails : [],
+    myMemoryExhausted: Array.isArray(raw?.myMemoryExhausted) ? raw.myMemoryExhausted : [],
   }
 }
 
@@ -153,6 +160,8 @@ export function providerLabel(cfg: Pick<TranslateConfig, 'provider' | 'model'> &
   switch (cfg.provider) {
     case 'microsoft':
       return cfg.hasMicrosoftKey ? '微软翻译（Azure）' : '微软翻译'
+    case 'mymemory':
+      return 'MyMemory 翻译'
     case 'volc':
       return '火山翻译'
     case 'openai':
@@ -381,6 +390,7 @@ export function useTranslation(text: string, kind: 'thinking' | 'reply', active:
     cfg.volcSecretHint,
     cfg.hasMicrosoftKey,
     cfg.microsoftKeyHint,
+    cfg.myMemoryEmails.join('\n'),
   ])
 
   if (!shouldTranslate) {
