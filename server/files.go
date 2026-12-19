@@ -13,12 +13,13 @@ import (
 // GET /api/file?path=&cwd=&project=  —— 页面上点文件名，在右侧打开看（只读）。
 //
 // 相对路径依次按 cwd（对话的工作目录）、项目目录、RCWEB_ROOT 去找，第一个存在的算数。
-// 只给看 RCWEB_ROOT 下的文件：解开符号链接后再判断，防止借链接跳出去。
+// 绝对路径、~/ 开头的不限在 RCWEB_ROOT 下：Claude 常提到根目录外的文件（~/.claude/plans 里的计划、
+// 记忆、/tmp 里的草稿、上传的附件），而登录后网页终端本来就能读这台机器上的任何文件，拦着它们挡不住什么。
 
 const maxFileBytes = 1 << 20
 
 // resolveFile 把页面给的 path 找到磁盘上的文件：解开符号链接后的真实路径，外加（同样解开了的）根目录。
-// 找不到 / 不让看时 code 是该回的状态码
+// 找不到时 code 是该回的状态码
 func (s *Server) resolveFile(q url.Values) (real, root string, code int, msg string) {
 	p := strings.TrimSpace(q.Get("path"))
 	if p == "" {
@@ -45,24 +46,34 @@ func (s *Server) resolveFile(q url.Values) (real, root string, code int, msg str
 	if err != nil {
 		root = s.cfg.Root
 	}
-	forbidden := false
 	for _, c := range cands {
 		rp, err := filepath.EvalSymlinks(c)
 		if err != nil {
-			continue
-		}
-		if !within(root, rp) {
-			forbidden = true
 			continue
 		}
 		if fi, err := os.Stat(rp); err == nil && !fi.IsDir() {
 			return rp, root, 0, ""
 		}
 	}
-	if forbidden {
-		return "", root, http.StatusForbidden, "只能看项目根目录（" + s.cfg.Root + "）下的文件"
-	}
 	return "", root, http.StatusNotFound, "找不到文件: " + q.Get("path")
+}
+
+// displayPath：面包屑上显示的路径。根目录下的写相对根目录的，家目录下的写成 ~/…，别的照写绝对路径
+func displayPath(root, real string) string {
+	if within(root, real) {
+		rel, _ := filepath.Rel(root, real)
+		return rel
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		if h, err := filepath.EvalSymlinks(home); err == nil {
+			home = h
+		}
+		if within(home, real) {
+			rel, _ := filepath.Rel(home, real)
+			return "~/" + filepath.ToSlash(rel)
+		}
+	}
+	return filepath.ToSlash(real)
 }
 
 // within：p 是 dir 自己或者在它下面。两边都得是解开符号链接后的路径
@@ -92,9 +103,8 @@ func (s *Server) handleFile(w http.ResponseWriter, r *http.Request) {
 	}
 	// 前 8KB 里有 NUL 就当二进制，不往页面上发内容
 	binary := bytes.IndexByte(data[:min(len(data), 8192)], 0) >= 0
-	rel, _ := filepath.Rel(root, real)
 	resp := map[string]any{
-		"path": real, "rel": rel, "size": fi.Size(),
+		"path": real, "rel": displayPath(root, real), "size": fi.Size(),
 		"truncated": fi.Size() > maxFileBytes, "binary": binary, "content": "",
 	}
 	if !binary {

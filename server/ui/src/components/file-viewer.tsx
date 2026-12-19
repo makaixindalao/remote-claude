@@ -12,7 +12,7 @@ import { hostPath } from '@/lib/host'
 import { cn } from '@/lib/utils'
 
 // 右侧的文件查看：面包屑路径、行号、语法高亮，带 :行号 的跳过去并高亮那一行。
-// 内容来自服务端 /api/file（只读，限制在 RCWEB_ROOT 下）。
+// 内容来自服务端 /api/file（只读；相对路径按 cwd / 项目 / RCWEB_ROOT 找，绝对路径不限目录）。
 //
 // Markdown 和 HTML 默认看渲染出来的样子（components/doc-view.tsx），右上角切回带行号的原文；
 // 点的是「README.md:42」这种带行号的，说明要看的是那一行，直接给原文

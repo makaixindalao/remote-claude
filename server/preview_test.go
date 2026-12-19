@@ -129,7 +129,7 @@ func TestPreview(t *testing.T) {
 		t.Errorf("令牌管的目录: %q %v", dir, ok)
 	}
 
-	// /api/raw：登录后取文件本身；直接打开也不跑脚本；只给根目录下的
+	// /api/raw：登录后取文件本身；直接打开也不跑脚本
 	if resp, _ := get("/api/raw?path=app/logo.png", false); resp.StatusCode != http.StatusUnauthorized {
 		t.Errorf("没登录取文件: %d", resp.StatusCode)
 	}
@@ -142,12 +142,41 @@ func TestPreview(t *testing.T) {
 	if len(csp) != 1 || !strings.HasSuffix(csp[0], "sandbox") || strings.Contains(csp[0], "allow-scripts") || strings.Contains(body, "localStorage") {
 		t.Errorf("/api/raw 的 HTML 不该能跑脚本、也不用塞东西: %q", csp)
 	}
-	if resp, _ := get("/api/raw?path="+outside, true); resp.StatusCode != http.StatusForbidden {
-		t.Errorf("根目录外的文件: %d", resp.StatusCode)
+	// 根目录外的文件（~/.claude/plans、/tmp 里的）：绝对路径照样能看，面包屑写绝对路径而不是一串 ../
+	if resp, body := get("/api/raw?path="+outside, true); resp.StatusCode != 200 || body != "no" {
+		t.Errorf("根目录外的文件: %d %q", resp.StatusCode, body)
+	}
+	outsideReal, _ := filepath.EvalSymlinks(outside)
+	resp, body = get("/api/file?path="+outside, true)
+	var fd struct{ Path, Rel, Content string }
+	must(t, json.Unmarshal([]byte(body), &fd))
+	if resp.StatusCode != 200 || fd.Content != "no" || fd.Path != outsideReal || strings.Contains(fd.Rel, "..") {
+		t.Errorf("/api/file 根目录外: %d %+v", resp.StatusCode, fd)
+	}
+	if resp, _ := get("/api/file?path="+filepath.Join(root, "nope.txt"), true); resp.StatusCode != http.StatusNotFound {
+		t.Errorf("不存在的文件: %d", resp.StatusCode)
 	}
 	// 看文件内容的老接口照旧
-	if resp, body := get("/api/file?path=app/site/app.js", true); resp.StatusCode != 200 || !strings.Contains(body, `"content":"console.log(1)"`) {
+	if resp, body := get("/api/file?path=app/site/app.js", true); resp.StatusCode != 200 || !strings.Contains(body, `"content":"console.log(1)"`) ||
+		!strings.Contains(body, `"rel":"app/site/app.js"`) {
 		t.Errorf("/api/file: %d %s", resp.StatusCode, body)
+	}
+}
+
+func TestDisplayPath(t *testing.T) {
+	home, _ := os.UserHomeDir()
+	if h, err := filepath.EvalSymlinks(home); err == nil {
+		home = h
+	}
+	root := filepath.Join(home, "workspace")
+	for real, want := range map[string]string{
+		filepath.Join(root, "a", "b.go"):                "a/b.go",
+		filepath.Join(home, ".claude", "plans", "x.md"): "~/.claude/plans/x.md",
+		"/etc/hosts": "/etc/hosts",
+	} {
+		if got := displayPath(root, real); got != want {
+			t.Errorf("displayPath(%q) = %q, want %q", real, got, want)
+		}
 	}
 }
 
