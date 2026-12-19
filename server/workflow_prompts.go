@@ -167,6 +167,7 @@ func buildArchitectPlanPrompt(task *WorkflowTask, specText, nonce string) string
    - hintPaths（参考可能涉及的文件/目录路径，仅作参考与并发错峰提示，不是硬性目录锁）
    - dependsOn（前置依赖的其他 unit id，无依赖给 []，禁止成环）
    - suggestedTests（建议该单元执行的测试命令，cwd 为相对仓库根路径，argv 为命令数组）
+4. 调研耗时较长时，每完成一个检查阶段请用 1 句简短中文同步当前发现与下一步（方便用户在界面实时看到进展），避免长时间静默连续调用大量工具；完成关键核对后尽快收束并输出 <wf-plan>，不要无限发散通读无关文件。
 
 请务必在回复最后输出一段严格符合 JSON 格式的规划块，使用 <wf-plan> 和 </wf-plan> 包裹（不要在标签内放注释或 markdown 围栏），nonce 必须原样填 "%s"：
 <wf-plan>

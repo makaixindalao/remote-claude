@@ -49,6 +49,7 @@ func (h *wfWSHub) broadcast(ev WorkflowEvent) {
 		return
 	}
 	var rawOverview []byte
+	summaryOnly := false
 	switch ev.Kind {
 	case "task.deleted":
 		rawOverview = rawFull
@@ -58,6 +59,9 @@ func (h *wfWSHub) broadcast(ev WorkflowEvent) {
 				ov := ev
 				ov.Payload = map[string]any{"summary": sum}
 				rawOverview, _ = json.Marshal(ov)
+				if _, hasTask := m["task"]; !hasTask {
+					summaryOnly = true
+				}
 			}
 		}
 	}
@@ -71,7 +75,7 @@ func (h *wfWSHub) broadcast(ev WorkflowEvent) {
 			}
 			payload = rawOverview
 		} else {
-			if c.taskID != ev.TaskID {
+			if c.taskID != ev.TaskID || summaryOnly {
 				continue
 			}
 			payload = rawFull
@@ -222,12 +226,13 @@ func (s *Server) handleWorkflowMessage(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Channel string `json:"channel"`
 		Text    string `json:"text"`
+		Mode    string `json:"mode"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&body); err != nil {
 		writeErr(w, http.StatusBadRequest, "请求格式不对")
 		return
 	}
-	task, err := s.workflows.sendChannelMessage(id, body.Channel, body.Text)
+	task, err := s.workflows.sendChannelMessageWithMode(id, body.Channel, body.Text, body.Mode)
 	if err != nil {
 		code := http.StatusBadRequest
 		if errors.Is(err, os.ErrNotExist) {

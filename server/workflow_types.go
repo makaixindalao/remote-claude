@@ -459,9 +459,11 @@ type WorkflowTask struct {
 	Units       []*WorkflowUnit          `json:"units"`
 	Runs        []*WorkflowRun           `json:"runs"`
 	Artifacts   []*WorkflowArtifact      `json:"artifacts"`
-	Messages        map[string][]WorkflowMsg `json:"messages"`                  // key = channel ("pm" | "architect" | unitID)
-	ChannelActivity map[string]string        `json:"channelActivity,omitempty"` // key = channel；仅该频道正在执行 turn 时存在
-	Permissions     []*WorkflowPermissionReq `json:"permissions,omitempty"`     // 待处理的结构化权限审批请求
+	Messages         map[string][]WorkflowMsg      `json:"messages"`                   // key = channel ("pm" | "architect" | unitID)
+	ChannelActivity  map[string]string             `json:"channelActivity,omitempty"`  // key = channel；仅该频道正在执行 turn 时存在
+	ChannelStartedAt map[string]int64              `json:"channelStartedAt,omitempty"` // key = channel；该频道当前活跃 turn 的开始时间(ms)
+	ChannelSubagents map[string][]WorkflowSubagent `json:"channelSubagents,omitempty"` // key = channel ("pm" | "architect")；非单元角色派生的原生子代理
+	Permissions      []*WorkflowPermissionReq      `json:"permissions,omitempty"`      // 待处理的结构化权限审批请求
 
 	CreatedAt int64 `json:"createdAt"`
 	UpdatedAt int64 `json:"updatedAt"`
@@ -706,6 +708,13 @@ type WorkflowTaskSummary struct {
 	TotalUnits         int                  `json:"totalUnits"`
 	FeatureCount       int                  `json:"featureCount"`
 	PendingPermissions int                  `json:"pendingPermissions"`
+	ActiveChannel      string               `json:"activeChannel,omitempty"`
+	LiveActivity       string               `json:"liveActivity,omitempty"`
+	LiveNote           string               `json:"liveNote,omitempty"`
+	ActiveStartedAt    int64                `json:"activeStartedAt,omitempty"`
+	LastActivityAt     int64                `json:"lastActivityAt,omitempty"`
+	ActiveToolCount    int                  `json:"activeToolCount,omitempty"`
+	ActiveSubagents    int                  `json:"activeSubagents,omitempty"`
 	Features           []*WorkflowFeature   `json:"features,omitempty"`
 	Units              []WorkflowUnitDigest `json:"units,omitempty"`
 	CreatedAt          int64                `json:"createdAt"`
@@ -834,7 +843,210 @@ func (t *WorkflowTask) summary() WorkflowTaskSummary {
 			}
 		}
 	}
+	t.fillSummaryLive(&s)
 	return s
+}
+
+func (t *WorkflowTask) fillSummaryLive(s *WorkflowTaskSummary) {
+	if t.ArchivedAt > 0 || t.Status == wfTaskCompleted || t.Status == wfTaskCancelled || t.Status == wfTaskFailed {
+		return
+	}
+	activeCh := ""
+	switch t.Status {
+	case wfTaskPlanning, wfTaskIntegrating, wfTaskFinalReview, wfTaskAwaitingPlanApproval, wfTaskAwaitingMerge:
+		activeCh = "architect"
+	case wfTaskIntake, wfTaskAwaitingConfirm:
+		activeCh = "pm"
+	}
+	if activeCh == "" {
+		if t.ChannelActivity["architect"] != "" {
+			activeCh = "architect"
+		} else if t.ChannelActivity["pm"] != "" {
+			activeCh = "pm"
+		} else {
+			var best *WorkflowUnit
+			for _, u := range t.Units {
+				if t.ChannelActivity[u.ID] != "" || isWorkflowUnitActive(u.Status) {
+					if best == nil || u.UpdatedAt > best.UpdatedAt {
+						best = u
+					}
+				}
+			}
+			if best != nil {
+				activeCh = best.ID
+			}
+		}
+	}
+	if activeCh == "" {
+		return
+	}
+	s.ActiveChannel = activeCh
+	if act := strings.TrimSpace(t.ChannelActivity[activeCh]); act != "" {
+		s.LiveActivity = act
+	} else if u := t.findUnit(activeCh); u != nil && strings.TrimSpace(u.Activity) != "" {
+		s.LiveActivity = strings.TrimSpace(u.Activity)
+	}
+	if s.LiveActivity != "" || t.Status == wfTaskIntake || t.Status == wfTaskPlanning || t.Status == wfTaskIntegrating || t.Status == wfTaskFinalReview {
+		s.ActiveStartedAt = t.channelActiveStartedAt(activeCh)
+	}
+	if msgs := t.Messages[activeCh]; len(msgs) > 0 {
+		for _, m := range msgs {
+			if m.Role == "tool" {
+				s.ActiveToolCount++
+			}
+		}
+		if lastAt := msgs[len(msgs)-1].At; lastAt > 0 {
+			s.LastActivityAt = lastAt
+		}
+		s.LiveNote = extractLiveNote(msgs)
+	}
+	if t.UpdatedAt > s.LastActivityAt {
+		s.LastActivityAt = t.UpdatedAt
+	}
+	var subs []WorkflowSubagent
+	if u := t.findUnit(activeCh); u != nil {
+		subs = u.NativeSubagents
+	} else {
+		subs = t.ChannelSubagents[activeCh]
+	}
+	for _, sa := range subs {
+		if sa.Status == "running" {
+			s.ActiveSubagents++
+		}
+	}
+}
+
+func isWorkflowUnitActive(status string) bool {
+	switch status {
+	case wfUnitPreparing, wfUnitCoding, wfUnitTesting, wfUnitReviewing, wfUnitAggregating, wfUnitMerging:
+		return true
+	}
+	return false
+}
+
+func canReplanTask(t *WorkflowTask) bool {
+	if t == nil || t.ArchivedAt > 0 || strings.TrimSpace(t.IntegrationBranch) != "" {
+		return false
+	}
+	switch t.Status {
+	case wfTaskPlanning, wfTaskAwaitingPlanApproval:
+		return true
+	case wfTaskPaused:
+		switch t.PausedFromStatus {
+		case wfTaskPlanning, wfTaskAwaitingPlanApproval:
+			return true
+		case "":
+			return t.PMStep == wfPMDone || strings.TrimSpace(t.SpecArtifactID) != ""
+		}
+	}
+	return false
+}
+
+func (t *WorkflowTask) channelActiveStartedAt(ch string) int64 {
+	if t.ChannelStartedAt != nil && t.ChannelStartedAt[ch] > 0 {
+		return t.ChannelStartedAt[ch]
+	}
+	runActive := func(r *WorkflowRun) bool {
+		return r != nil && r.StartedAt > 0 && (r.State == wfRunRunning || r.State == wfRunLaunching)
+	}
+	if ch == "pm" {
+		if r := t.findRun(t.PMRunID); runActive(r) {
+			return r.StartedAt
+		}
+		for i := len(t.Runs) - 1; i >= 0; i-- {
+			r := t.Runs[i]
+			if r.Role == wfRolePM && runActive(r) {
+				return r.StartedAt
+			}
+		}
+	} else if ch == "architect" {
+		if r := t.findRun(t.ArchitectRunID); runActive(r) {
+			return r.StartedAt
+		}
+		for i := len(t.Runs) - 1; i >= 0; i-- {
+			r := t.Runs[i]
+			if r.Role == wfRoleArchitect && runActive(r) {
+				return r.StartedAt
+			}
+		}
+	} else if u := t.findUnit(ch); u != nil {
+		if r := t.findRun(u.ActiveRunID); runActive(r) {
+			return r.StartedAt
+		}
+		for i := len(t.Runs) - 1; i >= 0; i-- {
+			r := t.Runs[i]
+			if r.UnitID == ch && runActive(r) {
+				return r.StartedAt
+			}
+		}
+		if u.StartedAt > 0 {
+			return u.StartedAt
+		}
+	}
+	return 0
+}
+
+func extractLiveNote(msgs []WorkflowMsg) string {
+	for i := len(msgs) - 1; i >= 0; i-- {
+		m := msgs[i]
+		if m.Role != "assistant" {
+			continue
+		}
+		txt := strings.TrimSpace(m.Text)
+		if txt == "" {
+			continue
+		}
+		if idx := strings.Index(txt, "<wf-plan>"); idx >= 0 {
+			txt = strings.TrimSpace(txt[:idx])
+		}
+		if txt == "" {
+			continue
+		}
+		inFence := false
+		for _, line := range strings.Split(txt, "\n") {
+			l := strings.TrimSpace(line)
+			if strings.HasPrefix(l, "```") {
+				inFence = !inFence
+				continue
+			}
+			if inFence || l == "" || l == "---" || l == "***" {
+				continue
+			}
+			l = strings.TrimLeft(l, "#>-* ")
+			l = strings.TrimSpace(l)
+			if l != "" {
+				return oneLine(l, 120)
+			}
+		}
+	}
+	return ""
+}
+
+// extractLatestPMSpecCandidate 仅提取具备实质篇幅（>=120 字符）的 PM 方案回复，绝不把简短开场白误当正式规格。
+func extractLatestPMSpecCandidate(msgs []WorkflowMsg) string {
+	for i := len(msgs) - 1; i >= 0; i-- {
+		m := msgs[i]
+		if m.Role != "assistant" {
+			continue
+		}
+		txt := strings.TrimSpace(m.Text)
+		if len([]rune(txt)) >= 120 {
+			return txt
+		}
+	}
+	return ""
+}
+
+func quiesceSubagentList(subs []WorkflowSubagent, now int64) bool {
+	changed := false
+	for i := range subs {
+		if subs[i].Status == "running" {
+			subs[i].Status = "error"
+			subs[i].UpdatedAt = now
+			changed = true
+		}
+	}
+	return changed
 }
 
 func (t *WorkflowTask) findUnit(unitID string) *WorkflowUnit {

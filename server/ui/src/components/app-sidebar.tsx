@@ -327,6 +327,7 @@ function WorkflowTaskItem({
   const running =
     !archived &&
     (t.activeUnits > 0 ||
+      Boolean(t.liveActivity) ||
       t.status === 'intake' ||
       t.status === 'planning' ||
       t.status === 'integrating' ||
@@ -356,7 +357,14 @@ function WorkflowTaskItem({
         <a
           href={href.workflow(t.id)}
           onClick={onNavigate}
-          title={`${t.title}\n${t.project} · ${TASK_STATUS_LABEL[t.status] ?? t.status}${archived ? '（已归档）' : ''}`}
+          title={[
+            t.title,
+            `${t.project} · ${TASK_STATUS_LABEL[t.status] ?? t.status}${archived ? '（已归档）' : ''}`,
+            !archived && t.liveActivity ? `当前：${t.liveActivity}` : '',
+            !archived && t.liveNote ? `最新播报：${t.liveNote}` : '',
+          ]
+            .filter(Boolean)
+            .join('\n')}
         >
           {archived ? (
             <ArchiveIcon className="size-3.5 shrink-0 text-muted-foreground" />
@@ -381,11 +389,15 @@ function WorkflowTaskItem({
             </div>
             <div className="flex items-center gap-1.5 truncate text-xs text-muted-foreground tabular-nums">
               <span className={cn(!archived && waiting && 'font-medium text-(--rc-waiting)')}>{TASK_STATUS_LABEL[t.status] ?? t.status}</span>
-              {t.totalUnits > 0 && (
+              {t.totalUnits > 0 ? (
                 <span>
                   · {t.doneUnits}/{t.totalUnits}
                 </span>
-              )}
+              ) : running && (t.liveActivity || t.activeToolCount) ? (
+                <span className="truncate text-(--rc-running)">
+                  · {t.liveActivity || `${t.activeToolCount}次工具`}
+                </span>
+              ) : null}
             </div>
           </div>
         </a>

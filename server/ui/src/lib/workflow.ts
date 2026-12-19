@@ -270,6 +270,8 @@ export type WorkflowTask = {
   artifacts: WorkflowArtifact[]
   messages: Record<string, WorkflowMsg[]>
   channelActivity?: Record<string, string>
+  channelStartedAt?: Record<string, number>
+  channelSubagents?: Record<string, WorkflowSubagent[]>
   permissions?: WorkflowPermissionReq[]
   createdAt: number
   updatedAt: number
@@ -324,6 +326,13 @@ export type WorkflowTaskSummary = {
   totalUnits: number
   featureCount: number
   pendingPermissions: number
+  activeChannel?: string
+  liveActivity?: string
+  liveNote?: string
+  activeStartedAt?: number
+  lastActivityAt?: number
+  activeToolCount?: number
+  activeSubagents?: number
   features?: WorkflowFeature[]
   units?: WorkflowUnitDigest[]
   createdAt: number
@@ -422,6 +431,123 @@ export function isTaskWaiting(t: Pick<WorkflowTaskSummary, 'status' | 'waitingCo
   )
 }
 
+export const WRAP_UP_PLAN_PROMPT =
+  '请停止继续大范围扫描，基于目前已完成的代码调研，立即整理架构设计并按格式输出完整方案与 <wf-plan> 规划块。'
+
+export function preferredChannelForTask(task: WorkflowTask): string {
+  if (task.channelActivity?.architect) return 'architect'
+  if (
+    task.status === 'planning' ||
+    task.status === 'awaiting_plan_approval' ||
+    task.status === 'integrating' ||
+    task.status === 'final_review' ||
+    task.status === 'awaiting_merge' ||
+    task.status === 'merging' ||
+    (task.pmStep === 'done' && task.status !== 'intake' && task.status !== 'awaiting_confirm')
+  ) {
+    return 'architect'
+  }
+  return 'pm'
+}
+
+export function canReplanTask(
+  task: Pick<WorkflowTask, 'status' | 'pausedFromStatus' | 'pmStep' | 'specArtifactId' | 'integrationBranch' | 'archivedAt'>,
+): boolean {
+  if (isTaskArchived(task) || task.integrationBranch) return false
+  if (task.status === 'planning' || task.status === 'awaiting_plan_approval') return true
+  if (task.status === 'paused') {
+    if (task.pausedFromStatus === 'planning' || task.pausedFromStatus === 'awaiting_plan_approval') return true
+    if (!task.pausedFromStatus) return task.pmStep === 'done' || Boolean(task.specArtifactId)
+  }
+  return false
+}
+
+export function channelStartedAtOf(task: WorkflowTask, ch: string): number {
+  const direct = task.channelStartedAt?.[ch]
+  if (direct && direct > 0) return direct
+  const runs = task.runs ?? []
+  const isRunActive = (r?: WorkflowRun) => Boolean(r && r.startedAt && (r.state === 'running' || r.state === 'launching'))
+  if (ch === 'pm') {
+    const byId = task.pmRunId ? runs.find((r) => r.id === task.pmRunId) : undefined
+    if (isRunActive(byId)) return byId!.startedAt
+    for (let i = runs.length - 1; i >= 0; i--) {
+      if (runs[i].role === 'pm' && isRunActive(runs[i])) {
+        return runs[i].startedAt
+      }
+    }
+  } else if (ch === 'architect') {
+    const byId = task.architectRunId ? runs.find((r) => r.id === task.architectRunId) : undefined
+    if (isRunActive(byId)) return byId!.startedAt
+    for (let i = runs.length - 1; i >= 0; i--) {
+      if (runs[i].role === 'architect' && isRunActive(runs[i])) {
+        return runs[i].startedAt
+      }
+    }
+  } else {
+    const u = task.units.find((x) => x.id === ch)
+    const byId = u?.activeRunId ? runs.find((r) => r.id === u.activeRunId) : undefined
+    if (isRunActive(byId)) return byId!.startedAt
+    for (let i = runs.length - 1; i >= 0; i--) {
+      if (runs[i].unitId === ch && isRunActive(runs[i])) {
+        return runs[i].startedAt
+      }
+    }
+    if (u?.startedAt) return u.startedAt
+  }
+  return 0
+}
+
+export function channelRoleShortLabel(ch?: string): string {
+  if (!ch || ch === 'pm') return 'PM'
+  if (ch === 'architect') return '架构师'
+  return ch
+}
+
+export function taskStageProgress(t: Pick<WorkflowTaskSummary, 'status' | 'doneUnits' | 'totalUnits'>): number {
+  if (t.status === 'completed') return 100
+  if (t.status === 'awaiting_merge' || t.status === 'merging') return 95
+  if (t.status === 'final_review' || t.status === 'integrating') return 88
+  if (t.totalUnits > 0) return Math.min(85, 30 + Math.round((t.doneUnits / t.totalUnits) * 55))
+  if (t.status === 'awaiting_plan_approval') return 30
+  if (t.status === 'planning') return 22
+  if (t.status === 'awaiting_confirm') return 14
+  if (t.status === 'intake') return 8
+  return 0
+}
+
+export function formatElapsedCompact(ms: number): string {
+  const sec = Math.max(0, Math.floor(ms / 1000))
+  if (sec < 60) return `${sec}s`
+  const min = Math.floor(sec / 60)
+  const remS = sec % 60
+  if (min < 60) return `${min}m ${remS}s`
+  const hr = Math.floor(min / 60)
+  const remM = min % 60
+  return `${hr}h ${remM}m`
+}
+
+export function formatHeartbeat(lastAt: number | undefined, now: number): { text: string; quiet: boolean } {
+  if (!lastAt || lastAt <= 0) return { text: '', quiet: false }
+  const sec = Math.max(0, Math.floor((now - lastAt) / 1000))
+  if (sec < 6) return { text: '刚刚活跃', quiet: false }
+  if (sec < 60) return { text: `${sec}s 前活跃`, quiet: sec >= 45 }
+  const min = Math.floor(sec / 60)
+  const remS = sec % 60
+  return { text: `${min}m ${remS}s 前活跃`, quiet: true }
+}
+
+// 与后端保持一致：按 Unicode 码点计数 >= 120 才视为实质方案候选，绝不把短开场白误当正式规格
+export function extractLatestPMSpecCandidate(msgs?: WorkflowMsg[]): string {
+  if (!msgs || msgs.length === 0) return ''
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    const m = msgs[i]
+    if (m.role !== 'assistant') continue
+    const txt = m.text.trim()
+    if ([...txt].length >= 120) return txt
+  }
+  return ''
+}
+
 // 4 段极细微进度轨：0=未开始, 1=进行中, 2=已完成, -1=受阻
 export function unitMicroSteps(status: string): [number, number, number, number] {
   switch (status) {
@@ -476,8 +602,11 @@ export const workflowApi = {
     api<WorkflowTask>(`/api/workflows/${encodeURIComponent(id)}/archive`, { method: 'POST', body: { archived } }),
   remove: (id: string, cleanup = false) =>
     api<{ ok: boolean; cleanupWarning?: string }>(`/api/workflows/${encodeURIComponent(id)}${cleanup ? '?cleanup=1' : ''}`, { method: 'DELETE' }),
-  sendMessage: (id: string, channel: string, text: string) =>
-    api<WorkflowTask>(`/api/workflows/${encodeURIComponent(id)}/message`, { method: 'POST', body: { channel, text } }),
+  sendMessage: (id: string, channel: string, text: string, mode?: 'queue' | 'interrupt' | 'replan') =>
+    api<WorkflowTask>(`/api/workflows/${encodeURIComponent(id)}/message`, {
+      method: 'POST',
+      body: mode ? { channel, text, mode } : { channel, text },
+    }),
   confirmSpec: (
     id: string,
     body: { expectedVersion: number; specText: string; tier?: string; roleConfig?: WorkflowPresetConfig },

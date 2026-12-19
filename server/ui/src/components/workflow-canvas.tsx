@@ -27,9 +27,11 @@ import {
   ARCH_STEPS,
   TASK_STATUS_LABEL,
   UNIT_STATUS_LABEL,
+  channelRoleShortLabel,
   isTaskWaiting,
   isUnitActive,
   isUnitBlocked,
+  taskStageProgress,
   unitMicroSteps,
   type WorkflowTask,
   type WorkflowTaskSummary,
@@ -120,7 +122,7 @@ function ProjectGroupNode({ data }: NodeProps<Node<ProjectNodeData>>) {
 function TaskSummaryNode({ data }: NodeProps<Node<TaskNodeData>>) {
   const { task } = data
   const waiting = isTaskWaiting(task)
-  const pct = task.totalUnits > 0 ? Math.round((task.doneUnits / task.totalUnits) * 100) : 0
+  const pct = taskStageProgress(task)
   return (
     <div
       onDoubleClick={() => navigate(href.workflow(task.id))}
@@ -151,9 +153,18 @@ function TaskSummaryNode({ data }: NodeProps<Node<TaskNodeData>>) {
       <div className="mt-2.5 h-1.5 overflow-hidden rounded-full bg-muted">
         <div className="h-full rounded-full bg-primary transition-all" style={{ width: `${pct}%` }} />
       </div>
+      {task.liveActivity && (
+        <div className="mt-2 flex items-center justify-between gap-2 text-[11px] tabular-nums">
+          <span className="truncate font-medium text-(--rc-running)">
+            {task.activeChannel ? `${channelRoleShortLabel(task.activeChannel)} · ` : ''}
+            {task.liveActivity}
+          </span>
+          {Boolean(task.activeToolCount) && <span className="shrink-0 font-mono text-muted-foreground">{task.activeToolCount}工具</span>}
+        </div>
+      )}
       <div className="mt-2 flex items-center justify-between text-[11px] text-muted-foreground tabular-nums">
         <span>
-          {task.featureCount} 特性 · {task.doneUnits}/{task.totalUnits} 单元
+          {task.totalUnits > 0 ? `${task.featureCount} 特性 · ${task.doneUnits}/${task.totalUnits} 单元` : `分支 ${task.baseBranch}`}
         </span>
         {task.waitingCount > 0 && <span className="font-medium text-(--rc-waiting)">{task.waitingCount} 项待确认</span>}
       </div>

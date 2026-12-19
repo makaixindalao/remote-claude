@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -157,7 +158,7 @@ type claudeStreamSession struct {
 	exited  chan struct{}
 	mu      sync.Mutex // 仅保护生命周期状态（closed / sid / model），绝不包裹阻塞写
 	writeMu sync.Mutex // 仅串行化 stdin 写入，Close() 无需等待 writeMu
-	turnMu  sync.Mutex
+	turnSem chan struct{}
 	sid     string
 	model   string
 	closed  bool
@@ -211,6 +212,7 @@ func startClaudeStreamSession(ctx context.Context, bin string, opts StreamStartO
 		readErr: make(chan error, 1),
 		done:    make(chan struct{}),
 		exited:  make(chan struct{}),
+		turnSem: make(chan struct{}, 1),
 		sid:     opts.ResumeID,
 		opts:    opts,
 		subs:    map[string]WorkflowSubagent{},
@@ -392,8 +394,10 @@ func (c *claudeStreamSession) handleControlRequest(ctx context.Context, reqID st
 }
 
 func (c *claudeStreamSession) SendTurn(ctx context.Context, text string) (StreamTurnResult, error) {
-	c.turnMu.Lock()
-	defer c.turnMu.Unlock()
+	if err := acquireTurnSem(ctx, c.turnSem, c.done); err != nil {
+		return StreamTurnResult{SessionID: c.SessionID(), IsError: true, Error: err.Error()}, err
+	}
+	defer func() { <-c.turnSem }()
 
 	if err := c.writeLine(ctx, map[string]any{
 		"type": "user",
@@ -541,9 +545,6 @@ func (c *claudeStreamSession) handleAssistantMessage(raw json.RawMessage, lastTe
 				c.opts.CB.OnActivity("思考中")
 			}
 		case "tool_use":
-			if c.opts.CB.OnActivity != nil {
-				c.opts.CB.OnActivity("工具: " + b.Name)
-			}
 			if c.opts.CB.OnMsg != nil {
 				c.opts.CB.OnMsg(WorkflowMsg{
 					ID:       "t-" + randHexStr(8),
@@ -553,6 +554,9 @@ func (c *claudeStreamSession) handleAssistantMessage(raw json.RawMessage, lastTe
 					Text:     oneLine(string(b.Input), 220),
 					At:       now,
 				})
+			}
+			if c.opts.CB.OnActivity != nil {
+				c.opts.CB.OnActivity(formatToolActivity(b.Name, string(b.Input), c.opts.WorkDir))
 			}
 			if b.Name == "Agent" || b.Name == "Task" {
 				var in struct {
@@ -613,6 +617,15 @@ func (c *claudeStreamSession) emitSubagents() {
 	for _, sub := range c.subs {
 		out = append(out, sub)
 	}
+	slices.SortFunc(out, func(a, b WorkflowSubagent) int {
+		if a.StartedAt != b.StartedAt {
+			if a.StartedAt < b.StartedAt {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a.ID, b.ID)
+	})
 	c.opts.CB.OnSubagents(out)
 }
 
@@ -926,7 +939,7 @@ type agyStreamSession struct {
 	exited  chan struct{}
 	mu      sync.Mutex // 仅保护生命周期状态（closed / sid），绝不包裹阻塞写
 	writeMu sync.Mutex // 仅串行化 stdin 写入，Close() 无需等待 writeMu
-	turnMu  sync.Mutex
+	turnSem chan struct{}
 	sid     string
 	closed  bool
 	opts    StreamStartOpts
@@ -982,6 +995,7 @@ func startAgyStreamSession(ctx context.Context, bin string, opts StreamStartOpts
 		readErr: make(chan error, 1),
 		done:    make(chan struct{}),
 		exited:  make(chan struct{}),
+		turnSem: make(chan struct{}, 1),
 		sid:     opts.ResumeID,
 		opts:    opts,
 		subs:    map[string]WorkflowSubagent{},
@@ -1080,8 +1094,10 @@ func (a *agyStreamSession) writeLine(ctx context.Context, v any) error {
 }
 
 func (a *agyStreamSession) SendTurn(ctx context.Context, text string) (StreamTurnResult, error) {
-	a.turnMu.Lock()
-	defer a.turnMu.Unlock()
+	if err := acquireTurnSem(ctx, a.turnSem, a.done); err != nil {
+		return StreamTurnResult{SessionID: a.SessionID(), IsError: true, Error: err.Error()}, err
+	}
+	defer func() { <-a.turnSem }()
 
 	payload := map[string]any{
 		"event": "user",
@@ -1210,13 +1226,6 @@ func (a *agyStreamSession) SendTurn(ctx context.Context, text string) (StreamTur
 				}
 				if su.StepType == "tool" && su.ToolName != "" {
 					finishMsg()
-					if a.opts.CB.OnActivity != nil {
-						if su.State == "DONE" || su.State == "ERROR" {
-							a.opts.CB.OnActivity("正在思考与分析…")
-						} else {
-							a.opts.CB.OnActivity("工具: " + su.ToolName)
-						}
-					}
 					if su.State == "ACTIVE" && a.opts.CB.OnMsg != nil {
 						a.opts.CB.OnMsg(WorkflowMsg{
 							ID:       "t-" + randHexStr(8),
@@ -1227,24 +1236,71 @@ func (a *agyStreamSession) SendTurn(ctx context.Context, text string) (StreamTur
 							At:       time.Now().UnixMilli(),
 						})
 					}
+					if a.opts.CB.OnActivity != nil {
+						if su.State == "DONE" || su.State == "ERROR" {
+							a.opts.CB.OnActivity("正在思考与分析…")
+						} else {
+							a.opts.CB.OnActivity(formatToolActivity(su.ToolName, string(su.ToolInfo), a.opts.WorkDir))
+						}
+					}
 					if su.ToolName == "invoke_subagent" {
 						subID := fmt.Sprintf("agy-step-%d", su.StepIndex)
 						st := "running"
 						if su.State == "DONE" {
 							st = "done"
+						} else if su.State == "ERROR" {
+							st = "error"
+						}
+						prev := a.subs[subID]
+						subName := prev.Name
+						if subName == "" {
+							subName = "subagent"
+						}
+						subDesc := prev.Description
+						var agyIn struct {
+							Parameters struct {
+								Role   string `json:"Role"`
+								Prompt string `json:"Prompt"`
+							} `json:"parameters"`
+						}
+						if json.Unmarshal(su.ToolInfo, &agyIn) == nil {
+							if strings.TrimSpace(agyIn.Parameters.Role) != "" {
+								subName = strings.TrimSpace(agyIn.Parameters.Role)
+							}
+							if strings.TrimSpace(agyIn.Parameters.Prompt) != "" {
+								subDesc = oneLine(agyIn.Parameters.Prompt, 100)
+							}
+						}
+						if subDesc == "" {
+							subDesc = oneLine(string(su.ToolInfo), 100)
+						}
+						started := prev.StartedAt
+						if started == 0 {
+							started = time.Now().UnixMilli()
 						}
 						a.subs[subID] = WorkflowSubagent{
-							ID:        subID,
-							Name:      "subagent",
-							Status:    st,
-							Step:      oneLine(string(su.ToolInfo), 100),
-							UpdatedAt: time.Now().UnixMilli(),
+							ID:          subID,
+							Name:        subName,
+							Description: subDesc,
+							Status:      st,
+							Step:        subDesc,
+							StartedAt:   started,
+							UpdatedAt:   time.Now().UnixMilli(),
 						}
 						if a.opts.CB.OnSubagents != nil {
 							list := make([]WorkflowSubagent, 0, len(a.subs))
 							for _, v := range a.subs {
 								list = append(list, v)
 							}
+							slices.SortFunc(list, func(x, y WorkflowSubagent) int {
+								if x.StartedAt != y.StartedAt {
+									if x.StartedAt < y.StartedAt {
+										return -1
+									}
+									return 1
+								}
+								return strings.Compare(x.ID, y.ID)
+							})
 							a.opts.CB.OnSubagents(list)
 						}
 					}
@@ -1354,7 +1410,7 @@ type codexAppServerSession struct {
 	cmd        *exec.Cmd
 	stdin      io.WriteCloser
 	writeMu    sync.Mutex
-	turnMu     sync.Mutex
+	turnSem    chan struct{}
 	mu         sync.Mutex
 	nextID     atomic.Int64
 	pending    map[string]chan codexRPCEnvelope
@@ -1390,6 +1446,7 @@ func startCodexAppServerSession(ctx context.Context, bin string, opts StreamStar
 		termNotifs: make(chan codexRPCEnvelope, 32),
 		done:       make(chan struct{}),
 		exited:     make(chan struct{}),
+		turnSem:    make(chan struct{}, 1),
 		threadID:   opts.ResumeID,
 		opts:       opts,
 		stderr:     newLimitedBuffer(256 << 10),
@@ -1716,8 +1773,10 @@ func (c *codexAppServerSession) Alive() bool {
 }
 
 func (c *codexAppServerSession) SendTurn(ctx context.Context, text string) (StreamTurnResult, error) {
-	c.turnMu.Lock()
-	defer c.turnMu.Unlock()
+	if err := acquireTurnSem(ctx, c.turnSem, c.done); err != nil {
+		return StreamTurnResult{SessionID: c.SessionID(), IsError: true, Error: err.Error()}, err
+	}
+	defer func() { <-c.turnSem }()
 
 	params := map[string]any{
 		"threadId": c.SessionID(),
@@ -1800,9 +1859,6 @@ func (c *codexAppServerSession) SendTurn(ctx context.Context, text string) (Stre
 				if label == "" {
 					label = p.Item.Type
 				}
-				if c.opts.CB.OnActivity != nil {
-					c.opts.CB.OnActivity("工具: " + label)
-				}
 				if c.opts.CB.OnMsg != nil {
 					c.opts.CB.OnMsg(WorkflowMsg{
 						ID:       "t-" + randHexStr(8),
@@ -1812,6 +1868,9 @@ func (c *codexAppServerSession) SendTurn(ctx context.Context, text string) (Stre
 						Text:     oneLine(p.Item.Command, 220),
 						At:       time.Now().UnixMilli(),
 					})
+				}
+				if c.opts.CB.OnActivity != nil {
+					c.opts.CB.OnActivity(formatToolActivity(label, p.Item.Command, c.opts.WorkDir))
 				}
 			}
 		}
@@ -2193,4 +2252,101 @@ func (p *wfSlotPool) release() {
 	close(p.changed)
 	p.changed = make(chan struct{})
 	p.mu.Unlock()
+}
+
+func acquireTurnSem(ctx context.Context, sem chan struct{}, done <-chan struct{}) error {
+	if sem == nil {
+		return nil
+	}
+	select {
+	case sem <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-done:
+		return errors.New("流式会话已关闭")
+	}
+}
+
+// formatToolActivity 从三家 CLI 的工具参数中提取精简目标摘要，生成如 "工具: Read views/workflow.tsx" 的实时活动文案。
+func formatToolActivity(toolName, rawDetail, workDir string) string {
+	name := strings.TrimSpace(toolName)
+	if name == "" {
+		return "工具调用中"
+	}
+	target := extractToolTarget(name, rawDetail, workDir)
+	if target == "" {
+		return "工具: " + name
+	}
+	return "工具: " + name + " · " + target
+}
+
+func extractToolTarget(toolName, rawDetail, workDir string) string {
+	trimmed := strings.TrimSpace(rawDetail)
+	if trimmed == "" {
+		return ""
+	}
+	var obj map[string]any
+	if strings.HasPrefix(trimmed, "{") && json.Unmarshal([]byte(trimmed), &obj) == nil && obj != nil {
+		if params, ok := obj["parameters"].(map[string]any); ok && len(params) > 0 {
+			obj = params
+		} else if args, ok := obj["args"].(map[string]any); ok && len(args) > 0 {
+			obj = args
+		} else if input, ok := obj["input"].(map[string]any); ok && len(input) > 0 {
+			obj = input
+		}
+		strVal := func(keys ...string) string {
+			for _, k := range keys {
+				if v, ok := obj[k].(string); ok && strings.TrimSpace(v) != "" {
+					return strings.TrimSpace(v)
+				}
+			}
+			return ""
+		}
+		shortFile := func(p string) string {
+			p = strings.TrimSpace(p)
+			if p == "" {
+				return ""
+			}
+			if wd := strings.TrimRight(strings.TrimSpace(workDir), "/"); wd != "" && strings.HasPrefix(p, wd+"/") {
+				p = strings.TrimPrefix(p, wd+"/")
+			}
+			runes := []rune(p)
+			if len(runes) > 48 {
+				return "…" + string(runes[len(runes)-45:])
+			}
+			return p
+		}
+		switch toolName {
+		case "Read", "read_file", "Edit", "edit_file", "Write", "write_file", "MultiEdit":
+			return shortFile(strVal("file_path", "Path", "path", "notebook_path"))
+		case "Bash", "run_command", "commandExecution", "command_execution", "shell":
+			if d := strVal("description", "toolSummary"); d != "" {
+				return oneLine(d, 48)
+			}
+			return oneLine(strVal("command", "CommandLine", "cmd"), 48)
+		case "Grep", "grep", "grep_search", "Glob", "glob", "find_by_name":
+			pat := strVal("pattern", "Query", "query")
+			p := shortFile(strVal("path", "SearchPath", "SearchDirectory"))
+			if pat != "" && p != "" {
+				return oneLine(pat+" ("+p+")", 48)
+			}
+			return oneLine(pat+p, 48)
+		case "Agent", "Task", "invoke_subagent":
+			if d := strVal("description", "Role", "subagent_type"); d != "" {
+				return oneLine(d, 48)
+			}
+			return oneLine(strVal("Prompt", "prompt"), 48)
+		case "WebFetch", "WebSearch", "search_web":
+			return oneLine(strVal("url", "query", "Query"), 48)
+		case "LS":
+			return shortFile(strVal("path", "Path"))
+		default:
+			if v := strVal("description", "file_path", "Path", "command", "CommandLine", "pattern", "query", "Query", "url", "Role"); v != "" {
+				return oneLine(v, 48)
+			}
+		}
+		return ""
+	}
+	return oneLine(trimmed, 48)
 }

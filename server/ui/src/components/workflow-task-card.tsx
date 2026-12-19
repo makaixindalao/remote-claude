@@ -1,3 +1,4 @@
+import { useEffect, useState } from 'react'
 import { AlertCircleIcon, ArchiveIcon, ArchiveRestoreIcon, CheckCircle2Icon, EllipsisIcon, FolderIcon, LayersIcon, Loader2Icon, Trash2Icon } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -7,7 +8,16 @@ import { archiveWorkflowTask, deleteWorkflowTask } from '@/hooks/use-workflows'
 import { timeAgo } from '@/lib/format'
 import { href } from '@/lib/route'
 import { cn } from '@/lib/utils'
-import { TASK_STATUS_LABEL, isTaskArchived, isTaskWaiting, type WorkflowTaskSummary } from '@/lib/workflow'
+import {
+  TASK_STATUS_LABEL,
+  channelRoleShortLabel,
+  formatElapsedCompact,
+  formatHeartbeat,
+  isTaskArchived,
+  isTaskWaiting,
+  taskStageProgress,
+  type WorkflowTaskSummary,
+} from '@/lib/workflow'
 
 export function WorkflowTaskCard({
   task,
@@ -26,8 +36,25 @@ export function WorkflowTaskCard({
   const merging = task.status === 'merging'
   const active =
     !archived &&
-    (task.activeUnits > 0 || task.status === 'intake' || task.status === 'planning' || task.status === 'integrating' || task.status === 'final_review' || merging)
-  const pct = task.totalUnits > 0 ? Math.round((task.doneUnits / task.totalUnits) * 100) : done ? 100 : 0
+    (task.activeUnits > 0 ||
+      Boolean(task.liveActivity) ||
+      task.status === 'intake' ||
+      task.status === 'planning' ||
+      task.status === 'integrating' ||
+      task.status === 'final_review' ||
+      merging)
+  const pct = taskStageProgress(task)
+
+  const [now, setNow] = useState(() => Date.now())
+  useEffect(() => {
+    if (!active) return
+    setNow(Date.now())
+    const id = window.setInterval(() => setNow(Date.now()), 5000)
+    return () => window.clearInterval(id)
+  }, [active, task.activeStartedAt, task.lastActivityAt])
+
+  const hb = active ? formatHeartbeat(task.lastActivityAt || task.updatedAt, now) : { text: '', quiet: false }
+  const rolePrefix = task.activeChannel ? channelRoleShortLabel(task.activeChannel) : ''
 
   const handleArchive = async () => {
     const updated = await archiveWorkflowTask(task, !archived)
@@ -117,15 +144,45 @@ export function WorkflowTaskCard({
             className={cn(
               'h-full rounded-full transition-all',
               archived ? 'bg-muted-foreground/45' : done ? 'bg-(--rc-done)' : waiting ? 'bg-(--rc-waiting)' : 'bg-primary',
+              active && task.totalUnits === 0 && 'animate-pulse',
             )}
             style={{ width: `${pct}%` }}
           />
         </div>
+
+        {/* 活跃阶段的实时状态与心跳，避免 0% 静默让用户无从判断进展 */}
+        {active && (task.liveActivity || task.activeToolCount || task.activeStartedAt) && (
+          <div className="flex items-center justify-between gap-2 text-[11px] tabular-nums">
+            <span className="min-w-0 flex-1 truncate font-medium text-(--rc-running)" title={task.liveActivity}>
+              {rolePrefix ? `${rolePrefix} · ` : ''}
+              {task.liveActivity || '处理中…'}
+            </span>
+            <span className="shrink-0 font-mono text-muted-foreground">
+              {[
+                task.activeStartedAt ? `已跑 ${formatElapsedCompact(now - task.activeStartedAt)}` : '',
+                task.activeToolCount ? `${task.activeToolCount}工具` : '',
+                task.activeSubagents ? `${task.activeSubagents}子代理` : '',
+              ]
+                .filter(Boolean)
+                .join(' · ')}
+            </span>
+          </div>
+        )}
+
+        {!archived && task.liveNote && task.totalUnits === 0 && (
+          <p className="line-clamp-1 text-[11px] text-muted-foreground" title={task.liveNote}>
+            {task.liveNote}
+          </p>
+        )}
+
         <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground tabular-nums">
           <span>
             {task.totalUnits > 0 ? `${task.featureCount} 特性 · ${task.doneUnits}/${task.totalUnits} 单元` : `分支 ${task.baseBranch}`}
           </span>
           <div className="flex items-center gap-2">
+            {active && hb.text && task.totalUnits === 0 && (
+              <span className={cn('font-mono text-[11px]', hb.quiet ? 'text-(--rc-waiting)' : 'text-(--rc-done)')}>{hb.text}</span>
+            )}
             {!archived && task.activeUnits > 0 && <span className="font-medium text-(--rc-running)">{task.activeUnits} 活跃</span>}
             {!archived && task.waitingCount > 0 && <span className="font-medium text-(--rc-waiting)">{task.waitingCount} 待处理</span>}
           </div>

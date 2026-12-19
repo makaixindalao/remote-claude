@@ -3,7 +3,6 @@ import {
   AlertCircleIcon,
   ArchiveIcon,
   ArchiveRestoreIcon,
-  ArrowLeftIcon,
   BotIcon,
   CheckCircle2Icon,
   CheckIcon,
@@ -12,6 +11,7 @@ import {
   Code2Icon,
   CpuIcon,
   EllipsisVerticalIcon,
+  FastForwardIcon,
   FileTextIcon,
   GitBranchIcon,
   GitMergeIcon,
@@ -19,6 +19,7 @@ import {
   KanbanIcon,
   ListIcon,
   Loader2Icon,
+  MessageSquareTextIcon,
   NetworkIcon,
   PauseIcon,
   PlayIcon,
@@ -32,6 +33,7 @@ import {
   TerminalIcon,
   TestTube2Icon,
   Trash2Icon,
+  WrenchIcon,
   XIcon,
 } from 'lucide-react'
 import { toast } from 'sonner'
@@ -67,16 +69,24 @@ import {
   ARCH_STEPS,
   TASK_STATUS_LABEL,
   UNIT_STATUS_LABEL,
+  WRAP_UP_PLAN_PROMPT,
   archStepIndex,
+  canReplanTask,
+  channelStartedAtOf,
   countOpenBlockingIssues,
+  extractLatestPMSpecCandidate,
+  formatElapsedCompact,
+  formatHeartbeat,
   isTaskArchived,
   isUnitActive,
   isUnitBlocked,
+  preferredChannelForTask,
   unitMicroSteps,
   workflowApi,
   type WorkflowArtifact,
   type WorkflowMsg,
   type WorkflowPermissionReq,
+  type WorkflowSubagent,
   type WorkflowTask,
   type WorkflowUnit,
 } from '@/lib/workflow'
@@ -99,11 +109,16 @@ export function WorkflowView({ id }: { id: string }) {
   const compact = isMobile || pane.compact
 
   const [channel, setChannel] = useState<string>('pm')
+  const [lastUnitId, setLastUnitId] = useState<string>('')
   const [tab, setTab] = useState<InspectorTab>('chat')
   const [boardView, setBoardView] = useState<BoardView>('lanes')
   const [unitFilter, setUnitFilter] = useState<UnitFilter>('all')
   const [search, setSearch] = useState('')
   const [mobilePane, setMobilePane] = useState<MobilePane>('chat')
+  const [wrappingUp, setWrappingUp] = useState(false)
+  const initTaskIdRef = useRef<string>('')
+  const prevStatusRef = useRef<string>('')
+  const navVersionRef = useRef(0)
 
   // 桌面左右分栏拖拽宽度（默认 38%，28%~56%）
   const [splitPct, setSplitPct] = useState<number>(() => {
@@ -113,19 +128,43 @@ export function WorkflowView({ id }: { id: string }) {
   const containerRef = useRef<HTMLDivElement>(null)
   const laneRefs = useRef<Record<string, HTMLDivElement | null>>({})
 
-  // 当切到新任务或单元被删时回落到 PM 频道
+  // 任务首次加载时自动聚焦到当前活跃角色频道（例如 planning 直接进架构师），并在 PM→架构 推进时自动跟随
+  useEffect(() => {
+    if (!task) return
+    if (initTaskIdRef.current !== task.id) {
+      initTaskIdRef.current = task.id
+      prevStatusRef.current = task.status
+      setChannel(preferredChannelForTask(task))
+      setLastUnitId('')
+      setTab('chat')
+      return
+    }
+    const prevStatus = prevStatusRef.current
+    prevStatusRef.current = task.status
+    if ((prevStatus === 'intake' || prevStatus === 'awaiting_confirm') && task.status === 'planning' && channel === 'pm') {
+      setChannel('architect')
+      setTab('chat')
+    }
+  }, [task, channel])
+
+  // 当单元被删或重规划替换时回落到当前活跃角色频道
   useEffect(() => {
     if (!task) return
     if (channel !== 'pm' && channel !== 'architect' && !task.units.some((u) => u.id === channel)) {
-      setChannel('pm')
+      setChannel(preferredChannelForTask(task))
     }
-  }, [task, channel])
+    if (lastUnitId && !task.units.some((u) => u.id === lastUnitId)) {
+      setLastUnitId('')
+    }
+  }, [task, channel, lastUnitId])
 
   const selectedUnit = useMemo(() => task?.units.find((u) => u.id === channel) ?? null, [task, channel])
 
   const selectChannel = useCallback(
     (next: string, nextTab: InspectorTab = 'chat') => {
+      navVersionRef.current++
       setChannel(next)
+      if (next !== 'pm' && next !== 'architect') setLastUnitId(next)
       setTab(nextTab)
       if (compact) setMobilePane('chat')
     },
@@ -133,6 +172,26 @@ export function WorkflowView({ id }: { id: string }) {
   )
 
   const selectChannelChat = useCallback((next: string) => selectChannel(next, 'chat'), [selectChannel])
+
+  const handleWrapUpPlan = useCallback(async () => {
+    if (!task || wrappingUp) return
+    const navBefore = navVersionRef.current
+    setWrappingUp(true)
+    try {
+      const updated = await workflowApi.sendMessage(task.id, 'architect', WRAP_UP_PLAN_PROMPT, 'interrupt')
+      setTask(updated)
+      if (navVersionRef.current === navBefore && channel !== 'architect') {
+        setChannel('architect')
+        setTab('chat')
+        if (compact) setMobilePane('chat')
+      }
+      toast.success('已通知架构师收敛当前调研并立即输出方案')
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : String(e))
+    } finally {
+      setWrappingUp(false)
+    }
+  }, [task, wrappingUp, setTask, channel, compact])
 
   // 拖拽分隔条（卸载时确保清理 window 监听）
   const dragCleanupRef = useRef<(() => void) | null>(null)
@@ -424,12 +483,15 @@ export function WorkflowView({ id }: { id: string }) {
             <LeftInspectorPane
               task={task}
               channel={channel}
+              lastUnitId={lastUnitId}
               selectedUnit={selectedUnit}
               tab={tab}
+              wrappingUp={wrappingUp}
               onTabChange={setTab}
               onSelectChannel={selectChannel}
               onTaskChange={setTask}
               onRefresh={refresh}
+              onWrapUpPlan={handleWrapUpPlan}
             />
           </section>
         )}
@@ -457,9 +519,12 @@ export function WorkflowView({ id }: { id: string }) {
               onUnitFilterChange={setUnitFilter}
               search={search}
               onSearchChange={setSearch}
+              wrappingUp={wrappingUp}
               onSelectChannel={selectChannel}
               onSelectChannelChat={selectChannelChat}
               onTaskChange={setTask}
+              onControl={handleControl}
+              onWrapUpPlan={handleWrapUpPlan}
               laneRefs={laneRefs}
             />
           </section>
@@ -490,32 +555,61 @@ export function WorkflowView({ id }: { id: string }) {
 function LeftInspectorPane({
   task,
   channel,
+  lastUnitId,
   selectedUnit,
   tab,
+  wrappingUp,
   onTabChange,
   onSelectChannel,
   onTaskChange,
   onRefresh,
+  onWrapUpPlan,
 }: {
   task: WorkflowTask
   channel: string
+  lastUnitId: string
   selectedUnit: WorkflowUnit | null
   tab: InspectorTab
+  wrappingUp: boolean
   onTabChange: (t: InspectorTab) => void
   onSelectChannel: (ch: string, tab?: InspectorTab) => void
   onTaskChange: (t: WorkflowTask) => void
   onRefresh: () => Promise<void>
+  onWrapUpPlan: () => Promise<void>
 }) {
-  const [draft, setDraft] = useState('')
+  // 草稿按 task.id + channel 隔离，避免切频道/自动跟随导致跨频道误发或清空正在编辑的新内容
+  const [drafts, setDrafts] = useState<Record<string, string>>({})
+  const draftKey = `${task.id}:${channel}`
+  const draftKeyRef = useRef(draftKey)
+  draftKeyRef.current = draftKey
+  const draft = drafts[draftKey] ?? ''
+  const setDraftForCurrent = useCallback(
+    (val: string) => {
+      setDrafts((prev) => ({ ...prev, [draftKey]: val }))
+    },
+    [draftKey],
+  )
   const [sending, setSending] = useState(false)
   const [busyAction, setBusyAction] = useState(false)
+  const [onlyKeyUpdates, setOnlyKeyUpdates] = useState(false)
+  const [inFlightMode, setInFlightMode] = useState<'interrupt' | 'queue'>(() =>
+    channel === 'architect' && task.status === 'planning' ? 'interrupt' : 'queue',
+  )
+  const [planChatMode, setPlanChatMode] = useState<'queue' | 'replan'>('queue')
   const feedRef = useRef<HTMLDivElement>(null)
   const stickBottom = useRef(true)
   const view = useView()
 
+  // 切换任务、频道或任务状态变化时重置破坏性发送模式，避免模式粘连误触发打断或重规划
+  useEffect(() => {
+    setPlanChatMode('queue')
+    setInFlightMode(channel === 'architect' && task.status === 'planning' ? 'interrupt' : 'queue')
+  }, [task.id, channel, task.status])
+
   const messages: WorkflowMsg[] = task.messages?.[channel] ?? []
   const lastMsg = messages[messages.length - 1]
   const hasStreamingMsg = messages.some((m) => m.streaming)
+  const toolCount = useMemo(() => messages.reduce((acc, m) => acc + (m.role === 'tool' ? 1 : 0), 0), [messages])
   const channelAct = task.channelActivity?.[channel]
   const unitFallbackAct =
     selectedUnit && isUnitActive(selectedUnit.status) && !selectedUnit.humanTakeover && !selectedUnit.terminalChatId
@@ -540,16 +634,32 @@ function LeftInspectorPane({
     busyStartRef.current = Date.now()
   }
   wasBusyRef.current = isBusy
-  const workingSince = lastUserMsg?.at ?? busyStartRef.current
+  const persistedStart = channelStartedAtOf(task, channel)
+  const workingSince = persistedStart || lastUserMsg?.at || busyStartRef.current
+  const lastEventAt = Math.max(lastMsg?.at || 0, task.updatedAt || 0)
 
-  const feedItems = useMemo(() => groupWorkflowMsgs(messages, view.tools), [messages, view.tools])
+  const channelSubs: WorkflowSubagent[] = useMemo(() => {
+    if (selectedUnit) return selectedUnit.nativeSubagents ?? []
+    return task.channelSubagents?.[channel] ?? []
+  }, [selectedUnit, task.channelSubagents, channel])
+
+  const visibleMessages = useMemo(
+    () => (onlyKeyUpdates ? messages.filter((m) => m.role !== 'tool') : messages),
+    [messages, onlyKeyUpdates],
+  )
+  const feedItems = useMemo(() => groupWorkflowMsgs(visibleMessages, view.tools), [visibleMessages, view.tools])
+
+  // 切频道时若该频道没有工具消息，自动重置筛选以免误导
+  useEffect(() => {
+    if (toolCount === 0 && onlyKeyUpdates) setOnlyKeyUpdates(false)
+  }, [channel, toolCount, onlyKeyUpdates])
 
   // 消息更新或进入处理中状态时自动滚动到底部（仅当用户本就在底部）
   useEffect(() => {
     const el = feedRef.current
     if (!el || !stickBottom.current) return
     el.scrollTop = el.scrollHeight
-  }, [messages.length, lastMsg?.text, activeLabel, view.tools, channel, tab])
+  }, [visibleMessages.length, lastMsg?.text, activeLabel, view.tools, channel, tab, onlyKeyUpdates])
 
   const onFeedScroll = () => {
     const el = feedRef.current
@@ -564,15 +674,38 @@ function LeftInspectorPane({
       channel === 'architect' ||
       (selectedUnit !== null && Boolean(selectedUnit.humanTakeover) && !selectedUnit.terminalChatId))
 
+  const showInFlightSteer = canSend && isBusy && (channel === 'pm' || channel === 'architect')
+  const showReplanToggle = canSend && !isBusy && channel === 'architect' && canReplanTask(task)
+  const canWrapUpPlan = !archived && channel === 'architect' && isBusy && task.status === 'planning'
+
+  const effectiveSendMode = (): 'queue' | 'interrupt' | 'replan' | undefined => {
+    if (showInFlightSteer) return inFlightMode
+    if (showReplanToggle && planChatMode === 'replan') return 'replan'
+    return undefined
+  }
+
   const send = async () => {
     const text = draft.trim()
-    if (!text || sending || !canSend) return
+    if (!text || sending || wrappingUp || !canSend) return
+    const keyAtSend = draftKey
+    const chAtSend = channel
+    const statusAtSend = task.status
+    const mode = effectiveSendMode()
     setSending(true)
     try {
-      const updated = await workflowApi.sendMessage(task.id, channel, text)
+      const updated = await workflowApi.sendMessage(task.id, channel, text, mode)
       onTaskChange(updated)
-      setDraft('')
+      setDrafts((prev) => (prev[keyAtSend]?.trim() === text ? { ...prev, [keyAtSend]: '' } : prev))
+      if (draftKeyRef.current === keyAtSend) {
+        setPlanChatMode('queue')
+        setInFlightMode(chAtSend === 'architect' && statusAtSend === 'planning' ? 'interrupt' : 'queue')
+      }
       stickBottom.current = true
+      if (mode === 'interrupt') {
+        toast.success('已打断当前轮次并按新指令继续')
+      } else if (mode === 'replan') {
+        toast.success('已提交重规划意见，架构师正在更新方案')
+      }
     } catch (e) {
       toast.error(e instanceof Error ? e.message : String(e))
     } finally {
@@ -658,106 +791,196 @@ function LeftInspectorPane({
     channel === 'pm' ? p.role === 'pm' || !p.unitId : channel === 'architect' ? p.role === 'architect' : p.unitId === channel,
   )
 
+  const pinnedUnit = selectedUnit ?? (lastUnitId ? task.units.find((u) => u.id === lastUnitId) ?? null : null)
+  const pmActive = Boolean(task.channelActivity?.pm) || task.status === 'intake'
+  const archActive = Boolean(task.channelActivity?.architect) || task.status === 'planning' || task.status === 'final_review'
+  const archMsgCount = task.messages?.architect?.length ?? 0
+
   return (
     <>
-      {/* 聚焦对象抬头栏 */}
+      {/* 角色频道快速切换条：随时清晰切换 PM / 架构师 / 当前单元，并透出哪一路正在活跃 */}
       <div className="flex shrink-0 items-center justify-between gap-2 border-b bg-muted/20 px-3 py-2">
-        <div className="flex min-w-0 items-center gap-2">
-          {channel !== 'pm' && (
-            <Button variant="ghost" size="xs" className="shrink-0 text-muted-foreground" onClick={() => onSelectChannel('pm', 'chat')}>
-              <ArrowLeftIcon className="size-3.5" />
-              回 PM
-            </Button>
+        <div className="flex min-w-0 items-center gap-1 overflow-x-auto [scrollbar-width:none]">
+          <button
+            type="button"
+            onClick={() => onSelectChannel('pm', 'chat')}
+            className={cn(
+              'inline-flex shrink-0 items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition-colors',
+              channel === 'pm' ? 'bg-background text-foreground shadow-xs ring-1 ring-border' : 'text-muted-foreground hover:bg-muted/60 hover:text-foreground',
+            )}
+          >
+            <AgentBadge agent={task.roleConfig.pm.agent} />
+            <span>PM</span>
+            {pmActive ? (
+              <span className="size-1.5 rounded-full bg-(--rc-running) animate-pulse" title="PM 处理中" />
+            ) : task.pmStep === 'done' ? (
+              <CheckIcon className="size-3 text-(--rc-done)" />
+            ) : null}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onSelectChannel('architect', 'chat')}
+            className={cn(
+              'inline-flex shrink-0 items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition-colors',
+              channel === 'architect'
+                ? 'bg-background text-foreground shadow-xs ring-1 ring-border'
+                : archActive
+                  ? 'bg-(--rc-running)/[0.08] text-foreground hover:bg-(--rc-running)/15'
+                  : 'text-muted-foreground hover:bg-muted/60 hover:text-foreground',
+            )}
+          >
+            <AgentBadge agent={task.roleConfig.architect.agent} />
+            <span>架构师</span>
+            {archActive ? (
+              <span className="inline-flex items-center gap-1 text-[10px] font-medium text-(--rc-running)">
+                <span className="size-1.5 rounded-full bg-(--rc-running) animate-pulse" />
+                进行中
+              </span>
+            ) : task.architectStep === 'done' ? (
+              <CheckIcon className="size-3 text-(--rc-done)" />
+            ) : archMsgCount > 0 ? (
+              <span className="font-mono text-[10px] opacity-65 tabular-nums">{archMsgCount}</span>
+            ) : null}
+          </button>
+
+          {pinnedUnit && (
+            <button
+              type="button"
+              onClick={() => onSelectChannel(pinnedUnit.id, 'chat')}
+              className={cn(
+                'inline-flex max-w-44 shrink-0 items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition-colors',
+                channel === pinnedUnit.id
+                  ? 'bg-background text-foreground shadow-xs ring-1 ring-border'
+                  : 'text-muted-foreground hover:bg-muted/60 hover:text-foreground',
+              )}
+              title={`${pinnedUnit.id} · ${pinnedUnit.title}`}
+            >
+              <AgentBadge agent={(pinnedUnit.devOverride ?? task.roleConfig.developer).agent} />
+              <span className="font-mono">{pinnedUnit.id}</span>
+              <span className="truncate font-normal opacity-80">{pinnedUnit.title}</span>
+              {isUnitActive(pinnedUnit.status) && <span className="size-1.5 shrink-0 rounded-full bg-(--rc-running) animate-pulse" />}
+            </button>
           )}
-          <div className="flex min-w-0 items-center gap-1.5">
-            <AgentBadge agent={focusRoleAgent} />
-            <span className="truncate text-sm font-medium">
-              {channel === 'pm'
-                ? '产品经理（PM）'
-                : channel === 'architect'
-                  ? '架构师'
-                  : `${selectedUnit?.id ?? channel} · ${selectedUnit?.title ?? ''}`}
-            </span>
-            {focusRoleModel && <span className="hidden truncate font-mono text-[11px] text-muted-foreground sm:inline">{focusRoleModel}</span>}
-          </div>
         </div>
 
-        {selectedUnit && (
-          <div className="flex shrink-0 items-center gap-1">
-            <Button
-              size="xs"
-              variant={selectedUnit.humanTakeover ? 'default' : 'outline'}
-              disabled={busyAction || !canMutateUnits || selectedUnit.status === 'done' || (!selectedUnit.humanTakeover && !selectedUnit.worktreePath)}
-              onClick={() => void runUnitAction(selectedUnit.id, selectedUnit.humanTakeover ? 'release_takeover' : 'takeover')}
-              title={
-                !canMutateUnits
-                  ? '仅执行或暂停阶段支持人工接管'
-                  : selectedUnit.status === 'done'
-                    ? '该单元已合入集成分支'
-                    : selectedUnit.humanTakeover
-                      ? '退出人工接管并恢复自动编排'
-                      : !selectedUnit.worktreePath
-                        ? '等待独立 worktree 创建后再人工接管'
-                        : '暂停该单元自动调度并直接对话接管'
-              }
-            >
-              <HandIcon className="size-3" />
-              {selectedUnit.humanTakeover ? '退出接管' : '人工接管'}
-            </Button>
-            {selectedUnit.terminalChatId ? (
-              <Button size="xs" variant="outline" asChild>
-                <a href={href.chat(selectedUnit.terminalChatId)}>
-                  <TerminalIcon className="size-3" />
-                  打开终端
-                </a>
-              </Button>
-            ) : (
+        <div className="flex shrink-0 items-center gap-1.5">
+          {!selectedUnit && focusRoleModel && (
+            <span className="hidden max-w-36 truncate font-mono text-[11px] text-muted-foreground sm:inline" title={focusRoleModel}>
+              {focusRoleModel}
+            </span>
+          )}
+          {selectedUnit && (
+            <div className="flex shrink-0 items-center gap-1">
               <Button
                 size="xs"
-                variant="outline"
-                disabled={busyAction || !canMutateUnits || selectedUnit.status === 'done' || !selectedUnit.worktreePath}
-                onClick={() => void runUnitAction(selectedUnit.id, 'resume_terminal')}
+                variant={selectedUnit.humanTakeover ? 'default' : 'outline'}
+                disabled={busyAction || !canMutateUnits || selectedUnit.status === 'done' || (!selectedUnit.humanTakeover && !selectedUnit.worktreePath)}
+                onClick={() => void runUnitAction(selectedUnit.id, selectedUnit.humanTakeover ? 'release_takeover' : 'takeover')}
                 title={
                   !canMutateUnits
-                    ? '仅执行或暂停阶段可转入终端接管'
+                    ? '仅执行或暂停阶段支持人工接管'
                     : selectedUnit.status === 'done'
-                      ? '该单元已合入集成分支，无法转入终端'
-                      : '停止管道模式并在完整 tmux 终端中接续同一会话'
+                      ? '该单元已合入集成分支'
+                      : selectedUnit.humanTakeover
+                        ? '退出人工接管并恢复自动编排'
+                        : !selectedUnit.worktreePath
+                          ? '等待独立 worktree 创建后再人工接管'
+                          : '暂停该单元自动调度并直接对话接管'
                 }
               >
-                <TerminalIcon className="size-3" />
-                转入终端
+                <HandIcon className="size-3" />
+                {selectedUnit.humanTakeover ? '退出接管' : '人工接管'}
               </Button>
-            )}
-          </div>
-        )}
+              {selectedUnit.terminalChatId ? (
+                <Button size="xs" variant="outline" asChild>
+                  <a href={href.chat(selectedUnit.terminalChatId)}>
+                    <TerminalIcon className="size-3" />
+                    打开终端
+                  </a>
+                </Button>
+              ) : (
+                <Button
+                  size="xs"
+                  variant="outline"
+                  disabled={busyAction || !canMutateUnits || selectedUnit.status === 'done' || !selectedUnit.worktreePath}
+                  onClick={() => void runUnitAction(selectedUnit.id, 'resume_terminal')}
+                  title={
+                    !canMutateUnits
+                      ? '仅执行或暂停阶段可转入终端接管'
+                      : selectedUnit.status === 'done'
+                        ? '该单元已合入集成分支，无法转入终端'
+                        : '停止管道模式并在完整 tmux 终端中接续同一会话'
+                  }
+                >
+                  <TerminalIcon className="size-3" />
+                  转入终端
+                </Button>
+              )}
+            </div>
+          )}
+        </div>
       </div>
 
       {/* 子标签切换栏 */}
-      <div className="flex shrink-0 items-center gap-1 overflow-x-auto border-b px-3 py-1.5 [scrollbar-width:none]">
-        {activeTabs.map((t) => (
+      <div className="flex shrink-0 items-center justify-between gap-2 border-b px-3 py-1.5">
+        <div className="flex min-w-0 items-center gap-1 overflow-x-auto [scrollbar-width:none]">
+          {activeTabs.map((t) => (
+            <button
+              key={t.key}
+              type="button"
+              onClick={() => onTabChange(t.key)}
+              className={cn(
+                'shrink-0 rounded-lg px-2.5 py-1 text-xs font-medium transition-colors tabular-nums',
+                safeTab === t.key ? 'bg-muted text-foreground' : 'text-muted-foreground hover:bg-muted/50 hover:text-foreground',
+              )}
+            >
+              {t.label}
+            </button>
+          ))}
+        </div>
+
+        {safeTab === 'chat' && toolCount > 0 && (
           <button
-            key={t.key}
             type="button"
-            onClick={() => onTabChange(t.key)}
+            onClick={() => setOnlyKeyUpdates((v) => !v)}
             className={cn(
-              'shrink-0 rounded-lg px-2.5 py-1 text-xs font-medium transition-colors tabular-nums',
-              safeTab === t.key ? 'bg-muted text-foreground' : 'text-muted-foreground hover:bg-muted/50 hover:text-foreground',
+              'inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition-colors tabular-nums',
+              onlyKeyUpdates
+                ? 'bg-primary/12 text-primary'
+                : 'text-muted-foreground hover:bg-muted/60 hover:text-foreground',
             )}
+            title={onlyKeyUpdates ? '恢复显示全部工具调用' : '隐藏工具明细，只看关键阶段播报与对话'}
           >
-            {t.label}
+            <MessageSquareTextIcon className="size-3" />
+            {onlyKeyUpdates ? `只看进度（已藏 ${toolCount} 工具）` : `只看进度`}
           </button>
-        ))}
+        )}
       </div>
 
       {/* 内容区 */}
       {safeTab === 'chat' && (
         <div className="flex min-h-0 flex-1 flex-col">
+          {/* 派生子代理状态条（PM / 架构师 / 单元均可实时展示） */}
+          {channelSubs.length > 0 && <ChannelSubagentsStrip subs={channelSubs} />}
+
           <div ref={feedRef} onScroll={onFeedScroll} className="min-h-0 flex-1 space-y-3 overflow-y-auto p-3.5">
-            {messages.length === 0 && !isBusy ? (
+            {onlyKeyUpdates && toolCount > 0 && (
+              <div className="flex items-center justify-between gap-2 rounded-lg bg-muted/40 px-3 py-1.5 text-[11px] text-muted-foreground">
+                <span>已隐藏 {toolCount} 条工具调用，仅显示阶段播报与关键对话</span>
+                <button
+                  type="button"
+                  onClick={() => setOnlyKeyUpdates(false)}
+                  className="shrink-0 font-medium text-foreground underline-offset-2 hover:underline"
+                >
+                  展开全部
+                </button>
+              </div>
+            )}
+            {visibleMessages.length === 0 && !isBusy ? (
               <div className="flex h-full flex-col items-center justify-center gap-1.5 py-12 text-center text-xs text-muted-foreground">
                 <BotIcon className="size-6 opacity-50" />
-                <p>该角色频道尚无对话记录</p>
+                <p>{onlyKeyUpdates && toolCount > 0 ? '该频道目前均为只读调研工具调用，尚无阶段文字播报' : '该角色频道尚无对话记录'}</p>
               </div>
             ) : (
               <>
@@ -787,6 +1010,8 @@ function LeftInspectorPane({
                     author={channel === 'pm' ? '产品经理' : channel === 'architect' ? '架构师' : `${selectedUnit?.id ?? channel} 程序员`}
                     label={activeLabel}
                     since={workingSince}
+                    lastEventAt={lastEventAt}
+                    toolCount={toolCount}
                   />
                 )}
               </>
@@ -803,36 +1028,120 @@ function LeftInspectorPane({
           )}
 
           {/* 上下文门禁决策条（PM 需求确认 / 架构计划审批 / 终验合入主线） */}
-          <GateActionBar task={task} onTaskChange={onTaskChange} onRefresh={onRefresh} />
+          <GateActionBar
+            task={task}
+            onTaskChange={onTaskChange}
+            onRefresh={onRefresh}
+            onSelectChannel={onSelectChannel}
+          />
 
           {/* 底部输入区 */}
-          <div className="shrink-0 border-t bg-background p-2.5">
+          <div className="shrink-0 space-y-2 border-t bg-background p-2.5">
             {canSend ? (
-              <div className="flex items-end gap-2">
-                <Textarea
-                  rows={2}
-                  value={draft}
-                  onChange={(e) => setDraft(e.target.value)}
-                  onKeyDown={onKeyDown}
-                  placeholder={
-                    channel === 'pm'
-                      ? '补充需求细节或回答产品经理的问题…（Enter 发送，Shift+Enter 换行）'
-                      : channel === 'architect'
-                        ? '向架构师补充技术约束或调整意见…'
-                        : `向 ${selectedUnit?.id} 开发代理发送接管指令…`
-                  }
-                  className="max-h-36 min-h-10 resize-none overflow-y-auto text-sm"
-                />
-                <Button
-                  size="icon"
-                  variant="cta"
-                  disabled={sending || !draft.trim()}
-                  onClick={() => void send()}
-                  aria-label="发送消息"
-                >
-                  {sending ? <Loader2Icon className="size-4 animate-spin" /> : <SendIcon className="size-4" />}
-                </Button>
-              </div>
+              <>
+                {(showInFlightSteer || showReplanToggle || canWrapUpPlan) && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                    {showInFlightSteer ? (
+                      <div className="inline-flex items-center gap-1 rounded-lg bg-muted/55 p-0.5">
+                        <button
+                          type="button"
+                          onClick={() => setInFlightMode('interrupt')}
+                          className={cn(
+                            'rounded-md px-2 py-0.5 font-medium transition-colors',
+                            inFlightMode === 'interrupt' ? 'bg-background text-foreground shadow-xs' : 'text-muted-foreground hover:text-foreground',
+                          )}
+                          title="立即打断当前这一轮，保留调研上下文并按你的新指令继续"
+                        >
+                          打断并调整
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setInFlightMode('queue')}
+                          className={cn(
+                            'rounded-md px-2 py-0.5 font-medium transition-colors',
+                            inFlightMode === 'queue' ? 'bg-background text-foreground shadow-xs' : 'text-muted-foreground hover:text-foreground',
+                          )}
+                          title="不打断当前执行，等本轮结束后再发送"
+                        >
+                          本轮后追问
+                        </button>
+                      </div>
+                    ) : showReplanToggle ? (
+                      <div className="inline-flex items-center gap-1 rounded-lg bg-muted/55 p-0.5">
+                        <button
+                          type="button"
+                          onClick={() => setPlanChatMode('queue')}
+                          className={cn(
+                            'rounded-md px-2 py-0.5 font-medium transition-colors',
+                            planChatMode === 'queue' ? 'bg-background text-foreground shadow-xs' : 'text-muted-foreground hover:text-foreground',
+                          )}
+                        >
+                          仅提问讨论
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setPlanChatMode('replan')}
+                          className={cn(
+                            'rounded-md px-2 py-0.5 font-medium transition-colors',
+                            planChatMode === 'replan' ? 'bg-background text-foreground shadow-xs' : 'text-muted-foreground hover:text-foreground',
+                          )}
+                          title="让架构师根据你的意见重新生成拆分计划"
+                        >
+                          按意见重规划
+                        </button>
+                      </div>
+                    ) : (
+                      <span />
+                    )}
+
+                    {canWrapUpPlan && (
+                      <Button
+                        size="xs"
+                        variant="outline"
+                        disabled={sending || wrappingUp}
+                        onClick={() => void onWrapUpPlan()}
+                        className="h-6 border-primary/35 px-2 text-[11px] text-primary hover:bg-primary/10 hover:text-primary"
+                        title="打断继续扫描，保留已读上下文，让架构师立刻收敛并输出拆分方案"
+                      >
+                        {wrappingUp ? <Loader2Icon className="size-3 animate-spin" /> : <FastForwardIcon className="size-3" />}
+                        催促立即产出方案
+                      </Button>
+                    )}
+                  </div>
+                )}
+
+                <div className="flex items-end gap-2">
+                  <Textarea
+                    rows={2}
+                    value={draft}
+                    onChange={(e) => setDraftForCurrent(e.target.value)}
+                    onKeyDown={onKeyDown}
+                    placeholder={
+                      showInFlightSteer
+                        ? inFlightMode === 'interrupt'
+                          ? `${channel === 'architect' ? '架构师' : 'PM'} 正在执行中：输入新约束将立即打断并续接上下文…`
+                          : '输入追问内容（将等当前轮次结束后发送）…'
+                        : showReplanToggle && planChatMode === 'replan'
+                          ? '输入调整要求（例如合并/拆分单元、调整范围），发送后将重新生成计划…'
+                          : channel === 'pm'
+                            ? '补充需求细节或回答产品经理的问题…（Enter 发送，Shift+Enter 换行）'
+                            : channel === 'architect'
+                              ? '向架构师补充技术约束或提问…'
+                              : `向 ${selectedUnit?.id} 开发代理发送接管指令…`
+                    }
+                    className="max-h-36 min-h-10 resize-none overflow-y-auto text-sm"
+                  />
+                  <Button
+                    size="icon"
+                    variant="cta"
+                    disabled={sending || wrappingUp || !draft.trim()}
+                    onClick={() => void send()}
+                    aria-label="发送消息"
+                  >
+                    {sending ? <Loader2Icon className="size-4 animate-spin" /> : <SendIcon className="size-4" />}
+                  </Button>
+                </div>
+              </>
             ) : (
               <div className="flex items-center justify-between gap-2 rounded-lg bg-muted/45 px-3 py-2 text-xs text-muted-foreground">
                 <span>
@@ -994,40 +1303,106 @@ function WorkflowToolCard({
   )
 }
 
+function ChannelSubagentsStrip({ subs }: { subs: WorkflowSubagent[] }) {
+  const [open, setOpen] = useState(true)
+  const running = subs.filter((s) => s.status === 'running').length
+  return (
+    <Collapsible open={open} onOpenChange={setOpen} className="shrink-0 border-b bg-muted/25 px-3 py-1.5 text-xs">
+      <CollapsibleTrigger className="flex w-full items-center justify-between gap-2 text-left text-muted-foreground hover:text-foreground">
+        <span className="inline-flex items-center gap-1.5 font-medium">
+          <CpuIcon className="size-3.5 text-primary" />
+          <span>后台子代理</span>
+          <span className="font-mono text-[11px] tabular-nums">
+            {running > 0 ? `${running} 运行中 / 共 ${subs.length}` : `${subs.length} 已结束`}
+          </span>
+        </span>
+        <ChevronRightIcon className={cn('size-3.5 transition-transform', open && 'rotate-90')} />
+      </CollapsibleTrigger>
+      <CollapsibleContent className="mt-1.5 flex max-h-24 flex-wrap gap-1.5 overflow-y-auto pb-0.5">
+        {subs.map((sa) => (
+          <div
+            key={sa.id}
+            className={cn(
+              'inline-flex max-w-full items-center gap-1.5 rounded-lg border px-2 py-1 text-[11px]',
+              sa.status === 'running'
+                ? 'border-(--rc-running)/35 bg-(--rc-running)/[0.06] text-foreground'
+                : sa.status === 'error'
+                  ? 'border-(--rc-error)/35 bg-(--rc-error)/[0.05] text-(--rc-error)'
+                  : 'border-border bg-card text-muted-foreground',
+            )}
+            title={sa.description || sa.step || sa.name || sa.id}
+          >
+            {sa.status === 'running' ? (
+              <Loader2Icon className="size-3 shrink-0 animate-spin text-(--rc-running)" />
+            ) : sa.status === 'error' ? (
+              <AlertCircleIcon className="size-3 shrink-0 text-(--rc-error)" />
+            ) : (
+              <CheckCircle2Icon className="size-3 shrink-0 text-(--rc-done)" />
+            )}
+            <span className="shrink-0 font-medium">{sa.name || '子代理'}</span>
+            {(sa.description || sa.step) && <span className="max-w-44 truncate opacity-80">{sa.description || sa.step}</span>}
+          </div>
+        ))}
+      </CollapsibleContent>
+    </Collapsible>
+  )
+}
+
 function ChannelWorkingRow({
   agent,
   author,
   label,
   since,
+  lastEventAt,
+  toolCount,
 }: {
   agent: Agent
   author: string
   label: string
   since: number
+  lastEventAt?: number
+  toolCount?: number
 }) {
-  const [elapsedSec, setElapsedSec] = useState(() => Math.max(0, Math.floor((Date.now() - since) / 1000)))
+  const [now, setNow] = useState(() => Date.now())
   useEffect(() => {
-    const update = () => setElapsedSec(Math.max(0, Math.floor((Date.now() - since) / 1000)))
-    update()
-    const id = window.setInterval(update, 1000)
+    setNow(Date.now())
+    const id = window.setInterval(() => setNow(Date.now()), 1000)
     return () => window.clearInterval(id)
-  }, [since])
+  }, [since, lastEventAt])
 
   const sparkState = label.startsWith('工具:') ? 'tool' : 'think'
   const color = agentColor[agent] ?? 'var(--rc-running)'
-  const elapsed = elapsedSec >= 60 ? `${Math.floor(elapsedSec / 60)}m ${elapsedSec % 60}s` : `${elapsedSec}s`
+  const elapsed = formatElapsedCompact(now - since)
+  const hb = formatHeartbeat(lastEventAt, now)
 
   return (
-    <div className="flex items-center gap-2 rounded-xl border border-dashed border-(--rc-running)/35 bg-(--rc-running)/[0.04] px-3 py-2 text-xs">
-      <span className="inline-flex shrink-0 text-sm" style={{ color }}>
-        {agent === 'claude' ? <Spark state={sparkState} /> : <DrawnSpark state={sparkState} />}
-      </span>
-      <AgentBadge agent={agent} />
-      <span className="shrink-0 font-medium text-foreground">{author}</span>
-      <span className="min-w-0 flex-1 truncate text-muted-foreground rc-shine" style={{ '--p': color } as CSSProperties}>
-        {label}
-      </span>
-      <span className="shrink-0 font-mono text-[11px] text-muted-foreground tabular-nums">已用 {elapsed}</span>
+    <div className="space-y-1.5 rounded-xl border border-dashed border-(--rc-running)/35 bg-(--rc-running)/[0.04] px-3 py-2 text-xs">
+      <div className="flex items-center gap-2">
+        <span className="inline-flex shrink-0 text-sm" style={{ color }}>
+          {agent === 'claude' ? <Spark state={sparkState} /> : <DrawnSpark state={sparkState} />}
+        </span>
+        <AgentBadge agent={agent} />
+        <span className="shrink-0 font-medium text-foreground">{author}</span>
+        <span className="min-w-0 flex-1 truncate text-muted-foreground rc-shine" style={{ '--p': color } as CSSProperties} title={label}>
+          {label}
+        </span>
+      </div>
+      <div className="flex flex-wrap items-center justify-between gap-2 pl-6 font-mono text-[11px] text-muted-foreground tabular-nums">
+        <div className="flex items-center gap-2">
+          <span>已用 {elapsed}</span>
+          {Boolean(toolCount && toolCount > 0) && (
+            <>
+              <span>·</span>
+              <span>{toolCount} 次工具</span>
+            </>
+          )}
+        </div>
+        {hb.text && (
+          <span className={cn(hb.quiet && 'text-(--rc-waiting)')}>
+            {hb.quiet ? `等待模型输出 · ${hb.text}` : hb.text}
+          </span>
+        )}
+      </div>
     </div>
   )
 }
@@ -1145,17 +1520,20 @@ function GateActionBar({
   task,
   onTaskChange,
   onRefresh,
+  onSelectChannel,
 }: {
   task: WorkflowTask
   onTaskChange: (t: WorkflowTask) => void
   onRefresh: () => Promise<void>
+  onSelectChannel?: (ch: string, tab?: InspectorTab) => void
 }) {
   const [specText, setSpecText] = useState(task.specSummary || task.rawPrompt)
   const [showSpecEditor, setShowSpecEditor] = useState(false)
   const specDirtyRef = useRef(false)
   const lastTaskIdRef = useRef(task.id)
   const [tier, setTier] = useState(task.suggestedTier || (task.tier === 'auto' ? 'standard' : task.tier) || 'standard')
-  const [approveSuggested, setApproveSuggested] = useState(false)
+  // 测试命令授权严格绑定 task.id + planDigest，方案变更/重规划后立即自动失效，防止旧方案授权静默继承到新方案
+  const [approvedPlanKey, setApprovedPlanKey] = useState('')
   const [cleanupMerge, setCleanupMerge] = useState(true)
   const [busy, setBusy] = useState(false)
 
@@ -1186,6 +1564,15 @@ function GateActionBar({
   if (isTaskArchived(task)) return null
 
   if (task.status === 'awaiting_confirm') {
+    const latestPMSpec = extractLatestPMSpecCandidate(task.messages?.pm)
+    const specTrim = specText.trim()
+    const rawTrim = task.rawPrompt.trim()
+    const specNeedsPMRescue =
+      Boolean(latestPMSpec) &&
+      latestPMSpec !== specTrim &&
+      (specTrim === rawTrim || Boolean(task.lastError))
+    const specLenLabel = specTrim.length >= 1000 ? `${(specTrim.length / 1000).toFixed(1)}k 字` : `${specTrim.length} 字`
+
     const confirmSpec = async () => {
       setBusy(true)
       try {
@@ -1195,7 +1582,8 @@ function GateActionBar({
           tier,
         })
         onTaskChange(updated)
-        toast.success('需求已确认，架构师开始设计方案')
+        onSelectChannel?.('architect', 'chat')
+        toast.success('需求已确认，已自动切换至架构师实时视图')
       } catch (e) {
         handleActionError(e)
       } finally {
@@ -1213,11 +1601,11 @@ function GateActionBar({
             <Button
               size="xs"
               variant="ghost"
-              className="text-muted-foreground hover:text-foreground"
+              className="text-muted-foreground hover:text-foreground tabular-nums"
               onClick={() => setShowSpecEditor((v) => !v)}
             >
               <ChevronRightIcon className={cn('size-3.5 transition-transform', showSpecEditor && 'rotate-90')} />
-              {showSpecEditor ? '收起规格' : '查看/编辑规格'}
+              {showSpecEditor ? '收起规格' : `查看/编辑规格 (${specLenLabel})`}
             </Button>
             <Select value={tier} onValueChange={setTier}>
               <SelectTrigger className="h-7 w-28 text-xs">
@@ -1231,6 +1619,26 @@ function GateActionBar({
             </Select>
           </div>
         </div>
+        {specNeedsPMRescue && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-(--rc-waiting)/40 bg-background/85 px-2.5 py-2 text-[11px] text-(--rc-waiting)">
+            <span>
+              {specTrim === rawTrim
+                ? '当前规格只包含原始一句话，未带入 PM 已整理的长方案，架构师可能会重复扫描。'
+                : '检测到 PM 对话中已有更新的方案回复，可一键填入并核对。'}
+            </span>
+            <Button
+              size="xs"
+              variant="outline"
+              onClick={() => {
+                specDirtyRef.current = true
+                setSpecText(latestPMSpec)
+                setShowSpecEditor(true)
+              }}
+            >
+              填入 PM 最新方案
+            </Button>
+          </div>
+        )}
         {showSpecEditor && (
           <Textarea
             rows={5}
@@ -1254,6 +1662,8 @@ function GateActionBar({
   }
 
   if (task.status === 'awaiting_plan_approval') {
+    const planKey = task.planDigest ? `${task.id}:${task.planDigest}` : ''
+    const approveSuggested = Boolean(planKey && approvedPlanKey === planKey)
     const suggestedItems = task.units.flatMap((u) =>
       (u.suggestedTests ?? [])
         .filter((st) => Array.isArray(st?.argv) && st.argv.length > 0)
@@ -1270,7 +1680,7 @@ function GateActionBar({
         const updated = await workflowApi.approvePlan(task.id, {
           expectedVersion: task.version,
           planDigest: task.planDigest,
-          approveAllSuggestedTests: approveSuggested,
+          approveAllSuggestedTests: Boolean(planKey && approvedPlanKey === planKey),
         })
         onTaskChange(updated)
         toast.success('计划已批准，开始按依赖 DAG 并发调度开发')
@@ -1292,7 +1702,10 @@ function GateActionBar({
         {suggestedItems.length > 0 && (
           <div className="space-y-2 rounded-lg border bg-background/80 p-2.5">
             <label className="flex cursor-pointer items-center gap-2 text-foreground">
-              <Checkbox checked={approveSuggested} onCheckedChange={(v) => setApproveSuggested(v === true)} />
+              <Checkbox
+                checked={approveSuggested}
+                onCheckedChange={(v) => setApprovedPlanKey(v === true && planKey ? planKey : '')}
+              />
               <span className="font-medium">我已核对并批准以下 {suggestedItems.length} 条架构师建议的测试命令（默认不启用）</span>
             </label>
             <ul className="max-h-28 space-y-1 overflow-y-auto pl-6 font-mono text-[11px] text-muted-foreground">
@@ -1808,9 +2221,12 @@ function RightDispatchBoard({
   onUnitFilterChange,
   search,
   onSearchChange,
+  wrappingUp,
   onSelectChannel,
   onSelectChannelChat,
   onTaskChange,
+  onControl,
+  onWrapUpPlan,
   laneRefs,
 }: {
   task: WorkflowTask
@@ -1821,9 +2237,12 @@ function RightDispatchBoard({
   onUnitFilterChange: (f: UnitFilter) => void
   search: string
   onSearchChange: (s: string) => void
+  wrappingUp: boolean
   onSelectChannel: (ch: string, tab?: InspectorTab) => void
   onSelectChannelChat: (ch: string) => void
   onTaskChange: (t: WorkflowTask) => void
+  onControl: (action: 'pause' | 'resume' | 'cancel') => Promise<void>
+  onWrapUpPlan: () => Promise<void>
   laneRefs: React.MutableRefObject<Record<string, HTMLDivElement | null>>
 }) {
   const stepIdx = archStepIndex(task.architectStep)
@@ -1972,31 +2391,43 @@ function RightDispatchBoard({
           </div>
         </div>
 
-        {/* 水平 5 步进程轨 */}
+        {/* 水平 5 步进程轨（可点击跳转对应频道或产物） */}
         <ol className="grid grid-cols-5 gap-1.5">
           {ARCH_STEPS.map((s, idx) => {
             const done = stepIdx > idx || task.status === 'completed'
             const active = stepIdx === idx && task.status !== 'completed' && task.status !== 'intake' && task.status !== 'awaiting_confirm'
+            const clickTarget = () => {
+              if (s.key === 'understand' && (task.status === 'intake' || task.status === 'awaiting_confirm')) {
+                onSelectChannel('pm', 'chat')
+              } else if ((s.key === 'design' || s.key === 'dispatch') && done && (task.archArtifactId || task.planArtifactId)) {
+                onSelectChannel('architect', 'artifacts')
+              } else {
+                onSelectChannel('architect', 'chat')
+              }
+            }
             return (
-              <li
-                key={s.key}
-                className={cn(
-                  'flex items-center gap-1.5 rounded-lg border px-2 py-1.5 text-xs transition-colors',
-                  done
-                    ? 'border-(--rc-done)/30 bg-(--rc-done)/[0.05] text-foreground'
-                    : active
-                      ? 'border-primary/50 bg-primary/[0.06] font-medium text-foreground'
-                      : 'border-transparent bg-muted/45 text-muted-foreground',
-                )}
-              >
-                {done ? (
-                  <CheckCircle2Icon className="size-3.5 shrink-0 text-(--rc-done)" />
-                ) : active ? (
-                  <Loader2Icon className="size-3.5 shrink-0 animate-spin text-primary" />
-                ) : (
-                  <CircleDotIcon className="size-3.5 shrink-0 opacity-45" />
-                )}
-                <span className="truncate">{s.label}</span>
+              <li key={s.key}>
+                <button
+                  type="button"
+                  onClick={clickTarget}
+                  className={cn(
+                    'flex w-full items-center gap-1.5 rounded-lg border px-2 py-1.5 text-left text-xs transition-colors',
+                    done
+                      ? 'border-(--rc-done)/30 bg-(--rc-done)/[0.05] text-foreground hover:bg-(--rc-done)/10'
+                      : active
+                        ? 'border-primary/50 bg-primary/[0.06] font-medium text-foreground hover:bg-primary/10'
+                        : 'border-transparent bg-muted/45 text-muted-foreground hover:bg-muted/75 hover:text-foreground',
+                  )}
+                >
+                  {done ? (
+                    <CheckCircle2Icon className="size-3.5 shrink-0 text-(--rc-done)" />
+                  ) : active ? (
+                    <Loader2Icon className="size-3.5 shrink-0 animate-spin text-primary" />
+                  ) : (
+                    <CircleDotIcon className="size-3.5 shrink-0 opacity-45" />
+                  )}
+                  <span className="truncate">{s.label}</span>
+                </button>
               </li>
             )
           })}
@@ -2090,27 +2521,50 @@ function RightDispatchBoard({
         )}
       </div>
 
+      {/* 重规划期间提示条：原方案单元仍保留展示，同时醒目提示架构师正在生成新方案 */}
+      {task.status === 'planning' && task.units.length > 0 && !isTaskArchived(task) && (
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-(--rc-running)/35 bg-(--rc-running)/[0.05] px-4 py-2 text-xs">
+          <div className="flex min-w-0 items-center gap-2">
+            <Loader2Icon className="size-3.5 shrink-0 animate-spin text-(--rc-running)" />
+            <span className="truncate font-medium text-foreground">
+              架构师正在按新意见重规划（下方为上一版方案，新方案通过校验后将替换）
+            </span>
+            {task.channelActivity?.architect && (
+              <span className="hidden truncate font-mono text-[11px] text-muted-foreground md:inline">
+                · {task.channelActivity.architect}
+              </span>
+            )}
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5">
+            {channel !== 'architect' && (
+              <Button size="xs" variant="outline" onClick={() => onSelectChannel('architect', 'chat')}>
+                查看进度
+              </Button>
+            )}
+            <Button
+              size="xs"
+              variant="outline"
+              disabled={wrappingUp}
+              onClick={() => void onWrapUpPlan()}
+              className="border-primary/35 text-primary hover:bg-primary/10 hover:text-primary"
+            >
+              {wrappingUp ? <Loader2Icon className="size-3 animate-spin" /> : <FastForwardIcon className="size-3" />}
+              催促立即产出方案
+            </Button>
+          </div>
+        </div>
+      )}
+
       {/* 3. 主调度区 */}
       {task.units.length === 0 ? (
-        <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2 p-8 text-center">
-          {task.status === 'intake' || task.status === 'planning' ? (
-            <Loader2Icon className="size-7 animate-spin text-primary" />
-          ) : (
-            <Code2Icon className="size-7 text-muted-foreground/50" />
-          )}
-          <p className="text-sm font-medium text-foreground">
-            {task.status === 'intake'
-              ? '产品经理正在分析需求'
-              : task.status === 'awaiting_confirm'
-                ? '请在左侧确认需求规格，确认后架构师将开始拆分特性与执行单元'
-                : task.status === 'planning'
-                  ? '架构师正在设计架构与并发 DAG 计划…'
-                  : '当前暂无执行单元'}
-          </p>
-          <p className="max-w-md text-xs text-muted-foreground">
-            特性与执行单元数量不受固定上限限制，架构师会根据任务复杂度自由编排并行与串行依赖。
-          </p>
-        </div>
+        <StageProgressPanel
+          task={task}
+          currentChannel={channel}
+          wrappingUp={wrappingUp}
+          onSelectChannel={onSelectChannel}
+          onControl={onControl}
+          onWrapUpPlan={onWrapUpPlan}
+        />
       ) : boardView === 'dag' ? (
         <div className="min-h-0 flex-1">
           <Suspense
@@ -2446,7 +2900,7 @@ function MobileWaitingList({
     <div className="space-y-3">
       {hasGate && (
         <div className="overflow-hidden rounded-xl border border-(--rc-waiting)/50">
-          <GateActionBar task={task} onTaskChange={onTaskChange} onRefresh={onRefresh} />
+          <GateActionBar task={task} onTaskChange={onTaskChange} onRefresh={onRefresh} onSelectChannel={(ch) => onOpenChannel(ch)} />
         </div>
       )}
       {pendingPerms.map((p) => (
@@ -2469,6 +2923,311 @@ function MobileWaitingList({
           </div>
         </div>
       ))}
+    </div>
+  )
+}
+
+function formatClock(ts: number): string {
+  if (!ts) return ''
+  const d = new Date(ts)
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
+}
+
+function cleanMilestonePreview(text: string): string {
+  const cut = text.indexOf('<wf-plan>')
+  const body = (cut >= 0 ? text.slice(0, cut) : text).trim()
+  return body.replace(/\n{3,}/g, '\n\n')
+}
+
+// 右栏规划/需求期实时进展面板：替代原先空白转圈，直接呈现当前活跃角色、耗时、心跳、子代理、阶段播报与最近工具足迹
+function StageProgressPanel({
+  task,
+  currentChannel,
+  wrappingUp,
+  onSelectChannel,
+  onControl,
+  onWrapUpPlan,
+}: {
+  task: WorkflowTask
+  currentChannel: string
+  wrappingUp: boolean
+  onSelectChannel: (ch: string, tab?: InspectorTab) => void
+  onControl: (action: 'pause' | 'resume' | 'cancel') => Promise<void>
+  onWrapUpPlan: () => Promise<void>
+}) {
+  const archived = isTaskArchived(task)
+  const activeCh: 'pm' | 'architect' =
+    task.channelActivity?.architect ||
+    task.status === 'planning' ||
+    task.status === 'awaiting_plan_approval' ||
+    task.status === 'integrating' ||
+    task.status === 'final_review' ||
+    task.status === 'awaiting_merge' ||
+    (task.pmStep === 'done' && task.status !== 'intake' && task.status !== 'awaiting_confirm')
+      ? 'architect'
+      : 'pm'
+
+  const msgs = task.messages?.[activeCh] ?? []
+  const hasStreamingMsg = msgs.some((m) => m.streaming)
+  const subs = task.channelSubagents?.[activeCh] ?? []
+  const runningSubs = subs.filter((s) => s.status === 'running').length
+  const roleCfg = activeCh === 'pm' ? task.roleConfig.pm : task.roleConfig.architect
+  const roleName = activeCh === 'pm' ? '产品经理（PM）' : '架构师'
+  const actLabel =
+    task.channelActivity?.[activeCh] ||
+    (task.status === 'intake' ? '正在分析需求…' : task.status === 'planning' ? '正在设计架构与并发 DAG 计划…' : '')
+  const isRunning = !archived && Boolean(actLabel)
+  const startedAt = channelStartedAtOf(task, activeCh) || msgs[0]?.at || task.updatedAt
+  const lastEventAt = Math.max(msgs[msgs.length - 1]?.at || 0, task.updatedAt || 0)
+
+  const [now, setNow] = useState(() => Date.now())
+  useEffect(() => {
+    if (!isRunning) return
+    setNow(Date.now())
+    const id = window.setInterval(() => setNow(Date.now()), 1000)
+    return () => window.clearInterval(id)
+  }, [isRunning, startedAt, lastEventAt])
+
+  const { toolCount, milestones, recentTools } = useMemo(() => {
+    const tools: WorkflowMsg[] = []
+    const notes: WorkflowMsg[] = []
+    for (const m of msgs) {
+      if (m.role === 'tool') {
+        tools.push(m)
+      } else if ((m.role === 'assistant' || m.role === 'system') && m.text.trim()) {
+        notes.push(m)
+      }
+    }
+    return {
+      toolCount: tools.length,
+      milestones: notes.slice(-5).reverse(),
+      recentTools: tools
+        .slice(-6)
+        .reverse()
+        .map((m) => ({ msg: m, info: parseWorkflowTool(m.toolName, m.text, task.projectPath) })),
+    }
+  }, [msgs, task.projectPath])
+
+  const hb = formatHeartbeat(lastEventAt, now)
+  const sparkState = actLabel.startsWith('工具:') ? 'tool' : 'think'
+  const color = agentColor[roleCfg.agent] ?? 'var(--rc-running)'
+
+  const headline =
+    task.status === 'intake'
+      ? '产品经理正在分析需求与排查仓库背景'
+      : task.status === 'awaiting_confirm'
+        ? '需求待确认 · 确认后架构师将开始拆解执行单元'
+        : task.status === 'planning'
+          ? '架构师正在深度调研代码并设计并发拆解方案'
+          : task.status === 'paused'
+            ? '任务已暂停 · 可随时恢复续跑'
+            : task.status === 'cancelled'
+              ? '任务已取消'
+              : '当前暂无执行单元'
+
+  return (
+    <div className="min-h-0 flex-1 overflow-y-auto p-4">
+      <div className="mx-auto max-w-2xl space-y-4">
+        {/* 1. 实时状态总览卡 */}
+        <div className="space-y-3 rounded-xl border bg-card p-4">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="flex min-w-0 items-start gap-2.5">
+              <div className="mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-lg bg-muted/60">
+                {isRunning ? (
+                  <span className="inline-flex text-base" style={{ color }}>
+                    {roleCfg.agent === 'claude' ? <Spark state={sparkState} /> : <DrawnSpark state={sparkState} />}
+                  </span>
+                ) : (
+                  <Code2Icon className="size-4 text-muted-foreground" />
+                )}
+              </div>
+              <div className="min-w-0">
+                <h3 className="text-sm font-medium text-foreground">{headline}</h3>
+                <div className="mt-1 flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
+                  <AgentBadge agent={roleCfg.agent} />
+                  <span className="font-medium text-foreground">{roleName}</span>
+                  {roleCfg.model && <span className="font-mono text-[11px]">{roleCfg.model}</span>}
+                  {roleCfg.effort && <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px]">{roleCfg.effort}</span>}
+                </div>
+              </div>
+            </div>
+
+            <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+              {currentChannel !== activeCh && (
+                <Button size="xs" variant="outline" onClick={() => onSelectChannel(activeCh, 'chat')}>
+                  <MessageSquareTextIcon className="size-3" />
+                  在左侧查看{activeCh === 'pm' ? ' PM' : '架构师'}
+                </Button>
+              )}
+              {!archived && task.status === 'planning' && isRunning && (
+                <Button
+                  size="xs"
+                  variant="outline"
+                  disabled={wrappingUp}
+                  onClick={() => void onWrapUpPlan()}
+                  className="border-primary/35 text-primary hover:bg-primary/10 hover:text-primary"
+                >
+                  {wrappingUp ? <Loader2Icon className="size-3 animate-spin" /> : <FastForwardIcon className="size-3" />}
+                  催促立即产出方案
+                </Button>
+              )}
+              {!archived && task.status === 'paused' && (
+                <Button size="xs" variant="cta" onClick={() => void onControl('resume')}>
+                  <PlayIcon className="size-3" />
+                  恢复执行
+                </Button>
+              )}
+            </div>
+          </div>
+
+          {isRunning && (
+            <div className="space-y-2 rounded-lg border border-dashed border-(--rc-running)/35 bg-(--rc-running)/[0.04] px-3 py-2.5 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <span className="min-w-0 flex-1 truncate font-medium text-foreground rc-shine" style={{ '--p': color } as CSSProperties} title={actLabel}>
+                  {actLabel}
+                </span>
+                {hasStreamingMsg ? (
+                  <span className="shrink-0 font-mono text-[11px] text-(--rc-done) tabular-nums">正在输出…</span>
+                ) : hb.text ? (
+                  <span className={cn('shrink-0 font-mono text-[11px] tabular-nums', hb.quiet ? 'text-(--rc-waiting)' : 'text-(--rc-done)')}>
+                    {hb.quiet ? `模型思考中 · ${hb.text}` : hb.text}
+                  </span>
+                ) : null}
+              </div>
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11px] text-muted-foreground tabular-nums">
+                <span>已运行 {formatElapsedCompact(now - startedAt)}</span>
+                <span>·</span>
+                <span>已调 {toolCount} 次工具</span>
+                {subs.length > 0 && (
+                  <>
+                    <span>·</span>
+                    <span className={runningSubs > 0 ? 'font-medium text-(--rc-running)' : undefined}>
+                      {runningSubs > 0 ? `${runningSubs} 个后台子代理运行中` : `${subs.length} 个子代理已完成`}
+                    </span>
+                  </>
+                )}
+              </div>
+            </div>
+          )}
+
+          {(task.waitingReason || task.lastError) && (
+            <p
+              className={cn(
+                'rounded-lg px-3 py-2 text-xs leading-relaxed',
+                task.lastError ? 'bg-(--rc-error)/8 text-(--rc-error)' : 'bg-(--rc-waiting)/10 text-(--rc-waiting)',
+              )}
+            >
+              {task.waitingReason || task.lastError}
+            </p>
+          )}
+        </div>
+
+        {/* 2. 后台子代理进展（如有） */}
+        {subs.length > 0 && (
+          <div className="space-y-2 rounded-xl border bg-card p-3.5">
+            <div className="flex items-center justify-between gap-2 text-xs font-medium text-muted-foreground">
+              <span className="inline-flex items-center gap-1.5">
+                <CpuIcon className="size-3.5 text-primary" />
+                派生子代理（{subs.length}）
+              </span>
+              {runningSubs > 0 && <span className="text-(--rc-running) tabular-nums">{runningSubs} 并发运行中</span>}
+            </div>
+            <div className="grid gap-1.5 sm:grid-cols-2">
+              {subs.map((sa) => (
+                <div key={sa.id} className="flex items-center justify-between gap-2 rounded-lg bg-muted/35 px-2.5 py-2 text-xs">
+                  <div className="min-w-0">
+                    <div className="truncate font-medium text-foreground">{sa.name || '子代理'}</div>
+                    {(sa.description || sa.step) && (
+                      <div className="truncate text-[11px] text-muted-foreground">{sa.description || sa.step}</div>
+                    )}
+                  </div>
+                  <Badge variant={sa.status === 'done' ? 'secondary' : 'outline'} className="shrink-0 text-[10px]">
+                    {sa.status === 'running' ? '运行中' : sa.status === 'done' ? '已完成' : '异常'}
+                  </Badge>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* 3. 阶段进展播报（提炼人话进展，避免被几百条工具调用淹没） */}
+        {milestones.length > 0 && (
+          <div className="space-y-2 rounded-xl border bg-card p-3.5">
+            <div className="flex items-center justify-between gap-2 text-xs">
+              <span className="inline-flex items-center gap-1.5 font-medium text-muted-foreground">
+                <MessageSquareTextIcon className="size-3.5" />
+                最新阶段播报（最近 {milestones.length} 条）
+              </span>
+              <button
+                type="button"
+                onClick={() => onSelectChannel(activeCh, 'chat')}
+                className="text-[11px] text-muted-foreground hover:text-foreground hover:underline"
+              >
+                查看完整对话
+              </button>
+            </div>
+            <ol className="space-y-2">
+              {milestones.map((m, idx) => (
+                <li
+                  key={m.id}
+                  className={cn(
+                    'rounded-lg px-3 py-2 text-xs leading-relaxed',
+                    m.role === 'system'
+                      ? m.isError
+                        ? 'bg-(--rc-error)/8 text-(--rc-error)'
+                        : 'bg-muted/40 text-muted-foreground'
+                      : idx === 0
+                        ? 'bg-primary/[0.06] text-foreground'
+                        : 'bg-muted/30 text-muted-foreground',
+                  )}
+                >
+                  <div className="mb-1 flex items-center justify-between gap-2 text-[11px] text-muted-foreground tabular-nums">
+                    <span className="font-medium text-foreground">
+                      {idx === 0 && m.role === 'assistant' ? '最新播报' : m.author || roleName}
+                    </span>
+                    <span className="font-mono">{formatClock(m.at)}</span>
+                  </div>
+                  <p className="line-clamp-3 whitespace-pre-wrap break-words">{cleanMilestonePreview(m.text)}</p>
+                </li>
+              ))}
+            </ol>
+          </div>
+        )}
+
+        {/* 4. 最近工具足迹（直观看到正在读哪些文件/跑什么调研命令） */}
+        {recentTools.length > 0 && (
+          <div className="space-y-2 rounded-xl border bg-card p-3.5">
+            <div className="flex items-center justify-between gap-2 text-xs">
+              <span className="inline-flex items-center gap-1.5 font-medium text-muted-foreground">
+                <WrenchIcon className="size-3.5" />
+                最近调研足迹（共 {toolCount} 次工具调用）
+              </span>
+              <button
+                type="button"
+                onClick={() => onSelectChannel(activeCh, 'chat')}
+                className="text-[11px] text-muted-foreground hover:text-foreground hover:underline"
+              >
+                在左栏展开明细
+              </button>
+            </div>
+            <ul className="divide-y rounded-lg border bg-muted/20">
+              {recentTools.map(({ msg, info }) => (
+                <li key={msg.id} className="flex items-center gap-2 px-2.5 py-1.5 text-xs">
+                  <span className="inline-flex shrink-0" style={{ color: toolColor(info.canonicalName) }}>
+                    {toolIcon(info.canonicalName)}
+                  </span>
+                  <span className="shrink-0 font-mono text-[11px] font-medium text-foreground">{info.displayName}</span>
+                  <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-muted-foreground" title={info.summary}>
+                    {info.summary}
+                  </span>
+                  <span className="shrink-0 font-mono text-[10px] text-muted-foreground/80 tabular-nums">{timeAgo(msg.at)}</span>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+      </div>
     </div>
   )
 }
