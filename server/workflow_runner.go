@@ -26,7 +26,7 @@ import (
 // 多方并行只读审查与终验统一使用原生无头 + 原生结构化 JSON Schema 输出：
 //   - codex:             codex exec -s read-only --ephemeral --output-schema <f> -o <out> -   (stdin)
 //   - claude / reclaude: reclaude -p --permission-mode dontAsk --output-format json --json-schema <schema>  (stdin)
-//   - agy:               agy --mode plan --sandbox --output-format json --json-schema <schema> -p <prompt|file ref>
+//   - agy:               agy --mode plan --sandbox --settings <只读命令白名单> --output-format json --json-schema <schema> -p <prompt|file ref>
 
 type StreamTurnResult struct {
 	SessionID        string
@@ -640,6 +640,69 @@ func (c *claudeStreamSession) Close() error {
 // 2. AGY (Antigravity / Gemini Neon) 双向常驻 stream-json
 // ============================================================================
 
+// agy 无头运行（-p）时没法弹窗要命令权限：没在 permissions.allow 里的 run_command 会被直接拒掉，
+// 而且整轮立刻结束（result 仍是 SUCCESS、response 为空，只多一个 denied_actions）。
+// PM / 架构师 / 审查员都跑在 plan + --sandbox 下，沙箱在系统层面挡写文件，agy 自己也会拦 find -delete、重定向这类写法，
+// 所以这里放一份常用只读命令白名单（按词前缀匹配，复合命令逐段检查）。
+// 注意 --settings 里的 permissions 会整个替换用户 settings.json 里那份 allow，正好不把用户给交互会话开的部署类命令带进来。
+var agyPlanReadOnlyCommands = []string{
+	"ls", "cat", "head", "tail", "wc", "pwd", "tree", "file", "stat", "du", "which", "echo",
+	"basename", "dirname", "realpath", "sort", "uniq", "cut", "diff", "cmp", "jq", "nl", "column",
+	"grep", "egrep", "fgrep", "rg", "find", "fd",
+	"git log", "git show", "git diff", "git status", "git ls-files", "git ls-tree", "git grep",
+	"git blame", "git rev-parse", "git describe", "git shortlog", "git cat-file", "git merge-base", "git rev-list",
+}
+
+func agyPlanReadOnlySettings() string {
+	allow := make([]string, 0, len(agyPlanReadOnlyCommands))
+	for _, c := range agyPlanReadOnlyCommands {
+		allow = append(allow, "command("+c+")")
+	}
+	raw, _ := json.Marshal(map[string]any{"permissions": map[string]any{"allow": allow}})
+	return string(raw)
+}
+
+// agyDeniedToolTarget 从 state=ERROR 的工具步骤里认出「权限检查没过」那种，返回被拒的命令（别的工具就返回工具名）。
+func agyDeniedToolTarget(toolName string, info json.RawMessage) (string, bool) {
+	var ti struct {
+		Parameters map[string]any `json:"parameters"`
+		Error      *struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(info, &ti) != nil || ti.Error == nil {
+		return "", false
+	}
+	msg := strings.ToLower(ti.Error.Message)
+	if !strings.Contains(msg, "permission check failed") && !strings.Contains(msg, "denied permission") {
+		return "", false
+	}
+	if cl, ok := ti.Parameters["CommandLine"].(string); ok && strings.TrimSpace(cl) != "" {
+		return strings.TrimSpace(cl), true
+	}
+	return toolName, true
+}
+
+// agyMaxDeniedContinues 一轮里因命令被自动拒绝而替模型续跑的最多次数
+const agyMaxDeniedContinues = 3
+
+func agyDeniedContinuePrompt(denied []string, planMode bool) string {
+	var b strings.Builder
+	b.WriteString("[系统提示] 刚才的命令被自动拒绝了：当前是无头运行，没法弹窗向用户申请命令权限，这一步没有执行。")
+	if len(denied) > 0 {
+		b.WriteString("被拒的命令：\n")
+		for _, d := range denied {
+			b.WriteString("- `" + oneLine(d, 300) + "`\n")
+		}
+	}
+	b.WriteString("不要重试这些命令，也不要换个写法绕过。请改用内置工具（view_file、list_dir、grep_search、find_by_name）继续完成刚才的任务。")
+	if planMode {
+		b.WriteString("单条只读命令（ls、cat、head、grep、rg、find、git log / show / diff / status 等）可以直接用，别用管道或 && 串上不在这个范围里的命令。")
+	}
+	b.WriteString("如果确实非跑某条命令不可，就在回复里说明需要哪条命令、为什么，然后结束本轮。")
+	return b.String()
+}
+
 type agyStreamSession struct {
 	cmd     *exec.Cmd
 	stdin   io.WriteCloser
@@ -675,7 +738,7 @@ func startAgyStreamSession(ctx context.Context, bin string, opts StreamStartOpts
 	case "bypassPermissions":
 		args = append(args, "--dangerously-skip-permissions")
 	case "plan":
-		args = append(args, "--mode", "plan", "--sandbox")
+		args = append(args, "--mode", "plan", "--sandbox", "--settings", agyPlanReadOnlySettings())
 	case "accept-edits", "acceptEdits":
 		args = append(args, "--mode", "accept-edits")
 	case "", "auto":
@@ -826,6 +889,9 @@ func (a *agyStreamSession) SendTurn(ctx context.Context, text string) (StreamTur
 		curMsgID = ""
 	}
 	defer finishMsg()
+	// 本轮（含替模型续跑的几次）里被无头权限检查拒掉的命令
+	var denied []string
+	continues := 0
 
 	for {
 		select {
@@ -869,6 +935,10 @@ func (a *agyStreamSession) SendTurn(ctx context.Context, text string) (StreamTur
 					Status         string `json:"status"`
 					Response       string `json:"response"`
 					Error          string `json:"error"`
+					DeniedActions  []struct {
+						Action      string `json:"action"`
+						DisplayName string `json:"display_name"`
+					} `json:"denied_actions"`
 				} `json:"result"`
 			}
 			if json.Unmarshal([]byte(line), &ev) != nil {
@@ -932,6 +1002,11 @@ func (a *agyStreamSession) SendTurn(ctx context.Context, text string) (StreamTur
 							At:       time.Now().UnixMilli(),
 						})
 					}
+					if su.State == "ERROR" {
+						if d, ok := agyDeniedToolTarget(su.ToolName, su.ToolInfo); ok {
+							denied = append(denied, d)
+						}
+					}
 					if su.ToolName == "invoke_subagent" {
 						subID := fmt.Sprintf("agy-step-%d", su.StepIndex)
 						st := "running"
@@ -968,6 +1043,41 @@ func (a *agyStreamSession) SendTurn(ctx context.Context, text string) (StreamTur
 				errText := ev.Result.Error
 				if isErr && errText == "" {
 					errText = "agy turn status: " + ev.Result.Status
+				}
+				// 无头模式下命令被自动拒绝时 agy 会直接收掉整轮（仍报 SUCCESS），模型根本没机会接着干。
+				// 这里替它续一句话让它换只读工具接着做；续够次数还被拒就当出错报上去，别把半截开场白当成回复。
+				if !isErr && (len(ev.Result.DeniedActions) > 0 || len(denied) > 0) {
+					what := strings.Join(denied, "；")
+					if what == "" {
+						for _, d := range ev.Result.DeniedActions {
+							what += d.DisplayName + "(" + d.Action + ") "
+						}
+						what = strings.TrimSpace(what)
+					}
+					if continues >= agyMaxDeniedContinues {
+						errText = fmt.Sprintf("agy 连续 %d 次因命令权限被自动拒绝（无头模式没法弹窗授权），最后被拒的是：%s", continues+1, oneLine(what, 300))
+						return StreamTurnResult{SessionID: a.SessionID(), Text: resp, ActualModel: a.opts.Endpoint.Model, IsError: true, Error: errText}, nil
+					}
+					continues++
+					if a.opts.CB.OnMsg != nil {
+						a.opts.CB.OnMsg(WorkflowMsg{
+							ID:      "s-" + randHexStr(8),
+							Role:    "system",
+							Agent:   agentAgy,
+							Text:    "命令被自动拒绝（无头模式没法弹窗授权）：" + oneLine(what, 300) + "。已让它改用只读工具接着做。",
+							IsError: true,
+							At:      time.Now().UnixMilli(),
+						})
+					}
+					follow := agyDeniedContinuePrompt(denied, a.opts.Endpoint.PermissionMode == "plan")
+					denied = nil
+					if err := a.writeLine(ctx, map[string]any{
+						"event":   "user",
+						"message": map[string]any{"role": "user", "content": follow},
+					}); err != nil {
+						return StreamTurnResult{SessionID: a.SessionID(), Text: textBuf.String(), IsError: true, Error: err.Error()}, fmt.Errorf("写入 agy stdin 失败: %w", err)
+					}
+					continue
 				}
 				return StreamTurnResult{
 					SessionID:   a.SessionID(),
@@ -1684,6 +1794,7 @@ func runAgyHeadlessJSON(ctx context.Context, bin string, opts HeadlessReviewOpts
 	args := []string{
 		"--mode", "plan",
 		"--sandbox",
+		"--settings", agyPlanReadOnlySettings(),
 		"--output-format", "json",
 		"--json-schema", schemaFile,
 	}
@@ -1725,6 +1836,10 @@ func runAgyHeadlessJSON(ctx context.Context, bin string, opts HeadlessReviewOpts
 		Response         string          `json:"response"`
 		Error            string          `json:"error"`
 		StructuredOutput json.RawMessage `json:"structured_output"`
+		DeniedActions    []struct {
+			Action      string `json:"action"`
+			DisplayName string `json:"display_name"`
+		} `json:"denied_actions"`
 	}
 	if err := json.Unmarshal([]byte(rawOut), &doc); err != nil {
 		return HeadlessReviewOutput{RawLog: rawOut}, fmt.Errorf("解析 agy 审查 JSON 失败: %w", err)
@@ -1738,6 +1853,9 @@ func runAgyHeadlessJSON(ctx context.Context, bin string, opts HeadlessReviewOpts
 		so = json.RawMessage(strings.TrimSpace(doc.Response))
 	}
 	if !isNonEmptyJSONObject(so) {
+		if len(doc.DeniedActions) > 0 {
+			return HeadlessReviewOutput{RawLog: rawOut + "\n" + rawErr}, fmt.Errorf("agy 审查中途有命令被自动拒绝（无头模式没法弹窗授权），这一轮直接结束了: %s", oneLine(rawErr, 200))
+		}
 		return HeadlessReviewOutput{RawLog: rawOut}, errors.New("agy 未返回合法非空 structured_output")
 	}
 	return HeadlessReviewOutput{
