@@ -145,8 +145,13 @@ func parseDialog(text string) (TUIDialog, bool) {
 		q--
 	}
 	qEnd := q
-	for q >= 0 && lines[q] != "" && qEnd-q < 4 && !dialogRuleRe.MatchString(lines[q]) && !dialogBarRe.MatchString(lines[q]) {
+	for q >= 0 && lines[q] != "" && qEnd-q < 4 && !dialogRuleRe.MatchString(lines[q]) && !dialogBarRe.MatchString(lines[q]) && !dialogTopRe.MatchString(lines[q]) {
 		q--
+	}
+	// 紧凑的框（2.1.352 起的「Switch model?」这些，窄一点的窗格里也会这样）：标题、正文、问句之间没有空行，
+	// 一路收到了框顶那道线。线下面第一行是标题，不算进问句：不然标题是空的，switchYes 认不出，切模型一直等人点
+	if q >= 0 && dialogTopRe.MatchString(lines[q]) && qEnd > q+1 {
+		q++
 	}
 	var qs []string
 	for i := q + 1; i <= qEnd; i++ {

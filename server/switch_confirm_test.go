@@ -59,6 +59,48 @@ func TestSwitchConfirmParse(t *testing.T) {
 	}
 }
 
+// claude 2.1.352 在 Orca 终端里抓下来的（2026-12-19，会话正忙时网页上切了 opus）：框里标题、正文、问句之间没有空行，
+// 下面多了一行按键提示。以前问句一路往上收到框顶那道 ▔，标题是空的，switchYes 认不出，网页上一直弹卡片让人点
+const switchModelCompactPane = `⏺ Write(voice_test.go)
+  ⎿  Wrote 310 lines to voice_test.go
+✳ Caramelizing… (8m 12s · ↓ 49.8k tokens · deep in thought with xhigh effort)
+  ⎿  Tip: Use /btw to ask a side question without interrupting Claude
+▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+  Switch model?
+  Your next response will be slower and use more tokens
+  This conversation is cached for the current model. Switching to Opus 5.5 means the full history gets re-read.
+  ❯ 1. Yes, switch to Opus 5.5
+    2. No, go back
+  enter to confirm · esc to cancel
+`
+
+func TestSwitchConfirmParseCompact(t *testing.T) {
+	d, ok := parseDialog(switchModelCompactPane)
+	if !ok || d.Title != "Switch model?" || d.Body != "" || d.Hint != "enter to confirm · esc to cancel" ||
+		d.Question != "Your next response will be slower and use more tokens This conversation is cached for the current model. Switching to Opus 5.5 means the full history gets re-read." {
+		t.Fatalf("对话框 = %+v", d)
+	}
+	if yes, ok := switchYes(d); !ok || yes.N != 1 || yes.Label != "Yes, switch to Opus 5.5" {
+		t.Fatalf("是 = %+v %v", yes, ok)
+	}
+
+	// 窄窗格里说明折成两行：问句收满四行停在标题上，标题照样要认出来
+	narrow := strings.Replace(switchModelCompactPane, "current model. Switching", "current model.\n  Switching", 1)
+	if d, ok := parseDialog(narrow); !ok || d.Title != "Switch model?" {
+		t.Fatalf("折行的 = %+v", d)
+	}
+	// 框顶是 ─ 的紧凑框也一样
+	rule := strings.ReplaceAll(switchModelCompactPane, "▔", "─")
+	if d, ok := parseDialog(rule); !ok || d.Title != "Switch model?" {
+		t.Fatalf("─ 框顶的 = %+v", d)
+	}
+	// 框里只有一句问句（没有标题）：还是问句，不当标题
+	single := "▔▔▔▔▔▔▔▔▔▔▔▔\n  Do you want to proceed?\n  ❯ 1. Yes\n    2. No\n"
+	if d, ok := parseDialog(single); !ok || d.Title != "" || d.Question != "Do you want to proceed?" || d.Approve != 1 {
+		t.Fatalf("只有问句的 = %+v", d)
+	}
+}
+
 // fakeSwitchTUI：弹着「Switch model?」的假 TUI，回车就把光标所在的号写进 out、换成输入框。stuck = 回车没反应
 func fakeSwitchTUI(out string, stuck bool) string {
 	enter := `echo $cur > ` + shq(out) + `
