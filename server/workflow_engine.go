@@ -207,10 +207,20 @@ func (h *workflowHub) clearAllChannelActivityLocked(taskID string) {
 	}
 }
 
+const wfArchivePausedReason = "已归档并暂停"
+
+var errTaskArchived = errors.New("任务已归档，请先取消归档后再操作")
+
 func (h *workflowHub) isDeleting(taskID string) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return h.taskOps[taskID] == "delete"
+}
+
+func (h *workflowHub) isArchiving(taskID string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.taskOps[taskID] == "archive"
 }
 
 func (h *workflowHub) isMerging(taskID string) bool {
@@ -358,6 +368,128 @@ func (h *workflowHub) stopUnitTerminalChat(chatID string) error {
 	}
 	h.s.tmuxSessions()
 	return nil
+}
+
+func quiesceTaskRunsLocked(t *WorkflowTask, reason string, now int64) {
+	t.ChannelActivity = nil
+	t.PMRunID = ""
+	t.ArchitectRunID = ""
+	for _, r := range t.Runs {
+		if r.State == wfRunLaunching || r.State == wfRunRunning {
+			r.State = wfRunInterrupted
+			r.Error = reason
+			r.FinishedAt = now
+		}
+	}
+}
+
+func pauseTaskStateLocked(t *WorkflowTask, reason string, now int64) {
+	if t.Status != wfTaskPaused && t.Status != wfTaskPausing {
+		t.PausedFromStatus = t.Status
+	}
+	t.Status = wfTaskPaused
+	t.WaitingReason = reason
+	quiesceTaskRunsLocked(t, reason, now)
+	for _, u := range t.Units {
+		if u.Status != wfUnitDone && u.Status != wfUnitCancelled {
+			u.Generation++
+			u.ActiveRunID = ""
+			switch u.Status {
+			case wfUnitPreparing, wfUnitCoding, wfUnitTesting, wfUnitReviewing, wfUnitAggregating, wfUnitMerging:
+				u.Status = wfUnitPaused
+				u.ActiveActor = "none"
+			}
+		}
+	}
+	recomputeFeatureStatuses(t)
+}
+
+// archiveTask 归档或取消归档任务；归档时保持全部消息/产物/git 分支不变，仅停止接管终端与活跃执行器（活跃任务同时转入 paused）。
+func (h *workflowHub) archiveTask(taskID string, archived bool) (*WorkflowTask, error) {
+	op := "archive"
+	if !archived {
+		op = "unarchive"
+	}
+	if err := h.beginTaskOp(taskID, op); err != nil {
+		return nil, err
+	}
+	defer h.endTaskOp(taskID)
+
+	snap, ok := h.store.get(taskID)
+	if !ok {
+		return nil, os.ErrNotExist
+	}
+	if !archived {
+		if snap.ArchivedAt == 0 {
+			return snap, nil
+		}
+		updated, err := h.store.update(taskID, 0, func(t *WorkflowTask) error {
+			if t.ArchivedAt == 0 {
+				return nil
+			}
+			t.ArchivedAt = 0
+			if t.Status == wfTaskPaused && t.WaitingReason == wfArchivePausedReason {
+				t.WaitingReason = "已从归档恢复，点击「继续」可继续执行"
+			}
+			return nil
+		})
+		if err == nil && updated != nil {
+			h.broadcastTask(updated)
+		}
+		return updated, err
+	}
+
+	if snap.ArchivedAt > 0 {
+		return snap, nil
+	}
+	if snap.Status == wfTaskMerging {
+		return nil, errors.New("主线合入正在进行中，禁止归档任务")
+	}
+	// 先停所有已绑定接管终端（任一失败直接中止，不杀其他正在运行的单元）
+	stoppedTerms := map[string]bool{}
+	for _, u := range snap.Units {
+		if u.TerminalChatID != "" {
+			if serr := h.stopUnitTerminalChat(u.TerminalChatID); serr != nil {
+				return nil, fmt.Errorf("停止单元 %s 的接管终端失败，已中止归档以保留终端引用: %w", u.ID, serr)
+			}
+			stoppedTerms[u.TerminalChatID] = true
+		}
+	}
+	h.markTaskCancelling(taskID)
+	h.cancelActiveForTask(taskID)
+	updated, err := h.store.update(taskID, 0, func(t *WorkflowTask) error {
+		if t.ArchivedAt > 0 {
+			return nil
+		}
+		if t.Status == wfTaskMerging {
+			return errors.New("主线合入正在进行中，禁止归档任务")
+		}
+		for _, u := range t.Units {
+			if u.TerminalChatID != "" {
+				if !stoppedTerms[u.TerminalChatID] {
+					return fmt.Errorf("单元 %s 存在未停止的接管终端 %s，请重试归档", u.ID, u.TerminalChatID)
+				}
+				u.TerminalChatID = ""
+				u.HumanTakeover = false
+				u.Generation++
+			}
+		}
+		now := time.Now().UnixMilli()
+		switch t.Status {
+		case wfTaskCompleted, wfTaskCancelled, wfTaskFailed,
+			wfTaskAwaitingConfirm, wfTaskAwaitingPlanApproval, wfTaskAwaitingMerge,
+			wfTaskPaused:
+			quiesceTaskRunsLocked(t, "任务已归档", now)
+		default:
+			pauseTaskStateLocked(t, wfArchivePausedReason, now)
+		}
+		t.ArchivedAt = now
+		return nil
+	})
+	if err == nil && updated != nil {
+		h.broadcastTask(updated)
+	}
+	return updated, err
 }
 
 // deleteTask 原子认领任务级 delete 独占锁；先停所有已绑定接管终端（失败直接中止，不杀正在运行的单元执行器），再排干后台执行器与清理目录。
@@ -561,7 +693,7 @@ func (h *workflowHub) recoverOnStart() {
 		if changed {
 			_, _ = h.store.put(t)
 		}
-		if t.Status == wfTaskExecuting {
+		if t.Status == wfTaskExecuting && t.ArchivedAt == 0 {
 			toSchedule = append(toSchedule, t.ID)
 		}
 	}
@@ -1295,6 +1427,9 @@ func (h *workflowHub) sendChannelMessage(taskID, channel, text string) (*Workflo
 	if h.isDeleting(taskID) {
 		return nil, errors.New("任务正在删除中，无法发送消息")
 	}
+	if h.isArchiving(taskID) {
+		return nil, errors.New("任务正在归档中，无法发送消息")
+	}
 	if h.isMerging(taskID) {
 		return nil, errors.New("主线合入正在进行中，暂不可发送消息")
 	}
@@ -1323,6 +1458,9 @@ func (h *workflowHub) sendChannelMessage(taskID, channel, text string) (*Workflo
 		task, ok := h.store.get(taskID)
 		if !ok {
 			return nil, os.ErrNotExist
+		}
+		if task.ArchivedAt > 0 {
+			return nil, errTaskArchived
 		}
 		if task.Status == wfTaskMerging {
 			return nil, errors.New("主线合入正在进行中，暂不可发送消息")
@@ -1400,6 +1538,9 @@ func (h *workflowHub) sendChannelMessage(taskID, channel, text string) (*Workflo
 	task, ok := h.store.get(taskID)
 	if !ok {
 		return nil, os.ErrNotExist
+	}
+	if task.ArchivedAt > 0 {
+		return nil, errTaskArchived
 	}
 	if task.Status == wfTaskMerging {
 		return nil, errors.New("主线合入正在进行中，暂不可发送消息")
@@ -1558,9 +1699,15 @@ func (h *workflowHub) confirmSpec(taskID string, req ConfirmSpecReq) (*WorkflowT
 	if h.isDeleting(taskID) {
 		return nil, errors.New("任务正在删除中")
 	}
+	if h.isArchiving(taskID) {
+		return nil, errors.New("任务正在归档中")
+	}
 	task, ok := h.store.get(taskID)
 	if !ok {
 		return nil, os.ErrNotExist
+	}
+	if task.ArchivedAt > 0 {
+		return nil, errTaskArchived
 	}
 	specText := strings.TrimSpace(req.SpecText)
 	if specText == "" {
@@ -1575,6 +1722,9 @@ func (h *workflowHub) confirmSpec(taskID string, req ConfirmSpecReq) (*WorkflowT
 	}
 
 	updated, err := h.store.update(taskID, req.ExpectedVersion, func(t *WorkflowTask) error {
+		if t.ArchivedAt > 0 {
+			return errTaskArchived
+		}
 		canConfirm := t.Status == wfTaskIntake || t.Status == wfTaskAwaitingConfirm ||
 			(t.Status == wfTaskPaused && (t.PausedFromStatus == wfTaskIntake || t.PausedFromStatus == wfTaskAwaitingConfirm || len(t.Units) == 0))
 		if !canConfirm {
@@ -1841,9 +1991,15 @@ func (h *workflowHub) approvePlan(ctx context.Context, taskID string, req Approv
 	if h.isDeleting(taskID) {
 		return nil, errors.New("任务正在删除中")
 	}
+	if h.isArchiving(taskID) {
+		return nil, errors.New("任务正在归档中")
+	}
 	snap, ok := h.store.get(taskID)
 	if !ok {
 		return nil, os.ErrNotExist
+	}
+	if snap.ArchivedAt > 0 {
+		return nil, errTaskArchived
 	}
 	if snap.Status != wfTaskAwaitingPlanApproval && !(snap.Status == wfTaskPaused && snap.PausedFromStatus == wfTaskAwaitingPlanApproval) {
 		return nil, fmt.Errorf("当前任务状态 %s 不能审批计划", snap.Status)
@@ -1854,6 +2010,9 @@ func (h *workflowHub) approvePlan(ctx context.Context, taskID string, req Approv
 		return nil, fmt.Errorf("初始化集成分支失败: %w", err)
 	}
 	updated, err := h.store.update(taskID, req.ExpectedVersion, func(t *WorkflowTask) error {
+		if t.ArchivedAt > 0 {
+			return errTaskArchived
+		}
 		if t.Status != wfTaskAwaitingPlanApproval && !(t.Status == wfTaskPaused && t.PausedFromStatus == wfTaskAwaitingPlanApproval) {
 			return fmt.Errorf("当前任务状态 %s 不能审批计划", t.Status)
 		}
@@ -1927,7 +2086,7 @@ func (h *workflowHub) scheduleUnits(taskID string) {
 	var startIntegration bool
 
 	t, err := h.store.update(taskID, 0, func(t *WorkflowTask) error {
-		if t.Status != wfTaskExecuting {
+		if t.Status != wfTaskExecuting || t.ArchivedAt > 0 {
 			return errors.New("not executing")
 		}
 		doneSet := map[string]bool{}
@@ -3731,6 +3890,9 @@ func (h *workflowHub) mergeMain(ctx context.Context, taskID string, req MergeMai
 
 	// 1. 在单一状态事务内原子校验阶段、终验结论、全部单元完成度并认领 awaiting_merge -> merging
 	claimed, err := h.store.update(taskID, req.ExpectedVersion, func(t *WorkflowTask) error {
+		if t.ArchivedAt > 0 {
+			return errTaskArchived
+		}
 		if t.Status != wfTaskAwaitingMerge {
 			return fmt.Errorf("当前任务状态 %s 不能合入主线（仅 awaiting_merge 允许合入）", t.Status)
 		}
@@ -3868,6 +4030,9 @@ func (h *workflowHub) controlTask(taskID, action string) (*WorkflowTask, error) 
 		if !ok {
 			return nil, os.ErrNotExist
 		}
+		if snap.ArchivedAt > 0 {
+			return nil, errTaskArchived
+		}
 		if snap.Status == wfTaskCompleted || snap.Status == wfTaskCancelled || snap.Status == wfTaskFailed || snap.Status == wfTaskMerging {
 			return nil, fmt.Errorf("当前任务状态 %s 无法暂停", snap.Status)
 		}
@@ -3875,37 +4040,13 @@ func (h *workflowHub) controlTask(taskID, action string) (*WorkflowTask, error) 
 		h.markTaskCancelling(taskID)
 		h.cancelActiveForTask(taskID)
 		t, err := h.store.update(taskID, 0, func(t *WorkflowTask) error {
+			if t.ArchivedAt > 0 {
+				return errTaskArchived
+			}
 			if t.Status == wfTaskCompleted || t.Status == wfTaskCancelled || t.Status == wfTaskFailed || t.Status == wfTaskMerging {
 				return fmt.Errorf("当前任务状态 %s 无法暂停", t.Status)
 			}
-			if t.Status != wfTaskPaused && t.Status != wfTaskPausing {
-				t.PausedFromStatus = t.Status
-			}
-			t.Status = wfTaskPaused
-			t.WaitingReason = "已由用户手动暂停"
-			t.ChannelActivity = nil
-			t.PMRunID = ""
-			t.ArchitectRunID = ""
-			now := time.Now().UnixMilli()
-			for _, r := range t.Runs {
-				if r.State == wfRunLaunching || r.State == wfRunRunning {
-					r.State = wfRunInterrupted
-					r.Error = "已由用户手动暂停"
-					r.FinishedAt = now
-				}
-			}
-			for _, u := range t.Units {
-				if u.Status != wfUnitDone && u.Status != wfUnitCancelled {
-					u.Generation++
-					u.ActiveRunID = ""
-					switch u.Status {
-					case wfUnitPreparing, wfUnitCoding, wfUnitTesting, wfUnitReviewing, wfUnitAggregating, wfUnitMerging:
-						u.Status = wfUnitPaused
-						u.ActiveActor = "none"
-					}
-				}
-			}
-			recomputeFeatureStatuses(t)
+			pauseTaskStateLocked(t, "已由用户手动暂停", time.Now().UnixMilli())
 			return nil
 		})
 		if err == nil && t != nil {
@@ -3916,25 +4057,33 @@ func (h *workflowHub) controlTask(taskID, action string) (*WorkflowTask, error) 
 	case "resume":
 		// 在 taskOps="resume" 独占保护下：先停止已绑定接管终端并等待所有未完成单元的残留 unitActive 句柄退出（含 queued/waiting_dependencies），防止 scheduleUnits 漏调度
 		stoppedTerms := map[string]bool{}
-		if snap, ok := h.store.get(taskID); ok && (snap.Status == wfTaskPaused || snap.Status == wfTaskPausing) {
-			for _, u := range snap.Units {
-				if u.TerminalChatID != "" {
-					if serr := h.stopUnitTerminalChat(u.TerminalChatID); serr != nil {
-						return nil, serr
+		if snap, ok := h.store.get(taskID); ok {
+			if snap.ArchivedAt > 0 {
+				return nil, errTaskArchived
+			}
+			if snap.Status == wfTaskPaused || snap.Status == wfTaskPausing {
+				for _, u := range snap.Units {
+					if u.TerminalChatID != "" {
+						if serr := h.stopUnitTerminalChat(u.TerminalChatID); serr != nil {
+							return nil, serr
+						}
+						stoppedTerms[u.TerminalChatID] = true
 					}
-					stoppedTerms[u.TerminalChatID] = true
-				}
-				if u.Status != wfUnitDone && u.Status != wfUnitCancelled {
-					if cerr := h.cancelUnit(taskID, u.ID); cerr != nil {
-						return nil, cerr
+					if u.Status != wfUnitDone && u.Status != wfUnitCancelled {
+						if cerr := h.cancelUnit(taskID, u.ID); cerr != nil {
+							return nil, cerr
+						}
+						h.closeSession(taskID, u.ID)
 					}
-					h.closeSession(taskID, u.ID)
 				}
 			}
 		}
 		var nextAction string
 		var specForPlan string
 		t, err := h.store.update(taskID, 0, func(t *WorkflowTask) error {
+			if t.ArchivedAt > 0 {
+				return errTaskArchived
+			}
 			if t.Status != wfTaskPaused && t.Status != wfTaskPausing {
 				return fmt.Errorf("当前任务状态 %s 不需要恢复", t.Status)
 			}
@@ -4038,6 +4187,9 @@ func (h *workflowHub) controlTask(taskID, action string) (*WorkflowTask, error) 
 		snap, ok := h.store.get(taskID)
 		if !ok {
 			return nil, os.ErrNotExist
+		}
+		if snap.ArchivedAt > 0 {
+			return nil, errTaskArchived
 		}
 		if snap.Status == wfTaskCompleted {
 			return nil, errors.New("任务已完成合入，无法取消")
@@ -4264,6 +4416,12 @@ func (h *workflowHub) unitAction(ctx context.Context, taskID, unitID string, req
 			}
 		}
 	}()
+
+	if snap, ok := h.store.get(taskID); !ok {
+		return nil, nil, os.ErrNotExist
+	} else if snap.ArchivedAt > 0 {
+		return nil, nil, errTaskArchived
+	}
 
 	switch req.Action {
 	case "takeover":

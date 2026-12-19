@@ -1,6 +1,8 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent } from 'react'
 import {
   AlertCircleIcon,
+  ArchiveIcon,
+  ArchiveRestoreIcon,
   ArrowLeftIcon,
   BotIcon,
   CheckCircle2Icon,
@@ -51,7 +53,7 @@ import { DrawnSpark, Spark } from '@/components/spark'
 import { parseWorkflowTool, toolGroupLabel, toolIcon } from '@/components/tool-view'
 import { ViewMenuItems, ViewToggles } from '@/components/view-toggles'
 import { WorkflowCommitDiff } from '@/components/workflow-commit-diff'
-import { useWorkflowTask } from '@/hooks/use-workflows'
+import { archiveWorkflowTask, deleteWorkflowTask, useWorkflowTask } from '@/hooks/use-workflows'
 import { useIsMobile } from '@/hooks/use-mobile'
 import { agentLabel, type Agent } from '@/lib/agents'
 import { readLocal, writeLocal } from '@/lib/cache'
@@ -67,6 +69,7 @@ import {
   UNIT_STATUS_LABEL,
   archStepIndex,
   countOpenBlockingIssues,
+  isTaskArchived,
   isUnitActive,
   isUnitBlocked,
   unitMicroSteps,
@@ -170,10 +173,12 @@ export function WorkflowView({ id }: { id: string }) {
 
   const waitingUnits = useMemo(() => task?.units.filter((u) => isUnitBlocked(u.status)) ?? [], [task])
   const pendingPerms = task?.permissions ?? []
-  const waitingTotal =
-    waitingUnits.length +
-    pendingPerms.length +
-    (task && (task.status === 'awaiting_confirm' || task.status === 'awaiting_plan_approval' || task.status === 'awaiting_merge') ? 1 : 0)
+  const archived = task ? isTaskArchived(task) : false
+  const waitingTotal = archived
+    ? 0
+    : waitingUnits.length +
+      pendingPerms.length +
+      (task && (task.status === 'awaiting_confirm' || task.status === 'awaiting_plan_approval' || task.status === 'awaiting_merge') ? 1 : 0)
 
   const handleControl = async (action: 'pause' | 'resume' | 'cancel') => {
     if (!task) return
@@ -196,22 +201,16 @@ export function WorkflowView({ id }: { id: string }) {
     }
   }
 
+  const handleArchive = async (nextArchived: boolean) => {
+    if (!task) return
+    const updated = await archiveWorkflowTask(task, nextArchived)
+    if (updated) setTask(updated)
+  }
+
   const handleDelete = async () => {
     if (!task) return
-    const ok = await confirm({
-      title: '删除编排任务并清理分支？',
-      subject: task.title,
-      description: '将删除任务状态记录以及该任务专属的临时 worktree 和 wf/* 分支（不会触及主线代码）。',
-      action: '删除任务',
-      destructive: true,
-    })
-    if (!ok) return
-    try {
-      await workflowApi.remove(task.id, true)
-      toast.success('已删除任务')
+    if (await deleteWorkflowTask(task)) {
       navigate(href.home())
-    } catch (e) {
-      toast.error(e instanceof Error ? e.message : String(e))
     }
   }
 
@@ -275,6 +274,11 @@ export function WorkflowView({ id }: { id: string }) {
             <span className="font-mono">{task.shortId}</span>
             <span>·</span>
             <span>{TASK_STATUS_LABEL[task.status] ?? task.status}</span>
+            {archived && (
+              <Badge variant="secondary" className="px-1.5 py-0 text-[10px]">
+                已归档
+              </Badge>
+            )}
             {task.integrationBranch && (
               <>
                 <span className="hidden sm:inline">·</span>
@@ -295,7 +299,7 @@ export function WorkflowView({ id }: { id: string }) {
           {conn === 'open' ? '实时' : '重连中'}
         </span>
 
-        {!isTerminal && !isMerging && (
+        {!archived && !isTerminal && !isMerging && (
           <Button
             size="sm"
             variant="outline"
@@ -307,15 +311,34 @@ export function WorkflowView({ id }: { id: string }) {
           </Button>
         )}
 
-        {!isTerminal && !isMerging && (
+        {!archived && !isTerminal && !isMerging && (
           <Button size="sm" variant="outline" onClick={() => void handleControl('cancel')} title="取消任务">
             <SquareIcon className="size-3.5" />
             <span className="hidden @2xl/header:inline">取消</span>
           </Button>
         )}
 
-        {isTerminal && (
-          <Button size="sm" variant="ghost" className="text-muted-foreground hover:text-destructive" onClick={() => void handleDelete()}>
+        {!isMerging && (
+          <Button
+            size="sm"
+            variant={archived ? 'outline' : 'ghost'}
+            className={!archived ? 'text-muted-foreground hover:text-foreground' : undefined}
+            onClick={() => void handleArchive(!archived)}
+            title={archived ? '取消归档' : '归档任务（保留记录与分支，活跃任务同时暂停）'}
+          >
+            {archived ? <ArchiveRestoreIcon className="size-3.5" /> : <ArchiveIcon className="size-3.5" />}
+            <span className="hidden @2xl/header:inline">{archived ? '取消归档' : '归档'}</span>
+          </Button>
+        )}
+
+        {!isMerging && (
+          <Button
+            size="sm"
+            variant="ghost"
+            className="text-muted-foreground hover:text-destructive"
+            onClick={() => void handleDelete()}
+            title="删除任务并清理专属分支"
+          >
             <Trash2Icon className="size-3.5" />
             <span className="hidden @2xl/header:inline">删除</span>
           </Button>
@@ -534,10 +557,12 @@ function LeftInspectorPane({
     stickBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 64
   }
 
+  const archived = isTaskArchived(task)
   const canSend =
-    channel === 'pm' ||
-    channel === 'architect' ||
-    (selectedUnit !== null && Boolean(selectedUnit.humanTakeover) && !selectedUnit.terminalChatId)
+    !archived &&
+    (channel === 'pm' ||
+      channel === 'architect' ||
+      (selectedUnit !== null && Boolean(selectedUnit.humanTakeover) && !selectedUnit.terminalChatId))
 
   const send = async () => {
     const text = draft.trim()
@@ -627,7 +652,7 @@ function LeftInspectorPane({
   const activeTabs = tabs.filter((t) => t.show)
   const safeTab: InspectorTab = activeTabs.some((t) => t.key === tab) ? tab : 'chat'
 
-  const canMutateUnits = task.status === 'executing' || task.status === 'paused'
+  const canMutateUnits = !isTaskArchived(task) && (task.status === 'executing' || task.status === 'paused')
 
   const pendingPerms = (task.permissions ?? []).filter((p) =>
     channel === 'pm' ? p.role === 'pm' || !p.unitId : channel === 'architect' ? p.role === 'architect' : p.unitId === channel,
@@ -811,21 +836,40 @@ function LeftInspectorPane({
             ) : (
               <div className="flex items-center justify-between gap-2 rounded-lg bg-muted/45 px-3 py-2 text-xs text-muted-foreground">
                 <span>
-                  {selectedUnit && selectedUnit.terminalChatId
-                    ? `当前正由 tmux 终端（${selectedUnit.terminalChatId}）接管，为避免双执行器并发写同一 worktree 已锁定网页对话；请点击右上角「打开终端」，或切回网页接管。`
-                    : selectedUnit && !selectedUnit.worktreePath
-                      ? '该单元尚未创建独立 worktree，等待调度准备完成后可人工接管。'
-                      : '当前为观察模式，点右上角「人工接管」即可向该开发代理发送指令。'}
+                  {archived
+                    ? '该任务已归档，取消归档后可继续沟通或恢复执行。'
+                    : selectedUnit && selectedUnit.terminalChatId
+                      ? `当前正由 tmux 终端（${selectedUnit.terminalChatId}）接管，为避免双执行器并发写同一 worktree 已锁定网页对话；请点击右上角「打开终端」，或切回网页接管。`
+                      : selectedUnit && !selectedUnit.worktreePath
+                        ? '该单元尚未创建独立 worktree，等待调度准备完成后可人工接管。'
+                        : '当前为观察模式，点右上角「人工接管」即可向该开发代理发送指令。'}
                 </span>
-                {selectedUnit && canMutateUnits && selectedUnit.worktreePath && selectedUnit.status !== 'done' && (
+                {archived ? (
                   <Button
                     size="xs"
                     variant="outline"
                     disabled={busyAction}
-                    onClick={() => void runUnitAction(selectedUnit.id, 'takeover')}
+                    onClick={() => {
+                      setBusyAction(true)
+                      void archiveWorkflowTask(task, false)
+                        .then((updated) => updated && onTaskChange(updated))
+                        .finally(() => setBusyAction(false))
+                    }}
                   >
-                    {selectedUnit.terminalChatId ? '停终端并切回网页接管' : '接管'}
+                    <ArchiveRestoreIcon className="size-3" />
+                    取消归档
                   </Button>
+                ) : (
+                  selectedUnit && canMutateUnits && selectedUnit.worktreePath && selectedUnit.status !== 'done' && (
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      disabled={busyAction}
+                      onClick={() => void runUnitAction(selectedUnit.id, 'takeover')}
+                    >
+                      {selectedUnit.terminalChatId ? '停终端并切回网页接管' : '接管'}
+                    </Button>
+                  )
                 )}
               </div>
             )}
@@ -1139,6 +1183,8 @@ function GateActionBar({
     }
   }
 
+  if (isTaskArchived(task)) return null
+
   if (task.status === 'awaiting_confirm') {
     const confirmSpec = async () => {
       setBusy(true)
@@ -1369,7 +1415,7 @@ function UnitReviewInspector({
   const [redesignText, setRedesignText] = useState('')
   const [showRedesign, setShowRedesign] = useState(false)
   const devEp = unit.devOverride ?? task.roleConfig.developer
-  const canMutateUnits = task.status === 'executing' || task.status === 'paused'
+  const canMutateUnits = !isTaskArchived(task) && (task.status === 'executing' || task.status === 'paused')
   const rounds = unit.rounds ?? []
   const subagents = unit.nativeSubagents ?? []
   const attempts = unit.supersededAttempts ?? []
@@ -2198,7 +2244,7 @@ function UnitCard({
   onAction: (unitId: string, action: 'retry' | 'takeover' | 'redesign' | 'force_approve') => Promise<void>
 }) {
   const blocked = isUnitBlocked(unit.status)
-  const canMutateUnits = task.status === 'executing' || task.status === 'paused'
+  const canMutateUnits = !isTaskArchived(task) && (task.status === 'executing' || task.status === 'paused')
   const steps = unitMicroSteps(unit.status)
   const devEp = unit.devOverride ?? task.roleConfig.developer
   const lastRound = unit.rounds?.[unit.rounds.length - 1]

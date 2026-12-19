@@ -40,10 +40,11 @@ type Filter = 'active' | 'archived' | 'all'
 
 export function ProjectView({ project }: { project: string }) {
   const { projects, agents, loaded, archiveSession, deleteSession, hideProject } = useData()
-  const { tasks: workflowTasks, refresh: refreshWorkflows } = useWorkflowList(project)
+  const { tasks: workflowTasks, activeTasks: activeWorkflowTasks, archivedTasks: archivedWorkflowTasks, refresh: refreshWorkflows } = useWorkflowList(project)
   const p = projects.find((x) => x.name === project)
   const [createOpen, setCreateOpen] = useState(false)
   const [filter, setFilter] = useState<Filter>('active')
+  const [wfFilter, setWfFilter] = useState<Filter>('active')
   const [only, setOnly] = useState<Agent | 'all'>('all')
   const [sessions, setSessions] = useState<SessionInfo[] | null>(null)
   const [error, setError] = useState('')
@@ -84,6 +85,8 @@ export function ProjectView({ project }: { project: string }) {
   // 这个项目里有不止一种 CLI 的会话时，才给按 CLI 筛的开关
   const used = AGENTS.filter((a) => p?.agents?.[a])
   const shown = sessions?.filter((s) => only === 'all' || agentOf(s.agent) === only)
+
+  const shownWorkflowTasks = wfFilter === 'active' ? activeWorkflowTasks : wfFilter === 'archived' ? archivedWorkflowTasks : workflowTasks
 
   return (
     <>
@@ -166,17 +169,53 @@ export function ProjectView({ project }: { project: string }) {
             {p?.exists && <GitBar project={project} className="mb-5" />}
             {workflowTasks.length > 0 && (
               <section className="mb-6 space-y-2.5">
-                <div className="flex items-center justify-between gap-2">
-                  <h2 className="text-sm font-medium text-muted-foreground tabular-nums">多角色编排任务 · {workflowTasks.length}</h2>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <h2 className="text-sm font-medium text-muted-foreground tabular-nums">
+                      多角色编排任务 · {shownWorkflowTasks.length}
+                    </h2>
+                    {(archivedWorkflowTasks.length > 0 || wfFilter !== 'active') && (
+                      <div className="relative isolate inline-flex rounded-lg bg-muted p-0.5">
+                        <Glide selector='[aria-pressed="true"]' className="bg-background shadow-xs" />
+                        {(
+                          [
+                            ['active', '活跃', activeWorkflowTasks.length],
+                            ['archived', '已归档', archivedWorkflowTasks.length],
+                            ['all', '全部', workflowTasks.length],
+                          ] as const
+                        ).map(([f, label, n]) => (
+                          <button
+                            key={f}
+                            type="button"
+                            aria-pressed={wfFilter === f}
+                            onClick={() => setWfFilter(f)}
+                            className={cn(
+                              'rounded-md px-2.5 py-1 text-xs text-muted-foreground transition-colors hover:text-foreground',
+                              wfFilter === f && 'font-medium text-foreground',
+                            )}
+                          >
+                            {label}
+                            <span className="ml-1 tabular-nums opacity-60">{n}</span>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
                   <Button variant="ghost" size="xs" onClick={() => setCreateOpen(true)}>
                     <PlusIcon className="size-3.5" /> 新建任务
                   </Button>
                 </div>
-                <div className="grid gap-3 sm:grid-cols-2">
-                  {workflowTasks.map((t) => (
-                    <WorkflowTaskCard key={t.id} task={t} showProject={false} onDeleted={() => void refreshWorkflows()} />
-                  ))}
-                </div>
+                {shownWorkflowTasks.length === 0 ? (
+                  <p className="text-xs text-muted-foreground">
+                    {wfFilter === 'archived' ? '没有已归档的编排任务。' : '没有活跃的编排任务。'}
+                  </p>
+                ) : (
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    {shownWorkflowTasks.map((t) => (
+                      <WorkflowTaskCard key={t.id} task={t} showProject={false} onChanged={() => void refreshWorkflows()} />
+                    ))}
+                  </div>
+                )}
               </section>
             )}
             <div className="relative isolate mb-5 inline-flex rounded-xl bg-muted p-1">

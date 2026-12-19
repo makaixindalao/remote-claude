@@ -273,6 +273,7 @@ export type WorkflowTask = {
   permissions?: WorkflowPermissionReq[]
   createdAt: number
   updatedAt: number
+  archivedAt?: number
 }
 
 export type ReviewBadgeInfo = {
@@ -327,6 +328,7 @@ export type WorkflowTaskSummary = {
   units?: WorkflowUnitDigest[]
   createdAt: number
   updatedAt: number
+  archivedAt?: number
 }
 
 export type WorkflowEvent = {
@@ -406,7 +408,12 @@ export function countOpenBlockingIssues(issues?: WorkflowIssue[]): { p0: number;
   return { p0, p1 }
 }
 
-export function isTaskWaiting(t: Pick<WorkflowTaskSummary, 'status' | 'waitingCount'>): boolean {
+export function isTaskArchived(t: { archivedAt?: number }): boolean {
+  return Boolean(t.archivedAt && t.archivedAt > 0)
+}
+
+export function isTaskWaiting(t: Pick<WorkflowTaskSummary, 'status' | 'waitingCount' | 'archivedAt'>): boolean {
+  if (isTaskArchived(t)) return false
   return (
     t.waitingCount > 0 ||
     t.status === 'awaiting_confirm' ||
@@ -455,13 +462,20 @@ export const workflowApi = {
       method: 'PUT',
       body: { project, preset, reset },
     }),
-  list: (project = '') =>
-    api<{ tasks: WorkflowTaskSummary[] }>(`/api/workflows${project ? `?project=${encodeURIComponent(project)}` : ''}`),
+  list: (project = '', filter?: 'active' | 'archived' | 'all') => {
+    const params = new URLSearchParams()
+    if (project) params.set('project', project)
+    if (filter) params.set('filter', filter)
+    const qs = params.toString()
+    return api<{ tasks: WorkflowTaskSummary[] }>(`/api/workflows${qs ? `?${qs}` : ''}`)
+  },
   create: (body: { project: string; title?: string; prompt: string; tier?: string; roleConfig?: WorkflowPresetConfig }) =>
     api<WorkflowTask>('/api/workflows', { method: 'POST', body }),
   get: (id: string) => api<WorkflowTask>(`/api/workflows/${encodeURIComponent(id)}`),
+  archive: (id: string, archived: boolean) =>
+    api<WorkflowTask>(`/api/workflows/${encodeURIComponent(id)}/archive`, { method: 'POST', body: { archived } }),
   remove: (id: string, cleanup = false) =>
-    api<{ ok: boolean }>(`/api/workflows/${encodeURIComponent(id)}${cleanup ? '?cleanup=1' : ''}`, { method: 'DELETE' }),
+    api<{ ok: boolean; cleanupWarning?: string }>(`/api/workflows/${encodeURIComponent(id)}${cleanup ? '?cleanup=1' : ''}`, { method: 'DELETE' }),
   sendMessage: (id: string, channel: string, text: string) =>
     api<WorkflowTask>(`/api/workflows/${encodeURIComponent(id)}/message`, { method: 'POST', body: { channel, text } }),
   confirmSpec: (

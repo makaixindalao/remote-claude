@@ -1,6 +1,68 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { toast } from 'sonner'
+import { confirm } from '@/components/confirm'
 import { wsURL } from '@/lib/api'
-import { workflowApi, type WorkflowEvent, type WorkflowMsg, type WorkflowTask, type WorkflowTaskSummary } from '@/lib/workflow'
+import { isTaskArchived, workflowApi, type WorkflowEvent, type WorkflowMsg, type WorkflowTask, type WorkflowTaskSummary } from '@/lib/workflow'
+
+const QUIESCENT_STATUSES = new Set([
+  'completed',
+  'cancelled',
+  'failed',
+  'paused',
+  'awaiting_confirm',
+  'awaiting_plan_approval',
+  'awaiting_merge',
+])
+
+export async function archiveWorkflowTask(
+  task: Pick<WorkflowTaskSummary, 'id' | 'title' | 'status'>,
+  archived: boolean,
+): Promise<WorkflowTask | null> {
+  const wasActive = !QUIESCENT_STATUSES.has(task.status)
+  try {
+    const updated = await workflowApi.archive(task.id, archived)
+    if (archived) {
+      toast.success(updated.status === 'paused' && wasActive ? '已归档并暂停' : '已归档', {
+        description: task.title,
+        action: { label: '撤销', onClick: () => void archiveWorkflowTask(updated, false) },
+      })
+    } else {
+      toast.success('已取消归档', {
+        description:
+          updated.status === 'paused' && updated.waitingReason?.includes('归档')
+            ? '已恢复至暂停态，打开任务点击「继续」可恢复执行'
+            : task.title,
+      })
+    }
+    return updated
+  } catch (e) {
+    toast.error(e instanceof Error ? e.message : String(e))
+    return null
+  }
+}
+
+export async function deleteWorkflowTask(task: Pick<WorkflowTaskSummary, 'id' | 'title'>): Promise<boolean> {
+  const ok = await confirm({
+    title: '删除编排任务并清理分支？',
+    subject: task.title,
+    description: '将删除任务状态记录以及该任务专属的临时 worktree 和 wf/* 分支（不会触及主线代码）。',
+    action: '删除任务',
+    destructive: true,
+  })
+  if (!ok) return false
+  try {
+    const res = await workflowApi.remove(task.id, true)
+    if (res.cleanupWarning) {
+      toast.warning('已删除任务记录，但部分临时分支清理失败', { description: res.cleanupWarning })
+    } else {
+      toast.success('已删除任务')
+    }
+    return true
+  } catch (e) {
+    toast.error(e instanceof Error ? e.message : String(e))
+    return false
+  }
+}
 
 // 订阅全局工作流摘要列表（L1 总览、L2 项目页、侧边栏共用单一 WebSocket）
 export function useWorkflowList(project = '') {
@@ -84,7 +146,10 @@ export function useWorkflowList(project = '') {
     }
   }, [project, refresh])
 
-  return { tasks, loaded, error, refresh }
+  const activeTasks = useMemo(() => tasks.filter((t) => !isTaskArchived(t)), [tasks])
+  const archivedTasks = useMemo(() => tasks.filter(isTaskArchived), [tasks])
+
+  return { tasks, activeTasks, archivedTasks, loaded, error, refresh }
 }
 
 // 订阅单个任务的完整快照与实时流式消息增量（L3 任务工作台）

@@ -465,6 +465,7 @@ type WorkflowTask struct {
 
 	CreatedAt int64 `json:"createdAt"`
 	UpdatedAt int64 `json:"updatedAt"`
+	ArchivedAt int64 `json:"archivedAt,omitempty"`
 }
 
 // WorkflowFeature 逻辑特性分组（不设数量上限）
@@ -709,6 +710,7 @@ type WorkflowTaskSummary struct {
 	Units              []WorkflowUnitDigest `json:"units,omitempty"`
 	CreatedAt          int64                `json:"createdAt"`
 	UpdatedAt          int64                `json:"updatedAt"`
+	ArchivedAt         int64                `json:"archivedAt,omitempty"`
 }
 
 // WorkflowUnitDigest L1 全局画布近景展示用的轻量单元摘要
@@ -760,11 +762,14 @@ func (t *WorkflowTask) summary() WorkflowTaskSummary {
 		Features:           t.Features,
 		CreatedAt:          t.CreatedAt,
 		UpdatedAt:          t.UpdatedAt,
+		ArchivedAt:         t.ArchivedAt,
 	}
-	if t.Status == wfTaskAwaitingConfirm || t.Status == wfTaskAwaitingPlanApproval || t.Status == wfTaskAwaitingMerge {
-		s.WaitingCount++
+	if t.ArchivedAt == 0 {
+		if t.Status == wfTaskAwaitingConfirm || t.Status == wfTaskAwaitingPlanApproval || t.Status == wfTaskAwaitingMerge {
+			s.WaitingCount++
+		}
+		s.WaitingCount += len(t.Permissions)
 	}
-	s.WaitingCount += len(t.Permissions)
 	s.Units = make([]WorkflowUnitDigest, 0, len(t.Units))
 	for _, u := range t.Units {
 		devCfg := t.RoleConfig.Developer
@@ -824,7 +829,9 @@ func (t *WorkflowTask) summary() WorkflowTaskSummary {
 			s.ActiveUnits++
 			s.ReviewingUnits++
 		case wfUnitWaitingHuman, wfUnitEnvironmentBlocked, wfUnitRunnerError, wfUnitMergeConflict:
-			s.WaitingCount++
+			if t.ArchivedAt == 0 {
+				s.WaitingCount++
+			}
 		}
 	}
 	return s

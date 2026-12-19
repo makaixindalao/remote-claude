@@ -131,7 +131,14 @@ func (s *Server) handleWorkflowPresetsSave(w http.ResponseWriter, r *http.Reques
 
 func (s *Server) handleWorkflowsList(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	list := s.workflows.store.list(q.Get("project"), q.Get("status"))
+	filter := q.Get("filter")
+	switch filter {
+	case "", "all", "active", "archived":
+	default:
+		writeErr(w, http.StatusBadRequest, "筛选参数不对")
+		return
+	}
+	list := s.workflows.store.list(q.Get("project"), q.Get("status"), filter)
 	writeJSON(w, map[string]any{"tasks": list})
 }
 
@@ -164,6 +171,27 @@ func (s *Server) handleWorkflowGet(w http.ResponseWriter, r *http.Request) {
 			task.CurrentBaseSHA = cur
 		}
 		cancel()
+	}
+	writeJSON(w, task)
+}
+
+func (s *Server) handleWorkflowArchive(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var body struct {
+		Archived *bool `json:"archived"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body); err != nil || body.Archived == nil {
+		writeErr(w, http.StatusBadRequest, "请求格式不对")
+		return
+	}
+	task, err := s.workflows.archiveTask(id, *body.Archived)
+	if err != nil {
+		code := http.StatusConflict
+		if errors.Is(err, os.ErrNotExist) {
+			code = http.StatusNotFound
+		}
+		writeErr(w, code, err.Error())
+		return
 	}
 	writeJSON(w, task)
 }
@@ -399,7 +427,7 @@ func (s *Server) handleWorkflowWS(w http.ResponseWriter, r *http.Request) {
 		}
 		snapPayload = map[string]any{"task": task}
 	} else {
-		snapPayload = map[string]any{"tasks": s.workflows.store.list("", "")}
+		snapPayload = map[string]any{"tasks": s.workflows.store.list("", "", "all")}
 	}
 	snapEv := WorkflowEvent{
 		Seq:     s.workflows.eventSeq.Load(),

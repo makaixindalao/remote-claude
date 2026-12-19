@@ -24,6 +24,7 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigge
 import { useSidebar } from '@/components/ui/sidebar'
 import { Skeleton } from '@/components/ui/skeleton'
 import { AgentBadge } from '@/components/agent-badge'
+import { Glide } from '@/components/glide'
 import { HealthMark, healthSummary } from '@/components/agent-health'
 import { useChatGroups } from '@/components/machines'
 import { AsleepMark, chatStatus } from '@/components/asleep-mark'
@@ -49,6 +50,7 @@ const WorkflowOverviewCanvas = lazy(() =>
 )
 
 type HomeMode = 'board' | 'canvas' | 'chats'
+type WfFilter = 'active' | 'archived' | 'all'
 const HOME_MODE_KEY = 'rcweb.home.mode'
 
 // 首页：手机上侧栏收着，所以把侧栏里的列表在这里再摆一遍；另外把各项目最近的会话合成一张表放前面，
@@ -56,13 +58,14 @@ const HOME_MODE_KEY = 'rcweb.home.mode'
 
 export function HomeView() {
   const { projects, tmux, loaded, agents, name, showHidden, setShowHidden } = useData()
-  const { tasks, refresh: refreshWorkflows } = useWorkflowList()
+  const { tasks, activeTasks, archivedTasks, refresh: refreshWorkflows } = useWorkflowList()
   const { isMobile, state } = useSidebar()
   const sidebarShown = !isMobile && state === 'expanded'
   const [mode, setMode] = useState<HomeMode>(() => {
     const saved = readLocal<HomeMode>(HOME_MODE_KEY)
     return saved === 'canvas' || saved === 'chats' ? saved : 'board'
   })
+  const [wfFilter, setWfFilter] = useState<WfFilter>('active')
   const [createOpen, setCreateOpen] = useState(false)
 
   const pickMode = (m: HomeMode) => {
@@ -78,7 +81,8 @@ export function HomeView() {
   const chats = useChatOrder(tmux.filter(isAgent))
   const groups = useChatGroups(chats)
   const terms = tmux.filter((t) => !isAgent(t))
-  const waitingTasks = tasks.filter(isTaskWaiting)
+  const waitingTasks = activeTasks.filter(isTaskWaiting)
+  const shownWorkflowTasks = wfFilter === 'active' ? activeTasks : wfFilter === 'archived' ? archivedTasks : tasks
 
   return (
     <>
@@ -153,7 +157,7 @@ export function HomeView() {
               </div>
             }
           >
-            <WorkflowOverviewCanvas tasks={tasks} />
+            <WorkflowOverviewCanvas tasks={activeTasks} />
           </Suspense>
         </div>
       ) : (
@@ -183,10 +187,38 @@ export function HomeView() {
 
             {mode === 'board' && (
               <section className="space-y-3.5">
-                <div className="flex items-center justify-between gap-2">
-                  <h2 className="text-sm font-medium text-muted-foreground tabular-nums">
-                    多角色编排任务{tasks.length > 0 ? ` · ${tasks.length}` : ''}
-                  </h2>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <h2 className="text-sm font-medium text-muted-foreground tabular-nums">
+                      多角色编排任务{shownWorkflowTasks.length > 0 ? ` · ${shownWorkflowTasks.length}` : ''}
+                    </h2>
+                    {(archivedTasks.length > 0 || wfFilter !== 'active') && (
+                      <div className="relative isolate inline-flex rounded-lg bg-muted p-0.5">
+                        <Glide selector='[aria-pressed="true"]' className="bg-background shadow-xs" />
+                        {(
+                          [
+                            ['active', '活跃', activeTasks.length],
+                            ['archived', '已归档', archivedTasks.length],
+                            ['all', '全部', tasks.length],
+                          ] as const
+                        ).map(([f, label, n]) => (
+                          <button
+                            key={f}
+                            type="button"
+                            aria-pressed={wfFilter === f}
+                            onClick={() => setWfFilter(f)}
+                            className={cn(
+                              'rounded-md px-2.5 py-1 text-xs text-muted-foreground transition-colors hover:text-foreground',
+                              wfFilter === f && 'font-medium text-foreground',
+                            )}
+                          >
+                            {label}
+                            <span className="ml-1 tabular-nums opacity-60">{n}</span>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
                   <div className="flex items-center gap-1.5">
                     <Button variant="ghost" size="xs" asChild className="text-muted-foreground">
                       <a href={href.settings('workflows')}>
@@ -198,17 +230,21 @@ export function HomeView() {
                     </Button>
                   </div>
                 </div>
-                {tasks.length === 0 ? (
-                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-dashed bg-muted/20 px-4 py-4 text-xs text-muted-foreground">
-                    <span>暂无多角色编排任务。点击「新建任务」让产品经理、架构师、程序员与多方审查员协同交付。</span>
-                    <Button size="xs" variant="outline" onClick={() => setCreateOpen(true)}>
-                      <LayersIcon className="size-3.5" /> 启动首个任务
-                    </Button>
-                  </div>
+                {shownWorkflowTasks.length === 0 ? (
+                  wfFilter === 'archived' ? (
+                    <p className="text-xs text-muted-foreground">没有已归档的编排任务。</p>
+                  ) : (
+                    <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-dashed bg-muted/20 px-4 py-4 text-xs text-muted-foreground">
+                      <span>暂无多角色编排任务。点击「新建任务」让产品经理、架构师、程序员与多方审查员协同交付。</span>
+                      <Button size="xs" variant="outline" onClick={() => setCreateOpen(true)}>
+                        <LayersIcon className="size-3.5" /> 启动首个任务
+                      </Button>
+                    </div>
+                  )
                 ) : (
                   <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-                    {tasks.map((t) => (
-                      <WorkflowTaskCard key={t.id} task={t} onDeleted={() => void refreshWorkflows()} />
+                    {shownWorkflowTasks.map((t) => (
+                      <WorkflowTaskCard key={t.id} task={t} onChanged={() => void refreshWorkflows()} />
                     ))}
                   </div>
                 )}

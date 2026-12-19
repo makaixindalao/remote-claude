@@ -188,7 +188,7 @@ func (st *workflowStore) get(taskID string) (*WorkflowTask, bool) {
 	return cloneWorkflowTask(t), true
 }
 
-func (st *workflowStore) list(project, status string) []WorkflowTaskSummary {
+func (st *workflowStore) list(project, status, filter string) []WorkflowTaskSummary {
 	st.mu.RLock()
 	defer st.mu.RUnlock()
 	out := make([]WorkflowTaskSummary, 0, len(st.tasks))
@@ -198,6 +198,16 @@ func (st *workflowStore) list(project, status string) []WorkflowTaskSummary {
 		}
 		if status != "" && t.Status != status {
 			continue
+		}
+		switch filter {
+		case "active":
+			if t.ArchivedAt > 0 {
+				continue
+			}
+		case "archived":
+			if t.ArchivedAt == 0 {
+				continue
+			}
 		}
 		out = append(out, t.summary())
 	}

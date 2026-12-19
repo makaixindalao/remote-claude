@@ -63,8 +63,8 @@ import { WorkflowCreateDialog } from '@/components/workflow-create-dialog'
 import { useData, type SessionFilter } from '@/hooks/use-data'
 import { useIsMobile } from '@/hooks/use-mobile'
 import { useReorderSlide } from '@/hooks/use-reorder-slide'
-import { useWorkflowList } from '@/hooks/use-workflows'
-import { TASK_STATUS_LABEL, isTaskWaiting } from '@/lib/workflow'
+import { archiveWorkflowTask, deleteWorkflowTask, useWorkflowList } from '@/hooks/use-workflows'
+import { TASK_STATUS_LABEL, isTaskArchived, isTaskWaiting, type WorkflowTaskSummary } from '@/lib/workflow'
 import { agentOf } from '@/lib/agents'
 import { foldChats, useChatOrder, useHoldOrder, useUnfolded } from '@/lib/chat-order'
 import { hasChatDrag, isPinned, pinKey, pinnedChats, readChatDrag, setChatDrag, startChatDrag, useChatDrag, type PinnedItem } from '@/lib/pins'
@@ -84,7 +84,7 @@ function sessionCount(p: Project, f: SessionFilter) {
 
 export function AppSidebar({ onLogout }: { onLogout: () => void }) {
   const { projects, tmux, machines, pins, sessionFilter, setSessionFilter, showHidden, setShowHidden } = useData()
-  const { tasks: workflowTasks } = useWorkflowList()
+  const { activeTasks: workflowTasks, archivedTasks: archivedWorkflowTasks } = useWorkflowList()
   const hash = useHash()
   const { setOpenMobile } = useSidebar()
   const { resolvedTheme, setTheme } = useTheme()
@@ -149,54 +149,7 @@ export function AppSidebar({ onLogout }: { onLogout: () => void }) {
           </SidebarGroupAction>
           <WorkflowCreateDialog open={wfCreateOpen} onOpenChange={setWfCreateOpen} />
           <SidebarGroupContent>
-            <SidebarMenu>
-              {workflowTasks.length === 0 ? (
-                <p className="px-2.5 py-1.5 text-xs text-muted-foreground">点右上角 + 启动多角色编排任务</p>
-              ) : (
-                [...workflowTasks]
-                  .sort((a, b) => Number(isTaskWaiting(b)) - Number(isTaskWaiting(a)) || b.updatedAt - a.updatedAt)
-                  .slice(0, 6)
-                  .map((t) => {
-                    const waiting = isTaskWaiting(t)
-                    const done = t.status === 'completed'
-                    const running =
-                      t.activeUnits > 0 ||
-                      t.status === 'intake' ||
-                      t.status === 'planning' ||
-                      t.status === 'integrating' ||
-                      t.status === 'final_review' ||
-                      t.status === 'merging'
-                    return (
-                      <SidebarMenuItem key={t.id}>
-                        <SidebarMenuButton asChild isActive={active(href.workflow(t.id))} className="h-auto py-2">
-                          <a href={href.workflow(t.id)} onClick={close} title={`${t.title}\n${t.project} · ${TASK_STATUS_LABEL[t.status] ?? t.status}`}>
-                            {done ? (
-                              <CheckCircle2Icon className="size-3.5 shrink-0 text-(--rc-done)" />
-                            ) : waiting ? (
-                              <AlertCircleIcon className="size-3.5 shrink-0 text-(--rc-waiting)" />
-                            ) : running ? (
-                              <Loader2Icon className="size-3.5 shrink-0 animate-spin text-(--rc-running)" />
-                            ) : (
-                              <LayersIcon className="size-3.5 shrink-0 text-muted-foreground" />
-                            )}
-                            <div className="min-w-0 flex-1">
-                              <div className="truncate text-sm">{t.title}</div>
-                              <div className="flex items-center gap-1.5 truncate text-xs text-muted-foreground tabular-nums">
-                                <span className={cn(waiting && 'font-medium text-(--rc-waiting)')}>{TASK_STATUS_LABEL[t.status] ?? t.status}</span>
-                                {t.totalUnits > 0 && (
-                                  <span>
-                                    · {t.doneUnits}/{t.totalUnits}
-                                  </span>
-                                )}
-                              </div>
-                            </div>
-                          </a>
-                        </SidebarMenuButton>
-                      </SidebarMenuItem>
-                    )
-                  })
-              )}
-            </SidebarMenu>
+            <WorkflowTaskMenu activeTasks={workflowTasks} archivedTasks={archivedWorkflowTasks} active={active} onNavigate={close} />
           </SidebarGroupContent>
         </SidebarGroup>
         {rest.map((g) => (
@@ -294,6 +247,177 @@ export function AppSidebar({ onLogout }: { onLogout: () => void }) {
       {/* 右边那条线能拖：调侧栏的宽度（components/sidebar-resizer.tsx） */}
       <SidebarResizer />
     </Sidebar>
+  )
+}
+
+// 侧栏「编排任务」列表：默认只列活跃任务（前 6 条），已归档任务收在末尾折叠项里；
+// 每行尾提供归档/取消归档快捷按钮（和对话行保持一致）与「…」菜单（含归档与删除并清理分支）。
+function WorkflowTaskMenu({
+  activeTasks,
+  archivedTasks,
+  active,
+  onNavigate,
+}: {
+  activeTasks: WorkflowTaskSummary[]
+  archivedTasks: WorkflowTaskSummary[]
+  active: (h: string) => boolean
+  onNavigate: () => void
+}) {
+  const [showArchived, setShowArchived] = useState(false)
+  const id = useId()
+  const sortedActive = [...activeTasks]
+    .sort((a, b) => Number(isTaskWaiting(b)) - Number(isTaskWaiting(a)) || b.updatedAt - a.updatedAt)
+    .slice(0, 6)
+
+  return (
+    <SidebarMenu>
+      {sortedActive.length === 0 && (
+        <p className="px-2.5 py-1.5 text-xs text-muted-foreground">
+          {archivedTasks.length > 0 ? '没有活跃的编排任务' : '点右上角 + 启动多角色编排任务'}
+        </p>
+      )}
+      {sortedActive.map((t) => (
+        <WorkflowTaskItem key={t.id} t={t} active={active} onNavigate={onNavigate} />
+      ))}
+      {archivedTasks.length > 0 && (
+        <>
+          <Collapsible open={showArchived} asChild>
+            <li className="-mt-0.5">
+              <CollapsibleContent motion="height" id={id}>
+                <SidebarMenu className="pt-0.5">
+                  {archivedTasks.map((t) => (
+                    <WorkflowTaskItem key={t.id} t={t} active={active} onNavigate={onNavigate} />
+                  ))}
+                </SidebarMenu>
+              </CollapsibleContent>
+            </li>
+          </Collapsible>
+          <SidebarMenuItem>
+            <SidebarMenuButton
+              size="sm"
+              aria-expanded={showArchived}
+              aria-controls={id}
+              onClick={() => setShowArchived((v) => !v)}
+              className="text-muted-foreground"
+            >
+              <ArchiveIcon className="size-3.5 shrink-0" />
+              <span>{showArchived ? `收起 ${archivedTasks.length} 个已归档任务` : `已归档 ${archivedTasks.length} 个任务`}</span>
+              <ChevronDownIcon className={cn('ml-auto transition-transform', showArchived && 'rotate-180')} />
+            </SidebarMenuButton>
+          </SidebarMenuItem>
+        </>
+      )}
+    </SidebarMenu>
+  )
+}
+
+function WorkflowTaskItem({
+  t,
+  active,
+  onNavigate,
+}: {
+  t: WorkflowTaskSummary
+  active: (h: string) => boolean
+  onNavigate: () => void
+}) {
+  const archived = isTaskArchived(t)
+  const waiting = isTaskWaiting(t)
+  const done = t.status === 'completed'
+  const merging = t.status === 'merging'
+  const running =
+    !archived &&
+    (t.activeUnits > 0 ||
+      t.status === 'intake' ||
+      t.status === 'planning' ||
+      t.status === 'integrating' ||
+      t.status === 'final_review' ||
+      merging)
+  const here = active(href.workflow(t.id))
+  const [archiving, setArchiving] = useState(false)
+
+  const toggleArchive = () => {
+    if (archiving || merging) return
+    setArchiving(true)
+    void archiveWorkflowTask(t, !archived).finally(() => setArchiving(false))
+  }
+
+  const remove = () => {
+    if (merging) return
+    void deleteWorkflowTask(t).then((ok) => {
+      if (ok && here) navigate(href.home())
+    })
+  }
+
+  const ArchiveMark = archived ? ArchiveRestoreIcon : ArchiveIcon
+
+  return (
+    <SidebarMenuItem>
+      <SidebarMenuButton asChild isActive={here} className="h-auto py-2">
+        <a
+          href={href.workflow(t.id)}
+          onClick={onNavigate}
+          title={`${t.title}\n${t.project} · ${TASK_STATUS_LABEL[t.status] ?? t.status}${archived ? '（已归档）' : ''}`}
+        >
+          {archived ? (
+            <ArchiveIcon className="size-3.5 shrink-0 text-muted-foreground" />
+          ) : done ? (
+            <CheckCircle2Icon className="size-3.5 shrink-0 text-(--rc-done)" />
+          ) : waiting ? (
+            <AlertCircleIcon className="size-3.5 shrink-0 text-(--rc-waiting)" />
+          ) : running ? (
+            <Loader2Icon className="size-3.5 shrink-0 animate-spin text-(--rc-running)" />
+          ) : (
+            <LayersIcon className="size-3.5 shrink-0 text-muted-foreground" />
+          )}
+          <div className="min-w-0 flex-1">
+            <div
+              className={cn(
+                'truncate text-sm',
+                archived && 'text-muted-foreground',
+                !merging && 'max-md:pr-9 md:group-focus-within/menu-item:pr-6 md:group-hover/menu-item:pr-6 md:pointer-coarse:pr-6',
+              )}
+            >
+              {t.title}
+            </div>
+            <div className="flex items-center gap-1.5 truncate text-xs text-muted-foreground tabular-nums">
+              <span className={cn(!archived && waiting && 'font-medium text-(--rc-waiting)')}>{TASK_STATUS_LABEL[t.status] ?? t.status}</span>
+              {t.totalUnits > 0 && (
+                <span>
+                  · {t.doneUnits}/{t.totalUnits}
+                </span>
+              )}
+            </div>
+          </div>
+        </a>
+      </SidebarMenuButton>
+      {!merging && (
+        <SidebarMenuAction
+          aria-label={archived ? '取消归档' : '归档编排任务'}
+          aria-busy={archiving}
+          title={archived ? '取消归档' : '归档：收起任务（活跃任务将同时暂停）'}
+          onClick={toggleArchive}
+          className={cn(rowAction, 'right-10 md:right-8')}
+        >
+          {archiving ? <Loader2Icon className="animate-spin" /> : <ArchiveMark />}
+        </SidebarMenuAction>
+      )}
+      <DropdownMenu>
+        <DropdownMenuTrigger asChild>
+          <SidebarMenuAction aria-label="编排任务操作" className={rowAction}>
+            <EllipsisIcon />
+          </SidebarMenuAction>
+        </DropdownMenuTrigger>
+        <DropdownMenuContent side="right" align="start">
+          <DropdownMenuItem disabled={merging} onClick={toggleArchive}>
+            <ArchiveMark />
+            {merging ? '主线合入中不可归档' : archived ? '取消归档' : '归档'}
+          </DropdownMenuItem>
+          <DropdownMenuItem variant="destructive" disabled={merging} onClick={remove}>
+            {merging ? '主线合入中不可删除' : '删除并清理分支'}
+          </DropdownMenuItem>
+        </DropdownMenuContent>
+      </DropdownMenu>
+    </SidebarMenuItem>
   )
 }
 

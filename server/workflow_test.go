@@ -2749,3 +2749,297 @@ func TestWorkflowRound9Hardening_FailedWakeTaskOpReschedulesExecutingTask(t *tes
 		}, "不需要恢复")
 	})
 }
+
+func TestWorkflowArchiveAndDelete(t *testing.T) {
+	rcRoot, projDir := initTempWorkflowRepo(t)
+	factory := &mockRunnerFactory{}
+	s := newTestWorkflowServer(t, rcRoot, factory)
+	ctx := context.Background()
+
+	// 1. 静止态 awaiting_confirm 归档保留原状态、WaitingCount 归零，取消归档后恢复
+	_, baseBranch, baseSHA, err := s.workflows.git.ensureGitRepoWithCommit(ctx, rcRoot, projDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UnixMilli()
+	awaitTask := &WorkflowTask{
+		ID:            "wf-arch-await",
+		ShortID:       "aa11bb",
+		Project:       "demo-app",
+		ProjectPath:   projDir,
+		Title:         "待确认归档测试",
+		RawPrompt:     "test await",
+		Tier:          wfTierStandard,
+		Status:        wfTaskAwaitingConfirm,
+		BaseBranch:    baseBranch,
+		BaseSHA:       baseSHA,
+		PMStep:        wfPMConfirm,
+		ArchitectStep: wfArchPending,
+		RoleConfig:    defaultWorkflowPreset(),
+		Features:      []*WorkflowFeature{},
+		Units:         []*WorkflowUnit{},
+		Runs:          []*WorkflowRun{},
+		Artifacts:     []*WorkflowArtifact{},
+		Messages:      map[string][]WorkflowMsg{},
+		CreatedAt:     now,
+		UpdatedAt:     now,
+	}
+	if _, err := s.workflows.store.put(awaitTask); err != nil {
+		t.Fatal(err)
+	}
+	if got := awaitTask.summary(); got.WaitingCount != 1 {
+		t.Fatalf("expected WaitingCount=1 before archive, got %d", got.WaitingCount)
+	}
+
+	archivedAwait, err := s.workflows.archiveTask(awaitTask.ID, true)
+	if err != nil {
+		t.Fatalf("archive awaiting_confirm task: %v", err)
+	}
+	if archivedAwait.ArchivedAt == 0 || archivedAwait.Status != wfTaskAwaitingConfirm {
+		t.Fatalf("expected awaiting_confirm kept and ArchivedAt>0, got status=%s archivedAt=%d", archivedAwait.Status, archivedAwait.ArchivedAt)
+	}
+	if got := archivedAwait.summary(); got.WaitingCount != 0 {
+		t.Fatalf("expected WaitingCount=0 when archived, got %d", got.WaitingCount)
+	}
+	// 归档幂等
+	if again, err := s.workflows.archiveTask(awaitTask.ID, true); err != nil || again.ArchivedAt != archivedAwait.ArchivedAt {
+		t.Fatalf("expected idempotent archive, err=%v", err)
+	}
+	// 归档后拦截业务写操作
+	if _, err := s.workflows.sendChannelMessage(awaitTask.ID, "pm", "hi"); !errors.Is(err, errTaskArchived) {
+		t.Fatalf("expected errTaskArchived on sendChannelMessage, got %v", err)
+	}
+	if _, err := s.workflows.confirmSpec(awaitTask.ID, ConfirmSpecReq{SpecText: "spec"}); !errors.Is(err, errTaskArchived) {
+		t.Fatalf("expected errTaskArchived on confirmSpec, got %v", err)
+	}
+	if _, err := s.workflows.approvePlan(ctx, awaitTask.ID, ApprovePlanReq{}); !errors.Is(err, errTaskArchived) {
+		t.Fatalf("expected errTaskArchived on approvePlan, got %v", err)
+	}
+	if _, err := s.workflows.controlTask(awaitTask.ID, "pause"); !errors.Is(err, errTaskArchived) {
+		t.Fatalf("expected errTaskArchived on controlTask pause, got %v", err)
+	}
+	if _, err := s.workflows.controlTask(awaitTask.ID, "cancel"); !errors.Is(err, errTaskArchived) {
+		t.Fatalf("expected errTaskArchived on controlTask cancel, got %v", err)
+	}
+	if _, _, err := s.workflows.unitAction(ctx, awaitTask.ID, "u1", UnitActionReq{Action: "retry"}); !errors.Is(err, errTaskArchived) {
+		t.Fatalf("expected errTaskArchived on unitAction, got %v", err)
+	}
+	if _, err := s.workflows.mergeMain(ctx, awaitTask.ID, MergeMainReq{}); !errors.Is(err, errTaskArchived) {
+		t.Fatalf("expected errTaskArchived on mergeMain, got %v", err)
+	}
+
+	// 取消归档恢复原样，WaitingCount 恢复
+	unarchivedAwait, err := s.workflows.archiveTask(awaitTask.ID, false)
+	if err != nil {
+		t.Fatalf("unarchive awaiting_confirm task: %v", err)
+	}
+	if unarchivedAwait.ArchivedAt != 0 || unarchivedAwait.Status != wfTaskAwaitingConfirm || unarchivedAwait.summary().WaitingCount != 1 {
+		t.Fatalf("unexpected state after unarchive: status=%s archivedAt=%d waiting=%d", unarchivedAwait.Status, unarchivedAwait.ArchivedAt, unarchivedAwait.summary().WaitingCount)
+	}
+	// 取消归档幂等
+	if _, err := s.workflows.archiveTask(awaitTask.ID, false); err != nil {
+		t.Fatalf("expected idempotent unarchive, got %v", err)
+	}
+
+	// 2. 活跃执行中任务归档：停接管终端失败中止；成功后停终端、暂停、中断 running run、生成递增
+	intBranch, intSHA, err := s.workflows.git.createIntegrationBranch(ctx, projDir, "cc22dd", baseSHA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	execTask := &WorkflowTask{
+		ID:                "wf-arch-exec",
+		ShortID:           "cc22dd",
+		Project:           "demo-app",
+		ProjectPath:       projDir,
+		Title:             "执行中归档测试",
+		RawPrompt:         "test exec",
+		Tier:              wfTierStandard,
+		Status:            wfTaskExecuting,
+		BaseBranch:        baseBranch,
+		BaseSHA:           baseSHA,
+		IntegrationBranch: intBranch,
+		IntegrationSHA:    intSHA,
+		PMStep:            wfPMDone,
+		ArchitectStep:     wfArchMonitor,
+		RoleConfig:        defaultWorkflowPreset(),
+		Features:          []*WorkflowFeature{{ID: "f1", Seq: 1, Title: "F1", Status: "running"}},
+		Units: []*WorkflowUnit{
+			{ID: "u1", FeatureID: "f1", Seq: 1, Title: "U1", Status: wfUnitCoding, ActiveActor: "developer", Generation: 1, ActiveRunID: "r1"},
+			{ID: "u2", FeatureID: "f1", Seq: 2, Title: "U2", Status: wfUnitWaitingHuman, ActiveActor: "human", Generation: 1, HumanTakeover: true, TerminalChatID: "term-u2"},
+		},
+		Runs:      []*WorkflowRun{{ID: "r1", TaskID: "wf-arch-exec", UnitID: "u1", Role: wfRoleDeveloper, State: wfRunRunning, StartedAt: now}},
+		Artifacts: []*WorkflowArtifact{},
+		Messages:  map[string][]WorkflowMsg{},
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	if _, err := s.workflows.store.put(execTask); err != nil {
+		t.Fatal(err)
+	}
+
+	// 停终端失败时中止归档并保留终端引用与原状态
+	s.workflows.stopTerminalFn = func(chatID string) error {
+		return errors.New("mock stop terminal failed")
+	}
+	if _, err := s.workflows.archiveTask(execTask.ID, true); err == nil || !strings.Contains(err.Error(), "mock stop terminal failed") {
+		t.Fatalf("expected archive to abort on terminal stop failure, got %v", err)
+	}
+	stillExec, _ := s.workflows.store.get(execTask.ID)
+	if stillExec.ArchivedAt != 0 || stillExec.Status != wfTaskExecuting || stillExec.findUnit("u2").TerminalChatID != "term-u2" {
+		t.Fatalf("expected task untouched after failed terminal stop, got archivedAt=%d status=%s term=%q", stillExec.ArchivedAt, stillExec.Status, stillExec.findUnit("u2").TerminalChatID)
+	}
+
+	var stopped []string
+	s.workflows.stopTerminalFn = func(chatID string) error {
+		stopped = append(stopped, chatID)
+		return nil
+	}
+	archivedExec, err := s.workflows.archiveTask(execTask.ID, true)
+	if err != nil {
+		t.Fatalf("archive exec task: %v", err)
+	}
+	if len(stopped) != 1 || stopped[0] != "term-u2" {
+		t.Fatalf("expected term-u2 stopped, got %v", stopped)
+	}
+	if archivedExec.Status != wfTaskPaused || archivedExec.PausedFromStatus != wfTaskExecuting || archivedExec.ArchivedAt == 0 {
+		t.Fatalf("unexpected archived exec state: status=%s from=%s archivedAt=%d", archivedExec.Status, archivedExec.PausedFromStatus, archivedExec.ArchivedAt)
+	}
+	u1 := archivedExec.findUnit("u1")
+	u2 := archivedExec.findUnit("u2")
+	if u1.Status != wfUnitPaused || u1.Generation != 2 || u1.ActiveRunID != "" {
+		t.Fatalf("expected u1 paused gen=2 activeRun='', got %+v", u1)
+	}
+	if u2.TerminalChatID != "" || u2.HumanTakeover {
+		t.Fatalf("expected u2 terminal cleared, got term=%q takeover=%v", u2.TerminalChatID, u2.HumanTakeover)
+	}
+	if archivedExec.findRun("r1").State != wfRunInterrupted {
+		t.Fatalf("expected r1 interrupted, got %s", archivedExec.findRun("r1").State)
+	}
+	// scheduleUnits 与 recoverOnStart 不得调度已归档任务
+	s.workflows.scheduleUnits(execTask.ID)
+	if cur, _ := s.workflows.store.get(execTask.ID); cur.Status != wfTaskPaused {
+		t.Fatalf("expected scheduleUnits to skip archived task, got %s", cur.Status)
+	}
+
+	// 取消归档后不自动拉起，保持 paused 并给出友好提示
+	unarchivedExec, err := s.workflows.archiveTask(execTask.ID, false)
+	if err != nil {
+		t.Fatalf("unarchive exec task: %v", err)
+	}
+	if unarchivedExec.ArchivedAt != 0 || unarchivedExec.Status != wfTaskPaused || !strings.Contains(unarchivedExec.WaitingReason, "归档") {
+		t.Fatalf("unexpected unarchived exec state: status=%s reason=%q", unarchivedExec.Status, unarchivedExec.WaitingReason)
+	}
+
+	// 重新归档并通过 HTTP API 验证 list filter / archive 参数校验 / merging 拒绝 / 删除清理分支
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/workflows", s.handleWorkflowsList)
+	mux.HandleFunc("POST /api/workflows/{id}/archive", s.handleWorkflowArchive)
+	mux.HandleFunc("DELETE /api/workflows/{id}", s.handleWorkflowDelete)
+
+	reqArchive := func(id, body string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodPost, "/api/workflows/"+id+"/archive", strings.NewReader(body))
+		rr := httptest.NewRecorder()
+		mux.ServeHTTP(rr, r)
+		return rr
+	}
+	if rr := reqArchive(execTask.ID, `{}`); rr.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for missing archived field, got %d", rr.Code)
+	}
+	if rr := reqArchive("wf-missing", `{"archived":true}`); rr.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for missing task, got %d", rr.Code)
+	}
+	if rr := reqArchive(execTask.ID, `{"archived":true}`); rr.Code != http.StatusOK {
+		t.Fatalf("expected 200 archiving execTask via API, got %d: %s", rr.Code, rr.Body.String())
+	}
+
+	listFilter := func(filter string) (int, []WorkflowTaskSummary) {
+		u := "/api/workflows"
+		if filter != "" {
+			u += "?filter=" + filter
+		}
+		rr := httptest.NewRecorder()
+		mux.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, u, nil))
+		var resp struct {
+			Tasks []WorkflowTaskSummary `json:"tasks"`
+		}
+		_ = json.Unmarshal(rr.Body.Bytes(), &resp)
+		return rr.Code, resp.Tasks
+	}
+	if code, _ := listFilter("bogus"); code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid filter, got %d", code)
+	}
+	if code, tasks := listFilter("active"); code != http.StatusOK || len(tasks) != 1 || tasks[0].ID != awaitTask.ID {
+		t.Fatalf("expected only awaitTask in active filter, got code=%d tasks=%v", code, tasks)
+	}
+	if code, tasks := listFilter("archived"); code != http.StatusOK || len(tasks) != 1 || tasks[0].ID != execTask.ID {
+		t.Fatalf("expected only execTask in archived filter, got code=%d tasks=%v", code, tasks)
+	}
+	if code, tasks := listFilter("all"); code != http.StatusOK || len(tasks) != 2 {
+		t.Fatalf("expected 2 tasks in all filter, got code=%d len=%d", code, len(tasks))
+	}
+
+	// merging 状态拒绝归档和删除
+	mergingTask := &WorkflowTask{
+		ID:          "wf-arch-merging",
+		ShortID:     "ee33ff",
+		Project:     "demo-app",
+		ProjectPath: projDir,
+		Title:       "合入中测试",
+		Status:      wfTaskMerging,
+		RoleConfig:  defaultWorkflowPreset(),
+		Messages:    map[string][]WorkflowMsg{},
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	}
+	if _, err := s.workflows.store.put(mergingTask); err != nil {
+		t.Fatal(err)
+	}
+	if rr := reqArchive(mergingTask.ID, `{"archived":true}`); rr.Code != http.StatusConflict {
+		t.Fatalf("expected 409 archiving merging task, got %d", rr.Code)
+	}
+	rrDelMerge := httptest.NewRecorder()
+	mux.ServeHTTP(rrDelMerge, httptest.NewRequest(http.MethodDelete, "/api/workflows/"+mergingTask.ID+"?cleanup=1", nil))
+	if rrDelMerge.Code != http.StatusConflict {
+		t.Fatalf("expected 409 deleting merging task, got %d", rrDelMerge.Code)
+	}
+
+	// 删除已归档任务并清理专属分支 wf/cc22dd/*
+	rrDel := httptest.NewRecorder()
+	mux.ServeHTTP(rrDel, httptest.NewRequest(http.MethodDelete, "/api/workflows/"+execTask.ID+"?cleanup=1", nil))
+	if rrDel.Code != http.StatusOK {
+		t.Fatalf("expected 200 deleting archived task, got %d: %s", rrDel.Code, rrDel.Body.String())
+	}
+	if _, ok := s.workflows.store.get(execTask.ID); ok {
+		t.Fatal("expected execTask removed from store")
+	}
+	if _, err := s.workflows.git.refSHA(ctx, projDir, intBranch); err == nil {
+		t.Fatalf("expected integration branch %s cleaned up on delete", intBranch)
+	}
+	if _, err := os.Stat(s.workflows.store.taskDir(execTask.ID)); !os.IsNotExist(err) {
+		t.Fatalf("expected task dir removed, stat err=%v", err)
+	}
+
+	// recoverOnStart 不会拉起仍处于 executing 且 ArchivedAt > 0 的异常落盘任务
+	staleArchived := &WorkflowTask{
+		ID:          "wf-arch-recover",
+		ShortID:     "112233",
+		Project:     "demo-app",
+		ProjectPath: projDir,
+		Title:       "重启不自动调度测试",
+		Status:      wfTaskExecuting,
+		ArchivedAt:  now,
+		RoleConfig:  defaultWorkflowPreset(),
+		Units:       []*WorkflowUnit{{ID: "u1", Status: wfUnitQueued}},
+		Messages:    map[string][]WorkflowMsg{},
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	}
+	if _, err := s.workflows.store.put(staleArchived); err != nil {
+		t.Fatal(err)
+	}
+	s.workflows.recoverOnStart()
+	time.Sleep(150 * time.Millisecond)
+	if cur, _ := s.workflows.store.get(staleArchived.ID); cur.findUnit("u1").Status != wfUnitQueued {
+		t.Fatalf("expected recoverOnStart to skip archived executing task, got u1=%s", cur.findUnit("u1").Status)
+	}
+}
