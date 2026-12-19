@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent } from 'react'
+import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent } from 'react'
 import {
   AlertCircleIcon,
   ArchiveIcon,
@@ -1407,7 +1407,7 @@ function ChannelWorkingRow({
   )
 }
 
-function ChatMessageRow({
+const ChatMessageRow = memo(function ChatMessageRow({
   msg,
   cwd,
   toolMode,
@@ -1466,11 +1466,11 @@ function ChatMessageRow({
         {msg.streaming && <Loader2Icon className="size-3 animate-spin text-(--rc-running)" />}
       </div>
       <div className="min-w-0">
-        <Markdown text={msg.text || (msg.streaming ? '…' : '')} className="text-sm leading-relaxed" />
+        <Markdown text={msg.text || (msg.streaming ? '…' : '')} streaming={msg.streaming} className="text-sm leading-relaxed" />
       </div>
     </div>
   )
-}
+})
 
 function PermissionBanner({ taskId, perm, onJump }: { taskId: string; perm: WorkflowPermissionReq; onJump?: () => void }) {
   const [busy, setBusy] = useState(false)

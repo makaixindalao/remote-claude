@@ -8,11 +8,21 @@ import { cn } from '@/lib/utils'
 
 // md() 先整体转义再加标签，输出不含任何来自输入的原始 HTML。
 // 这里补上交互：代码块复制、文件名点开、代码高亮和 mermaid（都按需加载，mermaid 怎么画见 lib/mermaid.ts）。
-export const Markdown = memo(function Markdown({ text, className }: { text: string; className?: string }) {
+// streaming=true 时保持实时 Markdown 渲染，但跳过每帧重复的代码高亮与 mermaid 绘图，流式结束后一次性增强。
+export const Markdown = memo(function Markdown({
+  text,
+  className,
+  streaming = false,
+}: {
+  text: string
+  className?: string
+  streaming?: boolean
+}) {
   const html = useMemo(() => md(text), [text])
   const ref = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
+    if (streaming) return
     const root = ref.current
     if (!root) return
     let alive = true
@@ -20,7 +30,7 @@ export const Markdown = memo(function Markdown({ text, className }: { text: stri
     return () => {
       alive = false
     }
-  }, [html])
+  }, [html, streaming])
 
   return (
     <div ref={ref} className={cn('markdown', className)} onClick={onMarkdownClick} onKeyDown={onMarkdownKeyDown} dangerouslySetInnerHTML={{ __html: html }} />

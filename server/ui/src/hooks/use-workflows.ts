@@ -190,6 +190,40 @@ export function useWorkflowTask(taskId: string) {
     let ws: WebSocket | null = null
     let timer: number | undefined
     let backoff = 1000
+    let deltaFrame = 0
+    let pendingDeltas = new Map<string, { ch: string; id: string; delta: string }>()
+
+    const cancelDeltaFrame = () => {
+      if (deltaFrame) {
+        window.cancelAnimationFrame(deltaFrame)
+        deltaFrame = 0
+      }
+    }
+
+    const flushDeltas = () => {
+      cancelDeltaFrame()
+      if (!alive || pendingDeltas.size === 0) {
+        pendingDeltas.clear()
+        return
+      }
+      const batch = [...pendingDeltas.values()]
+      pendingDeltas = new Map()
+      setTaskState((prev) => {
+        if (!prev) return prev
+        let nextMsgs: Record<string, WorkflowMsg[]> | null = null
+        for (const { ch, id, delta } of batch) {
+          const baseMsgs: Record<string, WorkflowMsg[]> = nextMsgs ?? prev.messages ?? {}
+          const list = baseMsgs[ch]
+          if (!list?.length) continue
+          const idx = list.findIndex((m) => m.id === id)
+          if (idx < 0) continue
+          const nextList = list.slice()
+          nextList[idx] = { ...nextList[idx], text: nextList[idx].text + delta }
+          nextMsgs = { ...baseMsgs, [ch]: nextList }
+        }
+        return nextMsgs ? { ...prev, messages: nextMsgs } : prev
+      })
+    }
 
     setTaskState(null)
     setError('')
@@ -215,16 +249,21 @@ export function useWorkflowTask(taskId: string) {
           if (ev.kind === 'snapshot' || ev.kind === 'task.updated') {
             const next = (ev.payload as { task?: WorkflowTask })?.task
             if (next) {
+              cancelDeltaFrame()
+              pendingDeltas.clear()
               setTask(next)
               setError('')
             }
           } else if (ev.kind === 'task.deleted') {
+            cancelDeltaFrame()
+            pendingDeltas.clear()
             deleted = true
             setTaskState(null)
             setError('该工作流任务已被删除')
             setConn('closed')
             ws?.close()
           } else if (ev.kind === 'msg.append' && ev.channel) {
+            flushDeltas()
             const msg = ev.payload as WorkflowMsg
             const ch = ev.channel
             setTaskState((prev) => {
@@ -236,16 +275,15 @@ export function useWorkflowTask(taskId: string) {
           } else if (ev.kind === 'msg.delta' && ev.channel) {
             const { id, delta } = ev.payload as { id: string; delta: string }
             const ch = ev.channel
-            setTaskState((prev) => {
-              if (!prev) return prev
-              const list = prev.messages?.[ch] ?? []
-              const idx = list.findIndex((m) => m.id === id)
-              if (idx < 0) return prev
-              const nextList = list.slice()
-              nextList[idx] = { ...nextList[idx], text: nextList[idx].text + delta }
-              return { ...prev, messages: { ...prev.messages, [ch]: nextList } }
-            })
+            const key = `${ch}\0${id}`
+            const cur = pendingDeltas.get(key)
+            if (cur) cur.delta += delta
+            else pendingDeltas.set(key, { ch, id, delta })
+            if (!deltaFrame) {
+              deltaFrame = window.requestAnimationFrame(flushDeltas)
+            }
           } else if (ev.kind === 'msg.done' && ev.channel) {
+            flushDeltas()
             const { id } = ev.payload as { id: string }
             const ch = ev.channel
             setTaskState((prev) => {
@@ -264,6 +302,7 @@ export function useWorkflowTask(taskId: string) {
       }
       ws.onclose = (ev) => {
         if (!alive) return
+        flushDeltas()
         setConn('closed')
         if (deleted || ev.code === 4404) {
           deleted = true
@@ -283,6 +322,8 @@ export function useWorkflowTask(taskId: string) {
 
     return () => {
       alive = false
+      cancelDeltaFrame()
+      pendingDeltas.clear()
       if (timer) window.clearTimeout(timer)
       ws?.close()
     }

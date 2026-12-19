@@ -90,6 +90,103 @@ function expandHeld(s: string, table: string[]) {
   return out
 }
 
+const MAX_LINK_URL_LEN = 4096
+
+const isLinkBreak = (code: number, ch: string) =>
+  code === 0 || code === 32 || (code >= 9 && code <= 13) || (code >= 128 && /\s/.test(ch))
+
+// 线性扫描 Markdown 链接 `[label](url)`，支持 URL 内一层平衡括号（如 Wikipedia 链接），
+// 避免嵌套量词正则在流式输出未闭合 URL（如 `[App.tsx](file:///Users/...`）时发生指数级回溯（ReDoS）。
+function replaceMarkdownLinks(src: string, render: (label: string, url: string) => string | null): string {
+  let out = ''
+  let i = 0
+  while (i < src.length) {
+    const open = src.indexOf('[', i)
+    if (open < 0) {
+      out += src.slice(i)
+      break
+    }
+    out += src.slice(i, open)
+
+    let close = -1
+    for (let j = open + 1; j < src.length; j++) {
+      const ch = src[j]
+      if (ch === '\n') break
+      if (ch === ']') {
+        close = j
+        break
+      }
+    }
+    if (close < 0) {
+      const nl = src.indexOf('\n', open + 1)
+      const end = nl < 0 ? src.length : nl + 1
+      out += src.slice(open, end)
+      i = end
+      continue
+    }
+
+    const labelOpen = src.lastIndexOf('[', close - 1)
+    if (labelOpen > open) {
+      out += src.slice(open, labelOpen)
+    }
+    const label = src.slice(labelOpen + 1, close)
+    if (!label || src[close + 1] !== '(') {
+      out += src.slice(labelOpen, close + 1)
+      i = close + 1
+      continue
+    }
+
+    const urlStart = close + 2
+    const urlLimit = Math.min(src.length, urlStart + MAX_LINK_URL_LEN)
+    let j = urlStart
+    let depth = 0
+    let urlEnd = -1
+    let seenCloseParen = false
+    let seenOpenBracket = false
+    while (j < urlLimit) {
+      const ch = src[j]
+      const code = src.charCodeAt(j)
+      if (isLinkBreak(code, ch)) break
+      if (ch === '[') {
+        seenOpenBracket = true
+      } else if (ch === '(') {
+        if (depth > 0) break
+        depth = 1
+        j++
+        continue
+      } else if (ch === ')') {
+        seenCloseParen = true
+        if (depth === 0) {
+          urlEnd = j
+          break
+        }
+        depth = 0
+        j++
+        continue
+      }
+      j++
+    }
+
+    if (urlEnd > urlStart) {
+      const replaced = render(label, src.slice(urlStart, urlEnd))
+      if (replaced !== null) {
+        out += replaced
+        i = urlEnd + 1
+        continue
+      }
+    }
+
+    if (urlEnd < 0 && !seenCloseParen && !seenOpenBracket) {
+      out += src.slice(labelOpen, j)
+      i = j
+    } else {
+      out += src.slice(labelOpen, close + 1)
+      i = close + 1
+    }
+  }
+  return out
+}
+
 function inline(src: string) {
   const held: string[] = []
   const heldInLink: string[] = [] // 放进 <a> 标签内部时去掉嵌套的 .file-link，避免非法 <a><a> 嵌套
@@ -108,14 +205,14 @@ function inline(src: string) {
   })
 
   // Markdown 链接：支持行内代码/粗体标签（如 [`foo`](url)）、URL 内一层平衡括号、file:// 和相对文件路径链接
-  s = s.replace(/\[([^\]\n]+)\]\(((?:[^\s()\u0000]+|\([^\s()\u0000]*\))+)\)/g, (full, t: string, u: string) => {
+  s = replaceMarkdownLinks(s, (t, u) => {
     const label = expandHeld(formatTextMarks(esc(t)), heldInLink)
     if (/^https?:\/\//i.test(u)) {
       return hold(`<a href="${esc(u)}" target="_blank" rel="noopener noreferrer">${label}</a>`)
     }
     const fp = parseFileHref(u)
     if (fp) return hold(fileLink(fp, label))
-    return full
+    return null
   })
 
   s = s.replace(/https?:\/\/[^\s<>"'`，。）\u0000]+/g, (raw) => {

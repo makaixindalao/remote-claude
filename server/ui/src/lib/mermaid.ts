@@ -172,6 +172,8 @@ let seq = 0
 let queue: Promise<void> = Promise.resolve()
 
 async function draw(blocks: HTMLElement[]) {
+  const live = blocks.filter((el) => el.isConnected)
+  if (!live.length) return
   const mermaid = await loadMermaid()
   mermaid.initialize({
     startOnLoad: false,
@@ -180,7 +182,7 @@ async function draw(blocks: HTMLElement[]) {
     suppressErrorRendering: true,
     ...theme(isDark()),
   })
-  for (const el of blocks) {
+  for (const el of live) {
     if (!el.isConnected) continue
     try {
       const { svg } = await mermaid.render(`rc-mermaid-${++seq}`, el.dataset.src ?? '')
