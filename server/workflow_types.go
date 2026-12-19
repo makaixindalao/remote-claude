@@ -459,8 +459,9 @@ type WorkflowTask struct {
 	Units       []*WorkflowUnit          `json:"units"`
 	Runs        []*WorkflowRun           `json:"runs"`
 	Artifacts   []*WorkflowArtifact      `json:"artifacts"`
-	Messages    map[string][]WorkflowMsg `json:"messages"`              // key = channel ("pm" | "architect" | unitID)
-	Permissions []*WorkflowPermissionReq `json:"permissions,omitempty"` // 待处理的结构化权限审批请求
+	Messages        map[string][]WorkflowMsg `json:"messages"`                  // key = channel ("pm" | "architect" | unitID)
+	ChannelActivity map[string]string        `json:"channelActivity,omitempty"` // key = channel；仅该频道正在执行 turn 时存在
+	Permissions     []*WorkflowPermissionReq `json:"permissions,omitempty"`     // 待处理的结构化权限审批请求
 
 	CreatedAt int64 `json:"createdAt"`
 	UpdatedAt int64 `json:"updatedAt"`

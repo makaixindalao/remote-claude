@@ -162,7 +162,7 @@ export function WorkflowCreateDialog({ open, onOpenChange, defaultProject }: Pro
               value={prompt}
               onChange={(e) => setPrompt(e.target.value)}
               placeholder="描述你想实现的功能、目标效果与已知约束；细节可以直接在启动后与产品经理继续确认…"
-              className="resize-y"
+              className="field-sizing-fixed max-h-64 min-h-24 resize-y overflow-y-auto"
             />
           </div>
 

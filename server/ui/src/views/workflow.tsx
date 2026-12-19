@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent } from 'react'
 import {
   AlertCircleIcon,
   ArrowLeftIcon,
@@ -9,6 +9,7 @@ import {
   CircleDotIcon,
   Code2Icon,
   CpuIcon,
+  EllipsisVerticalIcon,
   FileTextIcon,
   GitBranchIcon,
   GitMergeIcon,
@@ -29,13 +30,14 @@ import {
   TerminalIcon,
   TestTube2Icon,
   Trash2Icon,
-  WrenchIcon,
   XIcon,
 } from 'lucide-react'
 import { toast } from 'sonner'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible'
+import { DropdownMenu, DropdownMenuContent, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
 import { Input } from '@/components/ui/input'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Skeleton } from '@/components/ui/skeleton'
@@ -45,15 +47,20 @@ import { confirm } from '@/components/confirm'
 import { Markdown } from '@/components/markdown'
 import { NotFound } from '@/components/not-found'
 import { PageHeader } from '@/components/page-header'
+import { DrawnSpark, Spark } from '@/components/spark'
+import { parseWorkflowTool, toolGroupLabel, toolIcon } from '@/components/tool-view'
+import { ViewMenuItems, ViewToggles } from '@/components/view-toggles'
 import { WorkflowCommitDiff } from '@/components/workflow-commit-diff'
 import { useWorkflowTask } from '@/hooks/use-workflows'
 import { useIsMobile } from '@/hooks/use-mobile'
-import { agentLabel } from '@/lib/agents'
+import { agentLabel, type Agent } from '@/lib/agents'
 import { readLocal, writeLocal } from '@/lib/cache'
 import { timeAgo } from '@/lib/format'
+import { agentColor, toolColor } from '@/lib/palette'
 import { usePane } from '@/lib/panes'
 import { href, navigate } from '@/lib/route'
 import { cn } from '@/lib/utils'
+import { useView, type ToolMode } from '@/lib/view'
 import {
   ARCH_STEPS,
   TASK_STATUS_LABEL,
@@ -313,6 +320,23 @@ export function WorkflowView({ id }: { id: string }) {
             <span className="hidden @2xl/header:inline">删除</span>
           </Button>
         )}
+
+        <ViewToggles terminal={false} translate={false} />
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild>
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              aria-label="显示选项"
+              className={cn('text-muted-foreground', !pane.compact && 'sm:hidden')}
+            >
+              <EllipsisVerticalIcon />
+            </Button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end" className="w-56">
+            <ViewMenuItems terminal={false} translate={false} separator={false} />
+          </DropdownMenuContent>
+        </DropdownMenu>
       </PageHeader>
 
       {/* 桌面端全局待审批权限提示条：任意标签/频道下均可即时审批，防止单元静默挂起 */}
@@ -464,15 +488,45 @@ function LeftInspectorPane({
   const [busyAction, setBusyAction] = useState(false)
   const feedRef = useRef<HTMLDivElement>(null)
   const stickBottom = useRef(true)
+  const view = useView()
 
   const messages: WorkflowMsg[] = task.messages?.[channel] ?? []
+  const lastMsg = messages[messages.length - 1]
+  const hasStreamingMsg = messages.some((m) => m.streaming)
+  const channelAct = task.channelActivity?.[channel]
+  const unitFallbackAct =
+    selectedUnit && isUnitActive(selectedUnit.status) && !selectedUnit.humanTakeover && !selectedUnit.terminalChatId
+      ? selectedUnit.activity || UNIT_STATUS_LABEL[selectedUnit.status] || '执行中…'
+      : ''
+  const activeLabel =
+    channelAct ||
+    (sending ? '正在发送消息…' : '') ||
+    (channel === 'pm' && task.status === 'intake' ? '正在启动产品经理…' : '') ||
+    (channel === 'architect' && task.status === 'planning' ? '正在启动架构师…' : '') ||
+    unitFallbackAct
+  const isBusy = Boolean(activeLabel)
+  const lastUserMsg = useMemo(() => {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (messages[i].role === 'user') return messages[i]
+    }
+    return undefined
+  }, [messages])
+  const busyStartRef = useRef<number>(Date.now())
+  const wasBusyRef = useRef(false)
+  if (isBusy && !wasBusyRef.current) {
+    busyStartRef.current = Date.now()
+  }
+  wasBusyRef.current = isBusy
+  const workingSince = lastUserMsg?.at ?? busyStartRef.current
 
-  // 消息更新时自动滚动到底部（仅当用户本就在底部）
+  const feedItems = useMemo(() => groupWorkflowMsgs(messages, view.tools), [messages, view.tools])
+
+  // 消息更新或进入处理中状态时自动滚动到底部（仅当用户本就在底部）
   useEffect(() => {
     const el = feedRef.current
     if (!el || !stickBottom.current) return
     el.scrollTop = el.scrollHeight
-  }, [messages.length, messages[messages.length - 1]?.text, channel, tab])
+  }, [messages.length, lastMsg?.text, activeLabel, view.tools, channel, tab])
 
   const onFeedScroll = () => {
     const el = feedRef.current
@@ -675,13 +729,42 @@ function LeftInspectorPane({
       {safeTab === 'chat' && (
         <div className="flex min-h-0 flex-1 flex-col">
           <div ref={feedRef} onScroll={onFeedScroll} className="min-h-0 flex-1 space-y-3 overflow-y-auto p-3.5">
-            {messages.length === 0 ? (
+            {messages.length === 0 && !isBusy ? (
               <div className="flex h-full flex-col items-center justify-center gap-1.5 py-12 text-center text-xs text-muted-foreground">
                 <BotIcon className="size-6 opacity-50" />
                 <p>该角色频道尚无对话记录</p>
               </div>
             ) : (
-              messages.map((m) => <ChatMessageRow key={m.id} msg={m} />)
+              <>
+                {feedItems.map((item, idx) =>
+                  item.kind === 'tool-group' ? (
+                    <WorkflowToolGroup
+                      key={`${item.key}:${view.tools}`}
+                      msgs={item.msgs}
+                      agent={focusRoleAgent}
+                      cwd={task.projectPath}
+                      mode={view.tools}
+                      live={isBusy && !hasStreamingMsg && idx === feedItems.length - 1 && activeLabel.startsWith('工具:')}
+                    />
+                  ) : (
+                    <ChatMessageRow
+                      key={item.msg.id}
+                      msg={item.msg}
+                      cwd={task.projectPath}
+                      toolMode={view.tools}
+                      thinkingOpen={view.thinking}
+                    />
+                  ),
+                )}
+                {isBusy && !hasStreamingMsg && (
+                  <ChannelWorkingRow
+                    agent={focusRoleAgent}
+                    author={channel === 'pm' ? '产品经理' : channel === 'architect' ? '架构师' : `${selectedUnit?.id ?? channel} 程序员`}
+                    label={activeLabel}
+                    since={workingSince}
+                  />
+                )}
+              </>
             )}
           </div>
 
@@ -713,7 +796,7 @@ function LeftInspectorPane({
                         ? '向架构师补充技术约束或调整意见…'
                         : `向 ${selectedUnit?.id} 开发代理发送接管指令…`
                   }
-                  className="max-h-36 min-h-10 resize-none text-sm"
+                  className="max-h-36 min-h-10 resize-none overflow-y-auto text-sm"
                 />
                 <Button
                   size="icon"
@@ -765,7 +848,157 @@ function LeftInspectorPane({
   )
 }
 
-function ChatMessageRow({ msg }: { msg: WorkflowMsg }) {
+type WorkflowFeedItem =
+  | { kind: 'msg'; key: string; msg: WorkflowMsg }
+  | { kind: 'tool-group'; key: string; msgs: WorkflowMsg[] }
+
+function groupWorkflowMsgs(messages: WorkflowMsg[], toolMode: ToolMode): WorkflowFeedItem[] {
+  if (toolMode === 'expanded') {
+    return messages.map((msg) => ({ kind: 'msg', key: msg.id, msg }))
+  }
+  const out: WorkflowFeedItem[] = []
+  for (const msg of messages) {
+    if (msg.role === 'tool') {
+      const last = out[out.length - 1]
+      if (last && last.kind === 'tool-group') {
+        last.msgs.push(msg)
+      } else {
+        out.push({ kind: 'tool-group', key: msg.id, msgs: [msg] })
+      }
+    } else {
+      out.push({ kind: 'msg', key: msg.id, msg })
+    }
+  }
+  return out
+}
+
+function WorkflowToolGroup({
+  msgs,
+  agent,
+  cwd,
+  mode,
+  live,
+}: {
+  msgs: WorkflowMsg[]
+  agent: Agent
+  cwd?: string
+  mode: ToolMode
+  live?: boolean
+}) {
+  const parsed = useMemo(
+    () => msgs.map((m) => ({ msg: m, info: parseWorkflowTool(m.toolName, m.text, cwd) })),
+    [msgs, cwd],
+  )
+  const lead = parsed[parsed.length - 1]?.info.canonicalName ?? ''
+  const color = toolColor(lead)
+  const label = toolGroupLabel(
+    parsed.map((p) => ({ name: p.info.canonicalName, summary: p.info.summary })),
+    cwd,
+  )
+  return (
+    <Collapsible defaultOpen={mode === 'compact'}>
+      <CollapsibleTrigger className="group/tg flex max-w-full min-w-0 items-center gap-2 py-1 text-left text-sm text-muted-foreground transition-colors hover:text-foreground">
+        {live ? (
+          <span className="inline-flex text-sm" style={{ color }}>
+            {agent === 'claude' ? <Spark state="tool" /> : <DrawnSpark state="tool" />}
+          </span>
+        ) : (
+          <span className="inline-flex" style={{ color }}>
+            {toolIcon(lead)}
+          </span>
+        )}
+        <span className={cn('truncate', live && 'rc-shine')} style={live ? ({ '--p': color } as CSSProperties) : undefined}>
+          {label}
+        </span>
+        <ChevronRightIcon className="size-3.5 shrink-0 transition-transform group-data-[state=open]/tg:rotate-90" />
+      </CollapsibleTrigger>
+      <CollapsibleContent className="mt-2 space-y-2 border-l-2 pl-3.5">
+        {parsed.map(({ msg, info }) => (
+          <WorkflowToolCard key={msg.id} info={info} defaultOpen={false} full={false} />
+        ))}
+      </CollapsibleContent>
+    </Collapsible>
+  )
+}
+
+function WorkflowToolCard({
+  info,
+  defaultOpen,
+  full,
+}: {
+  info: ReturnType<typeof parseWorkflowTool>
+  defaultOpen: boolean
+  full: boolean
+}) {
+  const [open, setOpen] = useState(defaultOpen)
+  return (
+    <Collapsible open={open} onOpenChange={setOpen} className="rounded-lg border bg-card">
+      <CollapsibleTrigger className="flex w-full min-w-0 items-center gap-2.5 px-3 py-2 text-left text-xs">
+        <span className="inline-flex" style={{ color: toolColor(info.canonicalName) }}>
+          {toolIcon(info.canonicalName)}
+        </span>
+        <span className="shrink-0 font-mono font-medium text-foreground">{info.displayName}</span>
+        <span className="min-w-0 flex-1 truncate font-mono text-muted-foreground">{info.summary}</span>
+        <ChevronRightIcon className={cn('size-3.5 shrink-0 text-muted-foreground transition-transform', open && 'rotate-90')} />
+      </CollapsibleTrigger>
+      <CollapsibleContent className="border-t px-3 py-2.5">
+        <pre className={cn('overflow-auto rounded-md bg-muted/50 p-2 font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-all text-muted-foreground', full ? 'max-h-none' : 'max-h-60')}>
+          {info.detail}
+        </pre>
+      </CollapsibleContent>
+    </Collapsible>
+  )
+}
+
+function ChannelWorkingRow({
+  agent,
+  author,
+  label,
+  since,
+}: {
+  agent: Agent
+  author: string
+  label: string
+  since: number
+}) {
+  const [elapsedSec, setElapsedSec] = useState(() => Math.max(0, Math.floor((Date.now() - since) / 1000)))
+  useEffect(() => {
+    const update = () => setElapsedSec(Math.max(0, Math.floor((Date.now() - since) / 1000)))
+    update()
+    const id = window.setInterval(update, 1000)
+    return () => window.clearInterval(id)
+  }, [since])
+
+  const sparkState = label.startsWith('工具:') ? 'tool' : 'think'
+  const color = agentColor[agent] ?? 'var(--rc-running)'
+  const elapsed = elapsedSec >= 60 ? `${Math.floor(elapsedSec / 60)}m ${elapsedSec % 60}s` : `${elapsedSec}s`
+
+  return (
+    <div className="flex items-center gap-2 rounded-xl border border-dashed border-(--rc-running)/35 bg-(--rc-running)/[0.04] px-3 py-2 text-xs">
+      <span className="inline-flex shrink-0 text-sm" style={{ color }}>
+        {agent === 'claude' ? <Spark state={sparkState} /> : <DrawnSpark state={sparkState} />}
+      </span>
+      <AgentBadge agent={agent} />
+      <span className="shrink-0 font-medium text-foreground">{author}</span>
+      <span className="min-w-0 flex-1 truncate text-muted-foreground rc-shine" style={{ '--p': color } as CSSProperties}>
+        {label}
+      </span>
+      <span className="shrink-0 font-mono text-[11px] text-muted-foreground tabular-nums">已用 {elapsed}</span>
+    </div>
+  )
+}
+
+function ChatMessageRow({
+  msg,
+  cwd,
+  toolMode,
+  thinkingOpen,
+}: {
+  msg: WorkflowMsg
+  cwd?: string
+  toolMode: ToolMode
+  thinkingOpen: boolean
+}) {
   if (msg.role === 'user') {
     return (
       <div className="flex justify-end">
@@ -792,20 +1025,13 @@ function ChatMessageRow({ msg }: { msg: WorkflowMsg }) {
   }
 
   if (msg.role === 'tool') {
-    return (
-      <div className="flex items-start gap-2 rounded-lg border bg-muted/25 px-2.5 py-1.5 text-xs text-muted-foreground">
-        <WrenchIcon className="mt-0.5 size-3.5 shrink-0" />
-        <div className="min-w-0 flex-1">
-          {msg.toolName && <span className="mr-1.5 font-mono font-medium text-foreground">{msg.toolName}</span>}
-          <span className="break-all font-mono">{msg.text}</span>
-        </div>
-      </div>
-    )
+    const info = parseWorkflowTool(msg.toolName, msg.text, cwd)
+    return <WorkflowToolCard key={toolMode} info={info} defaultOpen={toolMode === 'expanded'} full={toolMode === 'expanded'} />
   }
 
   if (msg.role === 'thinking') {
     return (
-      <details className="rounded-lg border border-dashed bg-muted/20 px-3 py-1.5 text-xs text-muted-foreground">
+      <details key={String(thinkingOpen)} open={thinkingOpen} className="rounded-lg border border-dashed bg-muted/20 px-3 py-1.5 text-xs text-muted-foreground">
         <summary className="cursor-pointer select-none">思考过程</summary>
         <div className="mt-1.5 whitespace-pre-wrap">{msg.text}</div>
       </details>
@@ -881,6 +1107,7 @@ function GateActionBar({
   onRefresh: () => Promise<void>
 }) {
   const [specText, setSpecText] = useState(task.specSummary || task.rawPrompt)
+  const [showSpecEditor, setShowSpecEditor] = useState(false)
   const specDirtyRef = useRef(false)
   const lastTaskIdRef = useRef(task.id)
   const [tier, setTier] = useState(task.suggestedTier || (task.tier === 'auto' ? 'standard' : task.tier) || 'standard')
@@ -930,33 +1157,46 @@ function GateActionBar({
       }
     }
     return (
-      <div className="shrink-0 space-y-2.5 border-t border-(--rc-waiting)/40 bg-(--rc-waiting)/[0.04] p-3">
-        <div className="flex items-center justify-between gap-2 text-xs">
+      <div className="shrink-0 max-h-[45vh] space-y-2.5 overflow-y-auto border-t border-(--rc-waiting)/40 bg-(--rc-waiting)/[0.04] p-3">
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
           <span className="inline-flex items-center gap-1.5 font-medium text-(--rc-waiting)">
-            <AlertCircleIcon className="size-3.5" />
-            待确认需求规格（可直接编辑或继续与 PM 沟通）
+            <AlertCircleIcon className="size-3.5 shrink-0" />
+            <span>待确认需求规格（可继续与 PM 沟通或编辑）</span>
           </span>
-          <Select value={tier} onValueChange={setTier}>
-            <SelectTrigger className="h-7 w-32 text-xs">
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="fast">快速直出</SelectItem>
-              <SelectItem value="standard">标准流水线</SelectItem>
-              <SelectItem value="parallel">多特性并发</SelectItem>
-            </SelectContent>
-          </Select>
+          <div className="flex items-center gap-1.5">
+            <Button
+              size="xs"
+              variant="ghost"
+              className="text-muted-foreground hover:text-foreground"
+              onClick={() => setShowSpecEditor((v) => !v)}
+            >
+              <ChevronRightIcon className={cn('size-3.5 transition-transform', showSpecEditor && 'rotate-90')} />
+              {showSpecEditor ? '收起规格' : '查看/编辑规格'}
+            </Button>
+            <Select value={tier} onValueChange={setTier}>
+              <SelectTrigger className="h-7 w-28 text-xs">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="fast">快速直出</SelectItem>
+                <SelectItem value="standard">标准流水线</SelectItem>
+                <SelectItem value="parallel">多特性并发</SelectItem>
+              </SelectContent>
+            </Select>
+          </div>
         </div>
-        <Textarea
-          rows={3}
-          value={specText}
-          onChange={(e) => {
-            specDirtyRef.current = true
-            setSpecText(e.target.value)
-          }}
-          className="resize-y bg-background text-xs"
-          placeholder="确认交给架构师的需求摘要…"
-        />
+        {showSpecEditor && (
+          <Textarea
+            rows={5}
+            value={specText}
+            onChange={(e) => {
+              specDirtyRef.current = true
+              setSpecText(e.target.value)
+            }}
+            className="field-sizing-fixed h-36 max-h-60 min-h-20 resize-y overflow-y-auto bg-background text-xs"
+            placeholder="确认交给架构师的需求摘要…"
+          />
+        )}
         <div className="flex justify-end">
           <Button size="sm" variant="cta" disabled={busy} onClick={() => void confirmSpec()}>
             {busy ? <Loader2Icon className="size-3.5 animate-spin" /> : <CheckIcon className="size-3.5" />}
@@ -995,7 +1235,7 @@ function GateActionBar({
       }
     }
     return (
-      <div className="shrink-0 space-y-2.5 border-t border-(--rc-waiting)/40 bg-(--rc-waiting)/[0.04] p-3 text-xs">
+      <div className="shrink-0 max-h-[45vh] space-y-2.5 overflow-y-auto border-t border-(--rc-waiting)/40 bg-(--rc-waiting)/[0.04] p-3 text-xs">
         <div className="flex items-center justify-between gap-2">
           <span className="inline-flex items-center gap-1.5 font-medium text-(--rc-waiting)">
             <AlertCircleIcon className="size-3.5" />
@@ -1064,7 +1304,7 @@ function GateActionBar({
       }
     }
     return (
-      <div className="shrink-0 space-y-2.5 border-t border-(--rc-done)/40 bg-(--rc-done)/[0.04] p-3 text-xs">
+      <div className="shrink-0 max-h-[45vh] space-y-2.5 overflow-y-auto border-t border-(--rc-done)/40 bg-(--rc-done)/[0.04] p-3 text-xs">
         <div className="space-y-1">
           <div className="flex items-center justify-between gap-2">
             <span className="inline-flex items-center gap-1.5 font-medium text-(--rc-done)">
@@ -1209,7 +1449,7 @@ function UnitReviewInspector({
                   value={redesignText}
                   onChange={(e) => setRedesignText(e.target.value)}
                   placeholder="输入新的实现方案或避坑指导（将基于干净 checkpoint 创建 Attempt +1，旧分支自动留档）…"
-                  className="bg-background text-xs"
+                  className="field-sizing-fixed max-h-36 min-h-16 resize-y overflow-y-auto bg-background text-xs"
                 />
                 <div className="flex justify-end gap-1.5">
                   <Button size="xs" variant="ghost" onClick={() => setShowRedesign(false)}>
@@ -1807,7 +2047,7 @@ function RightDispatchBoard({
       {/* 3. 主调度区 */}
       {task.units.length === 0 ? (
         <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2 p-8 text-center">
-          {task.status === 'planning' ? (
+          {task.status === 'intake' || task.status === 'planning' ? (
             <Loader2Icon className="size-7 animate-spin text-primary" />
           ) : (
             <Code2Icon className="size-7 text-muted-foreground/50" />

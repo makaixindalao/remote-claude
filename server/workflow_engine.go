@@ -58,6 +58,8 @@ type workflowHub struct {
 	taskOps        map[string]string          // taskID -> task-level exclusive op (delete | merge | pause | resume | cancel)
 	taskCancelling map[string]bool            // taskID -> 已完成停终端并正式提交取消/删除阶段（仅此时才阻断兄弟单元会话启动）
 	unitOps        map[string]string          // taskID:unitID -> unit-level exclusive op (takeover | release_takeover | retry | redesign | force_approve | resume_terminal | send_msg)
+	channelGen     map[string]uint64          // taskID:channel -> 单调递增令牌计数（防旧 turn 退出时误清或覆写新 turn 活动提示）
+	channelTok     map[string]uint64          // taskID:channel -> 当前活跃 turn 令牌；不存在/0 表示空闲
 	bgWg           sync.WaitGroup
 	eventSeq       atomic.Int64
 }
@@ -79,8 +81,130 @@ func newWorkflowHub(s *Server) *workflowHub {
 		taskOps:        map[string]string{},
 		taskCancelling: map[string]bool{},
 		unitOps:        map[string]string{},
+		channelGen:     map[string]uint64{},
+		channelTok:     map[string]uint64{},
 	}
 	return h
+}
+
+func (h *workflowHub) allocChannelActivity(taskID, channel string) uint64 {
+	key := taskID + ":" + channel
+	h.mu.Lock()
+	h.channelGen[key]++
+	tok := h.channelGen[key]
+	h.channelTok[key] = tok
+	h.mu.Unlock()
+	return tok
+}
+
+func (h *workflowHub) dropChannelActivityToken(taskID, channel string, tok uint64) {
+	if tok == 0 {
+		return
+	}
+	key := taskID + ":" + channel
+	h.mu.Lock()
+	if h.channelTok[key] == tok {
+		delete(h.channelTok, key)
+	}
+	h.mu.Unlock()
+}
+
+func (h *workflowHub) beginChannelActivity(taskID, channel, label string) uint64 {
+	tok := h.allocChannelActivity(taskID, channel)
+	h.setChannelActivity(taskID, channel, tok, label)
+	return tok
+}
+
+func (h *workflowHub) setChannelActivity(taskID, channel string, tok uint64, label string) {
+	if tok == 0 {
+		return
+	}
+	key := taskID + ":" + channel
+	h.mu.Lock()
+	if h.channelTok[key] != tok {
+		h.mu.Unlock()
+		return
+	}
+	h.mu.Unlock()
+	var changed bool
+	t, err := h.store.update(taskID, 0, func(t *WorkflowTask) error {
+		if t.ChannelActivity != nil && t.ChannelActivity[channel] == label {
+			return nil
+		}
+		h.mu.Lock()
+		stillValid := h.channelTok[key] == tok
+		h.mu.Unlock()
+		if !stillValid {
+			return nil
+		}
+		if t.ChannelActivity == nil {
+			t.ChannelActivity = map[string]string{}
+		}
+		t.ChannelActivity[channel] = label
+		changed = true
+		return nil
+	})
+	if err == nil && changed && t != nil {
+		h.broadcastTask(t)
+	}
+}
+
+func (h *workflowHub) setChannelActivityIfActive(taskID, channel, label string) {
+	key := taskID + ":" + channel
+	h.mu.Lock()
+	tok := h.channelTok[key]
+	h.mu.Unlock()
+	if tok == 0 {
+		return
+	}
+	h.setChannelActivity(taskID, channel, tok, label)
+}
+
+func (h *workflowHub) currentChannelToken(taskID, channel string) uint64 {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.channelTok[taskID+":"+channel]
+}
+
+func (h *workflowHub) clearChannelActivity(taskID, channel string, tok uint64) {
+	if tok == 0 {
+		return
+	}
+	key := taskID + ":" + channel
+	h.mu.Lock()
+	if h.channelTok[key] != tok {
+		h.mu.Unlock()
+		return
+	}
+	delete(h.channelTok, key)
+	h.mu.Unlock()
+	var changed bool
+	t, err := h.store.update(taskID, 0, func(t *WorkflowTask) error {
+		if t.ChannelActivity == nil {
+			return nil
+		}
+		if _, ok := t.ChannelActivity[channel]; !ok {
+			return nil
+		}
+		delete(t.ChannelActivity, channel)
+		if len(t.ChannelActivity) == 0 {
+			t.ChannelActivity = nil
+		}
+		changed = true
+		return nil
+	})
+	if err == nil && changed && t != nil {
+		h.broadcastTask(t)
+	}
+}
+
+func (h *workflowHub) clearAllChannelActivityLocked(taskID string) {
+	prefix := taskID + ":"
+	for k := range h.channelTok {
+		if strings.HasPrefix(k, prefix) {
+			delete(h.channelTok, k)
+		}
+	}
 }
 
 func (h *workflowHub) isDeleting(taskID string) bool {
@@ -398,6 +522,10 @@ func (h *workflowHub) recoverOnStart() {
 			t.Permissions = nil
 			changed = true
 		}
+		if len(t.ChannelActivity) > 0 {
+			t.ChannelActivity = nil
+			changed = true
+		}
 		for _, u := range t.Units {
 			switch u.Status {
 			case wfUnitPreparing, wfUnitCoding, wfUnitTesting, wfUnitReviewing, wfUnitAggregating, wfUnitMerging:
@@ -607,8 +735,10 @@ func (h *workflowHub) createTask(ctx context.Context, req CreateWorkflowReq) (*W
 	if title == "" {
 		title = oneLine(req.Prompt, 48)
 	}
+	taskID := fmt.Sprintf("wf-%s-%s", time.Now().Format("20060102"), shortID)
+	pmTok := h.allocChannelActivity(taskID, "pm")
 	task := &WorkflowTask{
-		ID:             fmt.Sprintf("wf-%s-%s", time.Now().Format("20060102"), shortID),
+		ID:             taskID,
 		ShortID:        shortID,
 		Project:        req.Project,
 		ProjectPath:    repoRoot,
@@ -635,19 +765,25 @@ func (h *workflowHub) createTask(ctx context.Context, req CreateWorkflowReq) (*W
 				At:     now,
 			}},
 		},
+		ChannelActivity: map[string]string{
+			"pm": "正在启动产品经理…",
+		},
 		CreatedAt: now,
 		UpdatedAt: now,
 	}
 	saved, err := h.store.put(task)
 	if err != nil {
+		h.dropChannelActivityToken(taskID, "pm", pmTok)
 		return nil, err
 	}
 	h.broadcastTask(saved)
 
 	// 异步启动 PM 对话分析原始需求
-	h.spawnTaskGoroutine(saved.ID, "", "pm-initial", func() {
-		h.runPMTurn(saved.ID, buildPMInitialPrompt(saved.Project, saved.RawPrompt), true)
-	})
+	if !h.spawnTaskGoroutine(saved.ID, "", "pm-initial", func() {
+		h.runPMTurn(saved.ID, buildPMInitialPrompt(saved.Project, saved.RawPrompt), true, pmTok)
+	}) {
+		h.clearChannelActivity(saved.ID, "pm", pmTok)
+	}
 	return saved, nil
 }
 
@@ -769,9 +905,6 @@ func (h *workflowHub) getOrStartSession(ctx context.Context, task *WorkflowTask,
 			h.markMsgDone(task.ID, channel, msgID)
 		},
 		OnActivity: func(act string) {
-			if unitID == "" {
-				return
-			}
 			lastActMu.Lock()
 			if act == lastActVal {
 				lastActMu.Unlock()
@@ -779,12 +912,29 @@ func (h *workflowHub) getOrStartSession(ctx context.Context, task *WorkflowTask,
 			}
 			lastActVal = act
 			lastActMu.Unlock()
+			tok := h.currentChannelToken(task.ID, channel)
+			if unitID == "" && tok == 0 {
+				return
+			}
+			var changed bool
 			if t, err := h.store.update(task.ID, 0, func(t *WorkflowTask) error {
-				if u := t.findUnit(unitID); u != nil {
-					u.Activity = act
+				if unitID != "" {
+					if u := t.findUnit(unitID); u != nil && u.Activity != act {
+						u.Activity = act
+						changed = true
+					}
+				}
+				if tok != 0 && h.currentChannelToken(task.ID, channel) == tok {
+					if t.ChannelActivity == nil || t.ChannelActivity[channel] != act {
+						if t.ChannelActivity == nil {
+							t.ChannelActivity = map[string]string{}
+						}
+						t.ChannelActivity[channel] = act
+						changed = true
+					}
 				}
 				return nil
-			}); err == nil && t != nil {
+			}); err == nil && changed && t != nil {
 				h.broadcastTask(t)
 			}
 		},
@@ -1010,6 +1160,10 @@ func (h *workflowHub) verifyStreamStartAllowed(ctx context.Context, taskID, unit
 
 // sendTurnManaged 统一管理并发槽位、单轮超时看门狗、断链驱逐与 --resume 秒退自动回退重开新会话。
 func (h *workflowHub) sendTurnManaged(ctx context.Context, task *WorkflowTask, channel, role, unitID, workDir, resumeID string, ep RoleEndpoint, prompt string) (StreamTurnResult, error) {
+	if h.currentChannelToken(task.ID, channel) == 0 {
+		ownTok := h.beginChannelActivity(task.ID, channel, "排队等待执行…")
+		defer h.clearChannelActivity(task.ID, channel, ownTok)
+	}
 	if err := h.slots.acquire(ctx, task.RoleConfig.MaxConcurrentAgents); err != nil {
 		return StreamTurnResult{IsError: true, Error: err.Error()}, err
 	}
@@ -1019,10 +1173,12 @@ func (h *workflowHub) sendTurnManaged(ctx context.Context, task *WorkflowTask, c
 	}
 
 	tryOnce := func(rid string) (StreamTurnResult, bool, error) {
+		h.setChannelActivityIfActive(task.ID, channel, "正在启动代理…")
 		sess, _, err := h.getOrStartSession(ctx, task, channel, role, unitID, workDir, rid, ep)
 		if err != nil {
 			return StreamTurnResult{IsError: true, Error: err.Error()}, false, err
 		}
+		h.setChannelActivityIfActive(task.ID, channel, "正在思考与分析…")
 		turnCtx, cancel := context.WithTimeout(ctx, 20*time.Minute)
 		defer cancel()
 		res, err := sess.SendTurn(turnCtx, prompt)
@@ -1054,7 +1210,11 @@ func (h *workflowHub) sendTurnManaged(ctx context.Context, task *WorkflowTask, c
 	return res, err
 }
 
-func (h *workflowHub) runPMTurn(taskID, prompt string, initial bool) {
+func (h *workflowHub) runPMTurn(taskID, prompt string, initial bool, actTok uint64) {
+	if actTok == 0 {
+		actTok = h.beginChannelActivity(taskID, "pm", "正在启动产品经理…")
+	}
+	defer h.clearChannelActivity(taskID, "pm", actTok)
 	task, ok := h.store.get(taskID)
 	if !ok {
 		return
@@ -1205,6 +1365,7 @@ func (h *workflowHub) sendChannelMessage(taskID, channel, text string) (*Workflo
 		h.appendMsg(taskID, uid, WorkflowMsg{
 			ID: "u-" + randHexStr(8), Role: "user", Author: "你", Text: text, At: now,
 		})
+		actTok := h.beginChannelActivity(taskID, uid, "正在处理你的消息…")
 		// 先在 send_msg 独占锁内完成 goroutine 登记（确保 taskWgs/unitActive 完整就绪），再释放锁并放行执行
 		ready := make(chan struct{})
 		if !h.spawnTaskGoroutine(taskID, uid, "dev-takeover-msg", func() {
@@ -1218,8 +1379,9 @@ func (h *workflowHub) sendChannelMessage(taskID, channel, text string) (*Workflo
 				close(doneCh)
 			}()
 			<-ready
-			h.runAdHocUnitTurn(uctx, taskID, uid, expectedGen, wd, ep, text)
+			h.runAdHocUnitTurn(uctx, taskID, uid, expectedGen, wd, ep, text, actTok)
 		}) {
+			h.clearChannelActivity(taskID, uid, actTok)
 			ucancel()
 			h.mu.Lock()
 			if cur := h.unitActive[key]; cur != nil && cur.token == tok {
@@ -1249,19 +1411,29 @@ func (h *workflowHub) sendChannelMessage(taskID, channel, text string) (*Workflo
 
 	switch channel {
 	case "pm":
-		h.spawnTaskGoroutine(taskID, "", "pm-msg", func() {
-			h.runPMTurn(taskID, text, false)
-		})
+		actTok := h.beginChannelActivity(taskID, "pm", "正在处理你的消息…")
+		if !h.spawnTaskGoroutine(taskID, "", "pm-msg", func() {
+			h.runPMTurn(taskID, text, false, actTok)
+		}) {
+			h.clearChannelActivity(taskID, "pm", actTok)
+		}
 	case "architect":
-		h.spawnTaskGoroutine(taskID, "", "arch-msg", func() {
-			h.runAdHocRoleTurn(taskID, "architect", wfRoleArchitect, "", task.ProjectPath, task.RoleConfig.Architect, text)
-		})
+		actTok := h.beginChannelActivity(taskID, "architect", "正在处理你的消息…")
+		if !h.spawnTaskGoroutine(taskID, "", "arch-msg", func() {
+			h.runAdHocRoleTurn(taskID, "architect", wfRoleArchitect, "", task.ProjectPath, task.RoleConfig.Architect, text, actTok)
+		}) {
+			h.clearChannelActivity(taskID, "architect", actTok)
+		}
 	}
 	updated, _ := h.store.get(taskID)
 	return updated, nil
 }
 
-func (h *workflowHub) runAdHocUnitTurn(ctx context.Context, taskID, unitID string, expectedGen int, workDir string, ep RoleEndpoint, text string) {
+func (h *workflowHub) runAdHocUnitTurn(ctx context.Context, taskID, unitID string, expectedGen int, workDir string, ep RoleEndpoint, text string, actTok uint64) {
+	if actTok == 0 {
+		actTok = h.beginChannelActivity(taskID, unitID, "正在处理你的消息…")
+	}
+	defer h.clearChannelActivity(taskID, unitID, actTok)
 	if ctx.Err() != nil {
 		return
 	}
@@ -1292,7 +1464,11 @@ func (h *workflowHub) runAdHocUnitTurn(ctx context.Context, taskID, unitID strin
 	}
 }
 
-func (h *workflowHub) runAdHocRoleTurn(taskID, channel, role, unitID, workDir string, ep RoleEndpoint, text string) {
+func (h *workflowHub) runAdHocRoleTurn(taskID, channel, role, unitID, workDir string, ep RoleEndpoint, text string, actTok uint64) {
+	if actTok == 0 {
+		actTok = h.beginChannelActivity(taskID, channel, "正在处理你的消息…")
+	}
+	defer h.clearChannelActivity(taskID, channel, actTok)
 	task, ok := h.store.get(taskID)
 	if !ok {
 		return
@@ -1430,11 +1606,18 @@ func (h *workflowHub) confirmSpec(taskID string, req ConfirmSpecReq) (*WorkflowT
 	}
 	// 关闭 PM 管道释放内存（保留历史记录与 sessionID）
 	h.closeSession(taskID, "pm")
+	archTok := h.beginChannelActivity(taskID, "architect", "正在启动架构师…")
+	if latest, ok := h.store.get(taskID); ok {
+		updated = latest
+	}
 	h.broadcastTask(updated)
 
-	h.spawnTaskGoroutine(taskID, "", "architect-plan", func() {
+	if !h.spawnTaskGoroutine(taskID, "", "architect-plan", func() {
+		defer h.clearChannelActivity(taskID, "architect", archTok)
 		h.runArchitectPlanning(taskID, specText)
-	})
+	}) {
+		h.clearChannelActivity(taskID, "architect", archTok)
+	}
 	return updated, nil
 }
 
@@ -3700,9 +3883,21 @@ func (h *workflowHub) controlTask(taskID, action string) (*WorkflowTask, error) 
 			}
 			t.Status = wfTaskPaused
 			t.WaitingReason = "已由用户手动暂停"
+			t.ChannelActivity = nil
+			t.PMRunID = ""
+			t.ArchitectRunID = ""
+			now := time.Now().UnixMilli()
+			for _, r := range t.Runs {
+				if r.State == wfRunLaunching || r.State == wfRunRunning {
+					r.State = wfRunInterrupted
+					r.Error = "已由用户手动暂停"
+					r.FinishedAt = now
+				}
+			}
 			for _, u := range t.Units {
 				if u.Status != wfUnitDone && u.Status != wfUnitCancelled {
 					u.Generation++
+					u.ActiveRunID = ""
 					switch u.Status {
 					case wfUnitPreparing, wfUnitCoding, wfUnitTesting, wfUnitReviewing, wfUnitAggregating, wfUnitMerging:
 						u.Status = wfUnitPaused
@@ -3878,11 +4073,22 @@ func (h *workflowHub) controlTask(taskID, action string) (*WorkflowTask, error) 
 			t.Status = wfTaskCancelled
 			t.PausedFromStatus = ""
 			t.WaitingReason = ""
+			t.ChannelActivity = nil
+			t.PMRunID = ""
+			t.ArchitectRunID = ""
+			now := time.Now().UnixMilli()
+			for _, r := range t.Runs {
+				if r.State == wfRunLaunching || r.State == wfRunRunning {
+					r.State = wfRunCancelled
+					r.FinishedAt = now
+				}
+			}
 			for _, u := range t.Units {
 				if u.Status != wfUnitDone {
 					u.Generation++
 					u.Status = wfUnitCancelled
 					u.ActiveActor = "none"
+					u.ActiveRunID = ""
 					u.HumanTakeover = false
 					u.TerminalChatID = ""
 				}
@@ -3902,6 +4108,7 @@ func (h *workflowHub) controlTask(taskID, action string) (*WorkflowTask, error) 
 
 func (h *workflowHub) cancelActiveForTask(taskID string) {
 	h.mu.Lock()
+	h.clearAllChannelActivityLocked(taskID)
 	var cancels []context.CancelFunc
 	if root, ok := h.taskRoots[taskID]; ok {
 		cancels = append(cancels, root.cancel)

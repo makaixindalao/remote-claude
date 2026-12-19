@@ -158,6 +158,110 @@ export function toolSummary(name: string, input: Input = {}, cwd?: string): stri
   return str(first)
 }
 
+const TOOL_GROUP_KINDS: [string[], (n: number) => string][] = [
+  [['Bash', 'BashOutput', 'KillShell'], (n) => `运行了 ${n} 个命令`],
+  [['Monitor'], (n) => `启动了 ${n} 个监视`],
+  [['Read', 'LS'], (n) => `读了 ${n} 个文件`],
+  [['Edit', 'MultiEdit', 'Write', 'NotebookEdit', 'Patch'], (n) => `改了 ${n} 个文件`],
+  [['Grep', 'Glob', 'LSP'], (n) => `搜索了 ${n} 次`],
+  [['WebFetch', 'WebSearch'], (n) => `查了 ${n} 次网页`],
+  [['Task', 'Agent'], (n) => `派了 ${n} 个子代理`],
+  [['TaskOutput', 'TaskStop', 'SendMessage'], (n) => `操作了 ${n} 次子任务`],
+  [['TodoWrite', 'TaskCreate', 'TaskUpdate', 'TaskList', 'TaskGet'], () => '更新了待办'],
+  [['Skill'], (n) => `用了 ${n} 个技能`],
+]
+
+// 合并模式下连续工具调用的一行中文摘要（普通对话和编排工作流共用）
+export function toolGroupLabel(items: { name: string; input?: Input; summary?: string }[], cwd?: string) {
+  if (items.length === 1) {
+    const b = items[0]
+    const desc = b.name === 'Bash' && typeof b.input?.description === 'string' ? b.input.description : ''
+    return desc || `${b.name} ${b.summary ?? toolSummary(b.name, b.input, cwd)}`.trim()
+  }
+  const counts = new Map<string, number>()
+  let other = 0
+  for (const t of items) {
+    const k = TOOL_GROUP_KINDS.find(([names]) => names.includes(t.name))
+    if (k) counts.set(k[0][0], (counts.get(k[0][0]) ?? 0) + 1)
+    else other++
+  }
+  const parts = TOOL_GROUP_KINDS.filter(([names]) => counts.has(names[0])).map(([names, fmt]) => fmt(counts.get(names[0])!))
+  if (other) parts.push(`调用了 ${other} 次工具`)
+  return parts.join('，')
+}
+
+const CANONICAL_TOOL_NAMES: Record<string, string> = {
+  read_file: 'Read',
+  write_file: 'Write',
+  edit_file: 'Edit',
+  run_command: 'Bash',
+  commandExecution: 'Bash',
+  command_execution: 'Bash',
+  shell: 'Bash',
+  grep: 'Grep',
+  grep_search: 'Grep',
+  glob: 'Glob',
+  find_by_name: 'Glob',
+  search_web: 'WebSearch',
+  invoke_subagent: 'Agent',
+  send_message: 'SendMessage',
+  ask_question: 'AskUserQuestion',
+  fileChange: 'Edit',
+  mcpToolCall: 'mcp__tool',
+}
+
+// 解析工作流工具消息里各家 CLI 的参数（agy 的 {"name","parameters"}、claude 的 JSON、codex 的原始命令）
+export function parseWorkflowTool(rawName: string | undefined, rawText: string, cwd?: string): {
+  displayName: string
+  canonicalName: string
+  summary: string
+  detail: string
+} {
+  const displayName = rawName || '工具'
+  const canonicalName = CANONICAL_TOOL_NAMES[displayName] ?? displayName
+  const trimmed = rawText.trim()
+  let input: Input | undefined
+  let detail = rawText
+
+  if (trimmed.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(trimmed) as Input
+      detail = JSON.stringify(parsed, null, 2)
+      const inner =
+        parsed.parameters && typeof parsed.parameters === 'object' && !Array.isArray(parsed.parameters)
+          ? (parsed.parameters as Input)
+          : parsed.args && typeof parsed.args === 'object' && !Array.isArray(parsed.args)
+            ? (parsed.args as Input)
+            : parsed.input && typeof parsed.input === 'object' && !Array.isArray(parsed.input)
+              ? (parsed.input as Input)
+              : parsed
+      input = { ...inner }
+      if (typeof input.Path === 'string' && !input.file_path) input.file_path = input.Path
+      if (typeof input.CommandLine === 'string' && !input.command) input.command = input.CommandLine
+      if (typeof input.Query === 'string' && !input.pattern) input.pattern = input.Query
+      if (typeof input.Role === 'string' && !input.description) input.description = input.Role
+      if (typeof input.Prompt === 'string' && !input.description) input.description = input.Prompt
+    } catch {
+      // 后端可能按 220 字符截断 JSON，解析失败时提取关键字段做摘要并保留原文
+      const match = /"(?:Path|file_path|CommandLine|command|pattern|Query|url|query|description|Role)"\s*:\s*"((?:[^"\\]|\\.)*)/.exec(trimmed)
+      if (match) {
+        const val = match[1].replace(/\\"/g, '"').replace(/\\\\/g, '\\').replace(/\\n/g, ' ')
+        return {
+          displayName,
+          canonicalName,
+          summary: canonicalName === 'Read' || canonicalName === 'Write' || canonicalName === 'Edit' ? shortPath(val, cwd) : val,
+          detail,
+        }
+      }
+    }
+  } else if (canonicalName === 'Bash' && trimmed) {
+    input = { command: trimmed }
+  }
+
+  const summary = input ? toolSummary(canonicalName, input, cwd) : trimmed
+  return { displayName, canonicalName, summary: summary || trimmed, detail }
+}
+
 // full：全展开，长内容不截断
 const FILE_TOOLS = ['Read', 'Write', 'Edit', 'MultiEdit', 'NotebookEdit']
 

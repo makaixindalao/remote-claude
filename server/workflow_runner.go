@@ -968,6 +968,9 @@ func (a *agyStreamSession) SendTurn(ctx context.Context, text string) (StreamTur
 				su := ev.StepUpdate
 				if su.TextDelta != "" {
 					if curMsgID == "" {
+						if a.opts.CB.OnActivity != nil {
+							a.opts.CB.OnActivity("正在生成回复…")
+						}
 						curMsgID = "m-" + randHexStr(8)
 						if a.opts.CB.OnMsg != nil {
 							a.opts.CB.OnMsg(WorkflowMsg{
@@ -990,7 +993,11 @@ func (a *agyStreamSession) SendTurn(ctx context.Context, text string) (StreamTur
 				if su.StepType == "tool" && su.ToolName != "" {
 					finishMsg()
 					if a.opts.CB.OnActivity != nil {
-						a.opts.CB.OnActivity("工具: " + su.ToolName)
+						if su.State == "DONE" || su.State == "ERROR" {
+							a.opts.CB.OnActivity("正在思考与分析…")
+						} else {
+							a.opts.CB.OnActivity("工具: " + su.ToolName)
+						}
 					}
 					if su.State == "ACTIVE" && a.opts.CB.OnMsg != nil {
 						a.opts.CB.OnMsg(WorkflowMsg{

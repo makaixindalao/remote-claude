@@ -269,6 +269,7 @@ export type WorkflowTask = {
   runs: WorkflowRun[]
   artifacts: WorkflowArtifact[]
   messages: Record<string, WorkflowMsg[]>
+  channelActivity?: Record<string, string>
   permissions?: WorkflowPermissionReq[]
   createdAt: number
   updatedAt: number

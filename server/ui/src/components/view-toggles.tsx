@@ -69,7 +69,7 @@ async function setTranslateEnabled(on: boolean) {
 
 // 页面右上角的开关：思考过程、自动翻译、工具调用（合并 / 半开 / 全开，下拉里选）、右侧终端。
 // 手机上页头一排放不下，这些不出现，改在「⋮」菜单里（下面的 ViewMenuItems）；分栏里窄的那一栏（lib/panes.ts）也是
-export function ViewToggles({ terminal = true }: { terminal?: boolean }) {
+export function ViewToggles({ terminal = true, translate = true }: { terminal?: boolean; translate?: boolean }) {
   const v = useView()
   const tr = useTranslateConfig()
   const { compact } = usePane()
@@ -91,24 +91,26 @@ export function ViewToggles({ terminal = true }: { terminal?: boolean }) {
         </TooltipTrigger>
         <TooltipContent>{v.thinking ? '收起思考过程' : '展开思考过程'}</TooltipContent>
       </Tooltip>
-      <Tooltip>
-        <TooltipTrigger asChild>
-          <Button
-            variant="ghost"
-            size="sm"
-            className={cn('px-2', tr.enabled ? ON : OFF)}
-            aria-label="自动翻译英文为中文"
-            aria-pressed={tr.enabled}
-            onClick={() => void setTranslateEnabled(!tr.enabled)}
-          >
-            <LanguagesIcon />
-            <span className="hidden @4xl/header:inline">翻译</span>
-          </Button>
-        </TooltipTrigger>
-        <TooltipContent>
-          {tr.enabled ? `关闭自动翻译（${providerLabel(tr)}）` : '开启自动翻译：思考过程或回复为英文时自动译成中文'}
-        </TooltipContent>
-      </Tooltip>
+      {translate && (
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button
+              variant="ghost"
+              size="sm"
+              className={cn('px-2', tr.enabled ? ON : OFF)}
+              aria-label="自动翻译英文为中文"
+              aria-pressed={tr.enabled}
+              onClick={() => void setTranslateEnabled(!tr.enabled)}
+            >
+              <LanguagesIcon />
+              <span className="hidden @4xl/header:inline">翻译</span>
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent>
+            {tr.enabled ? `关闭自动翻译（${providerLabel(tr)}）` : '开启自动翻译：思考过程或回复为英文时自动译成中文'}
+          </TooltipContent>
+        </Tooltip>
+      )}
       <DropdownMenu>
         <Tooltip>
           <TooltipTrigger asChild>
@@ -149,19 +151,29 @@ export function ViewToggles({ terminal = true }: { terminal?: boolean }) {
 }
 
 // 同样的开关在手机上的样子：放在页头「⋮」菜单的最下面，宽屏上不出现
-export function ViewMenuItems({ terminal = true }: { terminal?: boolean }) {
+export function ViewMenuItems({
+  terminal = true,
+  translate = true,
+  separator = true,
+}: {
+  terminal?: boolean
+  translate?: boolean
+  separator?: boolean
+}) {
   const v = useView()
   const tr = useTranslateConfig()
   const { compact } = usePane()
   return (
     <DropdownMenuGroup className={cn(!compact && 'sm:hidden')}>
-      <DropdownMenuSeparator />
+      {separator && <DropdownMenuSeparator />}
       <DropdownMenuCheckboxItem checked={v.thinking} onCheckedChange={(on) => setView({ thinking: on })}>
         <BrainIcon /> 展开思考过程
       </DropdownMenuCheckboxItem>
-      <DropdownMenuCheckboxItem checked={tr.enabled} onCheckedChange={(on) => void setTranslateEnabled(on)}>
-        <LanguagesIcon /> 自动翻译英文
-      </DropdownMenuCheckboxItem>
+      {translate && (
+        <DropdownMenuCheckboxItem checked={tr.enabled} onCheckedChange={(on) => void setTranslateEnabled(on)}>
+          <LanguagesIcon /> 自动翻译英文
+        </DropdownMenuCheckboxItem>
+      )}
       {/* 窄栏里不开右侧终端（components/side-panel.tsx），开关也就不摆 */}
       {terminal && !compact && (
         <DropdownMenuCheckboxItem checked={v.terminal} onCheckedChange={toggleTerminal}>

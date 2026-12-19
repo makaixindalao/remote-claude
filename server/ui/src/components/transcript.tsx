@@ -11,7 +11,7 @@ import { Spark } from '@/components/spark'
 import { SubagentLog } from '@/components/subagents'
 import { AssistantReply, ThinkingBlock } from '@/components/translated-block'
 import { useSubagentSource } from '@/lib/subagent-source'
-import { hasHunks, Pre, ToolInput, ToolResult, toolIcon, toolSummary } from '@/components/tool-view'
+import { hasHunks, Pre, ToolInput, ToolResult, toolGroupLabel, toolIcon, toolSummary } from '@/components/tool-view'
 import type { Block, Entry, Lead, ToolDetail } from '@/lib/api'
 import { splitAttachments, type AttachmentRef } from '@/lib/attachments'
 import type { TurnChange } from '@/lib/file-panel'
@@ -243,35 +243,11 @@ function groupTools(rows: Row[]): (Row | Group)[] {
   return out
 }
 
-const KINDS: [string[], (n: number) => string][] = [
-  [['Bash', 'BashOutput', 'KillShell'], (n) => `运行了 ${n} 个命令`],
-  [['Monitor'], (n) => `启动了 ${n} 个监视`],
-  [['Read', 'LS'], (n) => `读了 ${n} 个文件`],
-  [['Edit', 'MultiEdit', 'Write', 'NotebookEdit', 'Patch'], (n) => `改了 ${n} 个文件`],
-  [['Grep', 'Glob', 'LSP'], (n) => `搜索了 ${n} 次`],
-  [['WebFetch', 'WebSearch'], (n) => `查了 ${n} 次网页`],
-  [['Task', 'Agent'], (n) => `派了 ${n} 个子代理`],
-  [['TaskOutput', 'TaskStop', 'SendMessage'], (n) => `操作了 ${n} 次子任务`],
-  [['TodoWrite', 'TaskCreate', 'TaskUpdate', 'TaskList', 'TaskGet'], () => '更新了待办'],
-  [['Skill'], (n) => `用了 ${n} 个技能`],
-]
-
 function groupLabel(tools: ToolRow[], cwd?: string) {
-  if (tools.length === 1) {
-    const b = tools[0].block
-    const desc = b.name === 'Bash' && typeof b.input?.description === 'string' ? b.input.description : ''
-    return desc || `${b.name} ${toolSummary(b.name ?? '', b.input, cwd)}`
-  }
-  const counts = new Map<string, number>()
-  let other = 0
-  for (const t of tools) {
-    const k = KINDS.find(([names]) => names.includes(t.block.name ?? ''))
-    if (k) counts.set(k[0][0], (counts.get(k[0][0]) ?? 0) + 1)
-    else other++
-  }
-  const parts = KINDS.filter(([names]) => counts.has(names[0])).map(([names, fmt]) => fmt(counts.get(names[0])!))
-  if (other) parts.push(`调用了 ${other} 次工具`)
-  return parts.join('，')
+  return toolGroupLabel(
+    tools.map((t) => ({ name: t.block.name ?? '', input: t.block.input })),
+    cwd,
+  )
 }
 
 const ToolGroup = memo(function ToolGroup({
