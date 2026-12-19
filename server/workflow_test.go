@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/coder/websocket"
 )
@@ -3041,5 +3042,149 @@ func TestWorkflowArchiveAndDelete(t *testing.T) {
 	time.Sleep(150 * time.Millisecond)
 	if cur, _ := s.workflows.store.get(staleArchived.ID); cur.findUnit("u1").Status != wfUnitQueued {
 		t.Fatalf("expected recoverOnStart to skip archived executing task, got u1=%s", cur.findUnit("u1").Status)
+	}
+}
+
+func TestWorkflowPromptsArchNotTruncatedAndUTF8Safe(t *testing.T) {
+	task := &WorkflowTask{Project: "demo-app"}
+	u := &WorkflowUnit{ID: "u3", Title: "纯逻辑层", BranchName: "wf/1/u3", Attempt: 1, Brief: "实现契约"}
+
+	// 18KB 中文架构稿（大于原 12KB 硬截断上限）：开发者与审查员提示词都必须完整保留末尾契约
+	arch18K := strings.Repeat("布局与契约说明文字。", 660) + "\n## 6. 持久化契约 C5\nexport type BoardPersist = { v: 1 }\n"
+	if len(arch18K) <= 12000 || len(arch18K) >= wfMaxDevArchBytes {
+		t.Fatalf("unexpected arch18K byte size: %d", len(arch18K))
+	}
+	devP := buildDeveloperPrompt(task, u, arch18K, "nonce123", 1, "")
+	if !strings.Contains(devP, "export type BoardPersist = { v: 1 }") || strings.Contains(devP, "...(已截断)...") {
+		t.Fatalf("developer prompt should preserve 18KB architecture without truncation")
+	}
+	revP := buildReviewerPrompt(task, u, 1, arch18K, "1 file", "+ok", "")
+	if !strings.Contains(revP, "export type BoardPersist = { v: 1 }") || strings.Contains(revP, "...(已截断)...") {
+		t.Fatalf("reviewer prompt should preserve 18KB architecture without truncation")
+	}
+
+	// 超过 64KB 的中文架构稿与超过 16KB 的中文测试日志截断后必须保持合法 UTF-8
+	hugeArch := strings.Repeat("汉", wfMaxDevArchBytes/3+100)
+	hugeLog := strings.Repeat("测", wfMaxReviewerTestLogBytes/3+100)
+	devHuge := buildDeveloperPrompt(task, u, hugeArch, "nonce123", 1, "")
+	revHuge := buildReviewerPrompt(task, u, 1, hugeArch, "1 file", "+ok", hugeLog)
+	if !utf8.ValidString(devHuge) {
+		t.Fatal("truncated developer prompt contains invalid UTF-8")
+	}
+	if !utf8.ValidString(revHuge) {
+		t.Fatal("truncated reviewer prompt contains invalid UTF-8")
+	}
+	if !strings.Contains(devHuge, "...(已截断)...") || !strings.Contains(revHuge, "...(前文已截断)...") {
+		t.Fatal("expected truncation markers for oversized arch/log")
+	}
+}
+
+func TestWorkflowPartialReviewerErrorPreservesFeedbackOnTakeoverRelease(t *testing.T) {
+	rcRoot, _ := initTempWorkflowRepo(t)
+	ctx := context.Background()
+
+	var devRound atomic.Int32
+	var devRound2Prompt atomic.Value
+	var agyShouldFail atomic.Bool
+	agyShouldFail.Store(true)
+
+	factory := &mockRunnerFactory{
+		onStart: func(ctx context.Context, opts StreamStartOpts) (StreamSession, error) {
+			return &mockStreamSession{
+				sid:     "s-" + opts.Role + "-" + opts.UnitID,
+				workDir: opts.WorkDir,
+				onTurn: func(ctx context.Context, text string) (StreamTurnResult, error) {
+					switch opts.Role {
+					case wfRolePM:
+						return StreamTurnResult{Text: "需求规格"}, nil
+					case wfRoleArchitect:
+						nonce := extractPromptToken(text, `nonce 必须原样填 "`, `"`)
+						return StreamTurnResult{Text: fmt.Sprintf(`<wf-plan>{"nonce":"%s","summary":"1u","architecture":"完整架构契约 C5","features":[{"id":"f1","title":"F1","summary":"","dependsOn":[]}],"units":[{"id":"u1","featureId":"f1","title":"U1","brief":"实现 C5","acceptance":[],"hintPaths":[],"dependsOn":[],"suggestedTests":[]}]}</wf-plan>`, nonce)}, nil
+					case wfRoleDeveloper:
+						n := devRound.Add(1)
+						if n == 2 {
+							devRound2Prompt.Store(text)
+						}
+						if err := os.WriteFile(filepath.Join(opts.WorkDir, "store.ts"), []byte(fmt.Sprintf("export const v = %d\n", n)), 0o644); err != nil {
+							return StreamTurnResult{IsError: true, Error: err.Error()}, err
+						}
+						nonce := extractPromptToken(text, "[WF_DONE:", "]")
+						return StreamTurnResult{Text: fmt.Sprintf("done r%d [WF_DONE:%s]", n, nonce)}, nil
+					}
+					return StreamTurnResult{Text: "ok"}, nil
+				},
+			}, nil
+		},
+		onHeadless: func(ctx context.Context, opts HeadlessReviewOpts) (HeadlessReviewOutput, error) {
+			if strings.Contains(opts.Prompt, "终验合入") {
+				return HeadlessReviewOutput{StructuredOutput: json.RawMessage(`{"verdict":"approve","summary":"ok","blockers":[]}`)}, nil
+			}
+			// 第 1 轮审查：AGY 异常，Codex 报出 P0（未导出 BoardPersist）
+			if agyShouldFail.Load() {
+				if opts.Endpoint.Agent == agentAgy {
+					return HeadlessReviewOutput{}, errors.New("agy 审查中途有命令被自动拒绝")
+				}
+				return HeadlessReviewOutput{StructuredOutput: json.RawMessage(`{
+					"verdict":"request_changes",
+					"scope_note":"契约不匹配",
+					"redesign_plan":"",
+					"issue_resolutions":[],
+					"issues":[{"severity":"P0","file":"store.ts","line":1,"title":"缺少 BoardPersist 导出","evidence":"架构 C5 要求导出 BoardPersist","fix_hint":"导出 BoardPersist 并使用 v: 1"}]
+				}`)}, nil
+			}
+			return HeadlessReviewOutput{StructuredOutput: json.RawMessage(`{"verdict":"approve","scope_note":"已修复","redesign_plan":"","issue_resolutions":[],"issues":[]}`)}, nil
+		},
+	}
+
+	s := newTestWorkflowServer(t, rcRoot, factory)
+	preset := defaultWorkflowPreset()
+	preset.RequirePlanApproval = false
+	for i := range preset.Reviewers {
+		preset.Reviewers[i].Enabled = true
+	}
+
+	task, err := s.workflows.createTask(ctx, CreateWorkflowReq{Project: "demo-app", Prompt: "test partial review", RoleConfig: &preset})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, 5*time.Second, func() bool {
+		c, _ := s.workflows.store.get(task.ID)
+		return c.Status == wfTaskAwaitingConfirm
+	})
+	cur, _ := s.workflows.store.get(task.ID)
+	if _, err := s.workflows.confirmSpec(task.ID, ConfirmSpecReq{ExpectedVersion: cur.Version, SpecText: "spec"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. 等待 u1 因 AGY 异常进入 runner_error，验证 PendingFeedback 已保留 Codex 的 P0，且未污染 ReviewRound/OpenIssues
+	waitUntil(t, 8*time.Second, func() bool {
+		c, _ := s.workflows.store.get(task.ID)
+		u := c.findUnit("u1")
+		return u != nil && u.Status == wfUnitRunnerError
+	})
+	cur, _ = s.workflows.store.get(task.ID)
+	u1 := cur.findUnit("u1")
+	if u1.ReviewRound != 0 || len(u1.OpenIssues) != 0 {
+		t.Fatalf("incomplete review must not advance ReviewRound/OpenIssues: round=%d open=%d", u1.ReviewRound, len(u1.OpenIssues))
+	}
+	if !strings.Contains(u1.PendingFeedback, "缺少 BoardPersist 导出") {
+		t.Fatalf("expected PendingFeedback to preserve completed reviewer P0, got %q", u1.PendingFeedback)
+	}
+
+	// 2. 模拟人工接管 → 交回自动：新一轮编码必须收到上一轮已完成审查员的 P0 修复清单
+	if _, _, err := s.workflows.unitAction(ctx, task.ID, "u1", UnitActionReq{Action: "takeover"}); err != nil {
+		t.Fatal(err)
+	}
+	agyShouldFail.Store(false)
+	if _, _, err := s.workflows.unitAction(ctx, task.ID, "u1", UnitActionReq{Action: "release_takeover"}); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, 10*time.Second, func() bool {
+		c, _ := s.workflows.store.get(task.ID)
+		return c.Status == wfTaskAwaitingMerge
+	})
+	p2, _ := devRound2Prompt.Load().(string)
+	if !strings.Contains(p2, "缺少 BoardPersist 导出") {
+		t.Fatalf("expected round 2 developer prompt to contain preserved P0 feedback, got:\n%s", p2)
 	}
 }

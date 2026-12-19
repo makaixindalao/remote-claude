@@ -2054,6 +2054,13 @@ func runClaudeHeadlessJSON(ctx context.Context, bin string, opts HeadlessReviewO
 	}, nil
 }
 
+func agyHeadlessDeniedContinuePrompt() string {
+	return "[系统提示] 刚才的命令被无头权限检查自动拒绝了（当前为只读无头审查，无法弹窗申请权限），该命令没有执行。" +
+		"不要重试刚才的命令，也不要执行 node / npm / go / python 等白名单外的命令（包括 --version / -v 版本探测）。" +
+		"请改用内置只读文件工具（如 read_file / grep_search / find_by_name）结合已提供的 diff 与前置测试日志继续完成审查，" +
+		"并严格按照提供的 JSON Schema 返回最终 JSON 结论。"
+}
+
 func runAgyHeadlessJSON(ctx context.Context, bin string, opts HeadlessReviewOpts) (HeadlessReviewOutput, error) {
 	timeout := opts.Timeout
 	if timeout <= 0 {
@@ -2072,7 +2079,7 @@ func runAgyHeadlessJSON(ctx context.Context, bin string, opts HeadlessReviewOpts
 		return HeadlessReviewOutput{}, err
 	}
 
-	args := []string{
+	baseArgs := []string{
 		"--mode", "plan",
 		"--sandbox",
 		"--settings", agyPlanReadOnlySettings(opts.WorkDir),
@@ -2080,10 +2087,10 @@ func runAgyHeadlessJSON(ctx context.Context, bin string, opts HeadlessReviewOpts
 		"--json-schema", schemaFile,
 	}
 	if opts.Endpoint.Model != "" && opts.Endpoint.Model != "default" {
-		args = append(args, "--model", opts.Endpoint.Model)
+		baseArgs = append(baseArgs, "--model", opts.Endpoint.Model)
 	}
 	if opts.Endpoint.Effort != "" {
-		args = append(args, "--effort", opts.Endpoint.Effort)
+		baseArgs = append(baseArgs, "--effort", opts.Endpoint.Effort)
 	}
 	// 大体积提示词写入临时只读文件并通过 --add-dir 引用，彻底避免 Linux argv 128KiB E2BIG
 	promptArg := opts.Prompt
@@ -2092,58 +2099,83 @@ func runAgyHeadlessJSON(ctx context.Context, bin string, opts HeadlessReviewOpts
 		if err := os.WriteFile(promptFile, []byte(opts.Prompt), 0o400); err != nil {
 			return HeadlessReviewOutput{}, err
 		}
-		args = append(args, "--add-dir", tmpDir)
+		baseArgs = append(baseArgs, "--add-dir", tmpDir)
 		promptArg = fmt.Sprintf("Read the complete review instructions and diff in %s, inspect the repository in the current working directory (read-only), and output ONLY the JSON object matching the provided schema.", promptFile)
 	}
-	args = append(args, "-p", promptArg)
 
-	cmd := exec.CommandContext(rctx, bin, args...)
-	cmd.Dir = opts.WorkDir
-	cmd.Env = cleanChildEnv()
-	cmd.Stdin = nil
-	configureProcGroupCancel(cmd)
-	out := newLimitedBuffer(4 << 20)
-	errBuf := newLimitedBuffer(512 << 10)
-	cmd.Stdout = out
-	cmd.Stderr = errBuf
-	err = cmd.Run()
-	rawOut := out.String()
-	rawErr := errBuf.String()
-	if err != nil {
-		return HeadlessReviewOutput{RawLog: rawOut + "\n" + rawErr}, fmt.Errorf("agy 审查失败: %v (%s)", err, oneLine(rawErr, 200))
-	}
-	var doc struct {
-		Status           string          `json:"status"`
-		Response         string          `json:"response"`
-		Error            string          `json:"error"`
-		StructuredOutput json.RawMessage `json:"structured_output"`
-		DeniedActions    []struct {
-			Action      string `json:"action"`
-			DisplayName string `json:"display_name"`
-		} `json:"denied_actions"`
-	}
-	if err := json.Unmarshal([]byte(rawOut), &doc); err != nil {
-		return HeadlessReviewOutput{RawLog: rawOut}, fmt.Errorf("解析 agy 审查 JSON 失败: %w", err)
-	}
-	stUpper := strings.ToUpper(strings.TrimSpace(doc.Status))
-	if stUpper == "ERROR" || stUpper == "CANCELED" || stUpper == "CANCELLED" || stUpper == "INTERRUPTED" || doc.Error != "" {
-		return HeadlessReviewOutput{RawLog: rawOut}, fmt.Errorf("agy 审查异常(%s): %s", doc.Status, oneLine(doc.Error, 200))
-	}
-	so := doc.StructuredOutput
-	if !isNonEmptyJSONObject(so) && strings.HasPrefix(strings.TrimSpace(doc.Response), "{") {
-		so = json.RawMessage(strings.TrimSpace(doc.Response))
-	}
-	if !isNonEmptyJSONObject(so) {
-		if len(doc.DeniedActions) > 0 {
-			return HeadlessReviewOutput{RawLog: rawOut + "\n" + rawErr}, fmt.Errorf("agy 审查中途有命令被自动拒绝（无头模式没法弹窗授权），这一轮直接结束了: %s", oneLine(rawErr, 200))
+	var rawLogs strings.Builder
+	resumeID := ""
+	for attempt := 0; attempt <= agyMaxDeniedContinues; attempt++ {
+		args := make([]string, 0, len(baseArgs)+4)
+		args = append(args, baseArgs...)
+		if attempt == 0 {
+			args = append(args, "-p", promptArg)
+		} else {
+			args = append(args, "--resume", resumeID, "-p", agyHeadlessDeniedContinuePrompt())
 		}
-		return HeadlessReviewOutput{RawLog: rawOut}, errors.New("agy 未返回合法非空 structured_output")
+
+		cmd := exec.CommandContext(rctx, bin, args...)
+		cmd.Dir = opts.WorkDir
+		cmd.Env = cleanChildEnv()
+		cmd.Stdin = nil
+		configureProcGroupCancel(cmd)
+		out := newLimitedBuffer(4 << 20)
+		errBuf := newLimitedBuffer(512 << 10)
+		cmd.Stdout = out
+		cmd.Stderr = errBuf
+		err = cmd.Run()
+		rawOut := out.String()
+		rawErr := errBuf.String()
+		if attempt > 0 {
+			fmt.Fprintf(&rawLogs, "\n--- agy 无头被拒自动续跑 #%d (resume=%s) ---\n", attempt, resumeID)
+		}
+		rawLogs.WriteString(rawOut)
+		if rawErr != "" {
+			rawLogs.WriteString("\n")
+			rawLogs.WriteString(rawErr)
+		}
+		if err != nil {
+			return HeadlessReviewOutput{RawLog: rawLogs.String()}, fmt.Errorf("agy 审查失败: %v (%s)", err, oneLine(rawErr, 200))
+		}
+		var doc struct {
+			ConversationID   string          `json:"conversation_id"`
+			Status           string          `json:"status"`
+			Response         string          `json:"response"`
+			Error            string          `json:"error"`
+			StructuredOutput json.RawMessage `json:"structured_output"`
+			DeniedActions    []struct {
+				Action      string `json:"action"`
+				DisplayName string `json:"display_name"`
+			} `json:"denied_actions"`
+		}
+		if err := json.Unmarshal([]byte(rawOut), &doc); err != nil {
+			return HeadlessReviewOutput{RawLog: rawLogs.String()}, fmt.Errorf("解析 agy 审查 JSON 失败: %w", err)
+		}
+		stUpper := strings.ToUpper(strings.TrimSpace(doc.Status))
+		if stUpper == "ERROR" || stUpper == "CANCELED" || stUpper == "CANCELLED" || stUpper == "INTERRUPTED" || doc.Error != "" {
+			return HeadlessReviewOutput{RawLog: rawLogs.String()}, fmt.Errorf("agy 审查异常(%s): %s", doc.Status, oneLine(doc.Error, 200))
+		}
+		so := doc.StructuredOutput
+		if !isNonEmptyJSONObject(so) && strings.HasPrefix(strings.TrimSpace(doc.Response), "{") {
+			so = json.RawMessage(strings.TrimSpace(doc.Response))
+		}
+		if isNonEmptyJSONObject(so) {
+			return HeadlessReviewOutput{
+				RawLog:           rawLogs.String(),
+				StructuredOutput: so,
+				ActualModel:      opts.Endpoint.Model,
+			}, nil
+		}
+		if len(doc.DeniedActions) > 0 {
+			if cid := strings.TrimSpace(doc.ConversationID); cid != "" && attempt < agyMaxDeniedContinues && rctx.Err() == nil {
+				resumeID = cid
+				continue
+			}
+			return HeadlessReviewOutput{RawLog: rawLogs.String()}, fmt.Errorf("agy 审查中途有命令被自动拒绝（无头模式没法弹窗授权），自动续跑 %d 次后仍未产出结果: %s", attempt, oneLine(rawErr, 200))
+		}
+		return HeadlessReviewOutput{RawLog: rawLogs.String()}, errors.New("agy 未返回合法非空 structured_output")
 	}
-	return HeadlessReviewOutput{
-		RawLog:           rawOut,
-		StructuredOutput: so,
-		ActualModel:      opts.Endpoint.Model,
-	}, nil
+	return HeadlessReviewOutput{RawLog: rawLogs.String()}, errors.New("agy 未返回合法非空 structured_output")
 }
 
 func runCodexHeadlessJSON(ctx context.Context, bin string, opts HeadlessReviewOpts) (HeadlessReviewOutput, error) {

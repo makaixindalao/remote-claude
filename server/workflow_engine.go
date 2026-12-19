@@ -2867,6 +2867,10 @@ func (h *workflowHub) runUnitLifecycle(ctx context.Context, taskID, unitID strin
 				}
 				if len(openLines) > 0 {
 					feedback = "上一轮仍有以下未关闭的阻断问题（P0/P1），请逐项修复：\n" + strings.Join(openLines, "\n")
+				} else if rd := currentRoundPtr(u); rd != nil && rd.Attempt == u.Attempt && rd.Verdict == "" && len(rd.Reviews) > 0 {
+					if partialFB, _, _ := buildPartialReviewFeedback(u, rd.Reviews); partialFB != "" {
+						feedback = partialFB
+					}
 				}
 			}
 
@@ -3671,7 +3675,21 @@ func (h *workflowHub) runReviewAndConverge(ctx context.Context, task *WorkflowTa
 		}
 	}
 	if len(failedSlots) > 0 {
-		return "block", "", "", wfUnitRunnerError, "部分审查员执行异常（未判通过，点击「重试」将直接对原候选提交重跑审查）: " + strings.Join(failedSlots, "; ")
+		partialNote := ""
+		if taskNow, ok := h.store.get(task.ID); ok {
+			if uNow := taskNow.findUnit(unitID); uNow != nil && uNow.Generation == gen {
+				if partialFB, p0, p1 := buildPartialReviewFeedback(uNow, results); partialFB != "" {
+					partialNote = fmt.Sprintf("；已完成审查员已发现 %d P0 / %d P1（已保留到待修复反馈，若转入编码将自动附带）", p0, p1)
+					_, _ = h.store.update(task.ID, 0, func(t *WorkflowTask) error {
+						if cu := t.findUnit(unitID); cu != nil && cu.Generation == gen {
+							cu.PendingFeedback = partialFB
+						}
+						return nil
+					})
+				}
+			}
+		}
+		return "block", "", "", wfUnitRunnerError, "部分审查员执行异常（未判通过，点击「重试」将直接对原候选提交重跑审查）: " + strings.Join(failedSlots, "; ") + partialNote
 	}
 
 	// 2. 合并稳定 issue_id，R>=2 冻结 P2
@@ -3697,6 +3715,7 @@ func (h *workflowHub) runReviewAndConverge(ctx context.Context, task *WorkflowTa
 			cu.OpenIssues = mergedIssues
 			cu.ReviewRound = reviewRoundNum
 			cu.PrevReviewedSHA = cu.CandidateSHA
+			cu.PendingFeedback = ""
 			if sumArt != nil {
 				t.Artifacts = append(t.Artifacts, sumArt)
 			}
@@ -4133,6 +4152,100 @@ func formatReviewSummaryMarkdown(u *WorkflowUnit, round int, reviews []*Workflow
 		b.WriteString("（无阻断项，已通过本轮审查）\n")
 	}
 	return b.String()
+}
+
+// buildPartialReviewFeedback 在部分审查员执行异常、本轮无法完整收口时，
+// 提取已有未关闭 P0/P1 与本轮已完成审查员已明确指出的 P0/P1（不修改 OpenIssues / ReviewRound），
+// 避免人工接管交回或重新编码时丢失这些有效反馈导致程序员原地空转。
+func buildPartialReviewFeedback(u *WorkflowUnit, reviews []*WorkflowReview) (feedback string, p0, p1 int) {
+	byID := map[string]*WorkflowIssue{}
+	order := make([]string, 0, len(u.OpenIssues))
+	nextSeq := 1
+	for _, iss := range u.OpenIssues {
+		if iss.Status != "open" || (iss.Severity != "P0" && iss.Severity != "P1") {
+			continue
+		}
+		cp := iss
+		byID[cp.ID] = &cp
+		order = append(order, cp.ID)
+		nextSeq++
+	}
+	for _, rv := range reviews {
+		if rv == nil || rv.Status != "done" {
+			continue
+		}
+		for _, raw := range rv.Issues {
+			sev := strings.ToUpper(strings.TrimSpace(raw.Severity))
+			if sev != "P0" && sev != "P1" {
+				continue
+			}
+			matched := findMatchingIssue(byID, order, raw.File, raw.Line, raw.Title)
+			if matched != nil {
+				if rv.SlotName != "" && !slices.Contains(matched.Sources, rv.SlotName) {
+					matched.Sources = append(matched.Sources, rv.SlotName)
+				}
+				if sevRank(sev) < sevRank(matched.Severity) {
+					matched.Severity = sev
+				}
+				continue
+			}
+			id := fmt.Sprintf("PARTIAL-%03d", nextSeq)
+			nextSeq++
+			cp := WorkflowIssue{
+				ID:       id,
+				Severity: sev,
+				File:     raw.File,
+				Line:     raw.Line,
+				Title:    raw.Title,
+				Evidence: raw.Evidence,
+				FixHint:  raw.FixHint,
+				Status:   "open",
+			}
+			if rv.SlotName != "" {
+				cp.Sources = []string{rv.SlotName}
+			}
+			byID[id] = &cp
+			order = append(order, id)
+		}
+	}
+	for _, id := range order {
+		switch byID[id].Severity {
+		case "P0":
+			p0++
+		case "P1":
+			p1++
+		}
+	}
+	if p0+p1 == 0 {
+		return "", 0, 0
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "上一轮审查因部分审查员执行异常未完整收口，但已完成审查员已明确指出以下阻断问题（共 %d P0 / %d P1），请逐项修复：\n\n", p0, p1)
+	b.WriteString("## 上一轮各审查员状态\n")
+	for _, rv := range reviews {
+		if rv == nil {
+			continue
+		}
+		if rv.Status == "done" {
+			fmt.Fprintf(&b, "- **%s** (`%s`): `%s` — %s\n", rv.SlotName, rv.Agent, rv.Verdict, oneLine(rv.ScopeNote, 160))
+		} else {
+			fmt.Fprintf(&b, "- **%s** (`%s`): `异常(%s)` — %s\n", rv.SlotName, rv.Agent, rv.Status, oneLine(rv.Error, 120))
+		}
+	}
+	b.WriteString("\n## 需修复的阻断项（P0 / P1）\n")
+	for _, id := range order {
+		iss := byID[id]
+		fmt.Fprintf(&b, "### [%s] (%s) %s:%d — %s\n", iss.ID, iss.Severity, iss.File, iss.Line, iss.Title)
+		if len(iss.Sources) > 0 {
+			fmt.Fprintf(&b, "- 来源：%s\n", strings.Join(iss.Sources, " + "))
+		}
+		fmt.Fprintf(&b, "- 证据：%s\n", iss.Evidence)
+		if iss.FixHint != "" {
+			fmt.Fprintf(&b, "- 建议修复：%s\n", iss.FixHint)
+		}
+		b.WriteString("\n")
+	}
+	return b.String(), p0, p1
 }
 
 func currentRoundPtr(u *WorkflowUnit) *WorkflowRound {

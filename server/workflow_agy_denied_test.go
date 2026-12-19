@@ -804,3 +804,127 @@ func TestAgyDeniedToolTarget(t *testing.T) {
 		t.Fatal("没有 error 不该当成权限被拒")
 	}
 }
+
+// 一次性无头审查（runAgyHeadlessJSON）中途遇到命令被自动拒绝且无结构化输出时，
+// 应当自动带上 --resume <conversation_id> 续跑并最终拿到合法 structured_output。
+func TestAgyHeadlessJSONDeniedAutoResumeSucceeds(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(dir, "agy")
+	script := `#!/bin/sh
+d=$(dirname "$0")
+count=0
+if [ -f "$d/count.txt" ]; then count=$(cat "$d/count.txt"); fi
+count=$((count+1))
+printf '%s' "$count" > "$d/count.txt"
+printf '%s\n' "$@" > "$d/args_$count.txt"
+if [ "$count" -eq 1 ]; then
+  printf '%s\n' '{"conversation_id":"conv-rev-123","status":"SUCCESS","response":"","denied_actions":[{"action":"command","display_name":"Bash"}]}'
+  printf '%s\n' 'jetski: no output produced — a tool required the "command" permission' >&2
+else
+  printf '%s\n' '{"conversation_id":"conv-rev-123","status":"SUCCESS","response":"","structured_output":{"verdict":"approve","scope_note":"ok","redesign_plan":"","issue_resolutions":[],"issues":[]},"denied_actions":[{"action":"command","display_name":"Bash"}]}'
+fi
+`
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// 用大 prompt 顺带验证 --add-dir 在续跑调用中一并保留
+	bigPrompt := strings.Repeat("审查上下文说明。", 5000)
+	out, err := runAgyHeadlessJSON(context.Background(), bin, HeadlessReviewOpts{
+		WorkDir:  dir,
+		Endpoint: RoleEndpoint{Agent: agentAgy, Model: "gemini-4-neon", PermissionMode: "plan"},
+		Prompt:   bigPrompt,
+		Schema:   `{"type":"object"}`,
+		Timeout:  10 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("续跑后应当成功，得到错误: %v", err)
+	}
+	if !strings.Contains(string(out.StructuredOutput), `"verdict":"approve"`) {
+		t.Fatalf("structured_output 不对: %s", out.StructuredOutput)
+	}
+	if !strings.Contains(out.RawLog, "resume=conv-rev-123") {
+		t.Fatalf("RawLog 应当记录续跑分段，得到: %s", out.RawLog)
+	}
+	args2, err := os.ReadFile(filepath.Join(dir, "args_2.txt"))
+	if err != nil {
+		t.Fatalf("缺少第 2 次续跑调用: %v", err)
+	}
+	a2 := "\n" + string(args2)
+	for _, want := range []string{"\n--resume\nconv-rev-123\n", "\n--mode\nplan\n", "\n--sandbox\n", "\n--add-dir\n", "\n--json-schema\n"} {
+		if !strings.Contains(a2, want) {
+			t.Fatalf("第 2 次续跑缺少参数 %q:\n%s", strings.TrimSpace(want), string(args2))
+		}
+	}
+}
+
+// 无头审查连续被拒超过上限次数后，应当明确报错并带上续跑次数。
+func TestAgyHeadlessJSONDeniedExhaustsContinues(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(dir, "agy")
+	script := `#!/bin/sh
+d=$(dirname "$0")
+count=0
+if [ -f "$d/count.txt" ]; then count=$(cat "$d/count.txt"); fi
+count=$((count+1))
+printf '%s' "$count" > "$d/count.txt"
+printf '%s\n' '{"conversation_id":"conv-loop","status":"SUCCESS","response":"","denied_actions":[{"action":"command","display_name":"Bash"}]}'
+printf '%s\n' 'jetski: no output produced' >&2
+`
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_, err = runAgyHeadlessJSON(context.Background(), bin, HeadlessReviewOpts{
+		WorkDir:  dir,
+		Endpoint: RoleEndpoint{Agent: agentAgy, Model: "gemini-4-neon", PermissionMode: "plan"},
+		Prompt:   "审查",
+		Schema:   `{"type":"object"}`,
+		Timeout:  10 * time.Second,
+	})
+	if err == nil || !strings.Contains(err.Error(), "自动续跑 3 次") {
+		t.Fatalf("应当在续跑耗尽后报错，得到: %v", err)
+	}
+	rawCount, _ := os.ReadFile(filepath.Join(dir, "count.txt"))
+	if strings.TrimSpace(string(rawCount)) != "4" {
+		t.Fatalf("应当执行 1 次初始 + 3 次续跑共 4 次，实际 %q", string(rawCount))
+	}
+}
+
+// 无头审查被拒但没有 conversation_id 时不应死循环续跑。
+func TestAgyHeadlessJSONDeniedWithoutConversationIDDoesNotLoop(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(dir, "agy")
+	script := `#!/bin/sh
+d=$(dirname "$0")
+count=0
+if [ -f "$d/count.txt" ]; then count=$(cat "$d/count.txt"); fi
+count=$((count+1))
+printf '%s' "$count" > "$d/count.txt"
+printf '%s\n' '{"status":"SUCCESS","response":"","denied_actions":[{"action":"command","display_name":"Bash"}]}'
+`
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_, err = runAgyHeadlessJSON(context.Background(), bin, HeadlessReviewOpts{
+		WorkDir:  dir,
+		Endpoint: RoleEndpoint{Agent: agentAgy, Model: "gemini-4-neon", PermissionMode: "plan"},
+		Prompt:   "审查",
+		Schema:   `{"type":"object"}`,
+		Timeout:  10 * time.Second,
+	})
+	if err == nil {
+		t.Fatal("应当报错")
+	}
+	rawCount, _ := os.ReadFile(filepath.Join(dir, "count.txt"))
+	if strings.TrimSpace(string(rawCount)) != "1" {
+		t.Fatalf("没有 conversation_id 时只该执行 1 次，实际 %q", string(rawCount))
+	}
+}

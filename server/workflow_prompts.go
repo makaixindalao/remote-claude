@@ -4,7 +4,36 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 )
+
+const (
+	wfMaxDevArchBytes         = 64 << 10
+	wfMaxReviewerArchBytes    = 64 << 10
+	wfMaxReviewerTestLogBytes = 16 << 10
+)
+
+func truncateHeadUTF8(s string, maxBytes int) (string, bool) {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s, false
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut], true
+}
+
+func truncateTailUTF8(s string, maxBytes int) (string, bool) {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s, false
+	}
+	start := len(s) - maxBytes
+	for start < len(s) && !utf8.RuneStart(s[start]) {
+		start++
+	}
+	return s[start:], true
+}
 
 // 四角色系统提示词与严格 JSON Schema（兼容 OpenAI Codex --output-schema、Claude --json-schema、AGY --json-schema）。
 // 注意：OpenAI strict schema 要求每个 object 都带 additionalProperties:false 且 required 覆盖全部 properties。
@@ -209,8 +238,8 @@ func buildDeveloperPrompt(task *WorkflowTask, u *WorkflowUnit, archText, nonce s
 	}
 	if archText != "" {
 		b.WriteString("## 架构设计与跨模块契约\n")
-		if len(archText) > 12000 {
-			b.WriteString(archText[:12000] + "\n...(已截断)...\n\n")
+		if clipped, truncated := truncateHeadUTF8(archText, wfMaxDevArchBytes); truncated {
+			b.WriteString(clipped + "\n...(已截断)...\n\n")
 		} else {
 			b.WriteString(archText + "\n\n")
 		}
@@ -236,7 +265,7 @@ func buildReviewerPrompt(task *WorkflowTask, u *WorkflowUnit, round int, archTex
 	fmt.Fprintf(&b, `你是项目 "%s" 的独立只读审查员，正在审查执行单元 [%s] %s（Attempt %d · 第 %d 轮审查，锁定提交 %s）。
 
 严格约束：
-1. **绝对只读**：严禁修改任何仓库文件，严禁执行会写入缓存/产物/锁文件的构建或测试命令（前置测试日志已在下方提供）。
+1. **绝对只读**：严禁修改任何仓库文件，严禁执行会写入缓存/产物/锁文件的构建或测试命令，也不要执行 node / npm / go / python 等外部命令（包括 --version / -v 版本探测）；请直接使用内置只读文件工具结合下方 diff 与前置测试日志完成审查。
 2. **仅限于本特性范围**：允许合理的跨层级修改，请你结合架构设计做语义判断并在 scope_note 说明是否合理；不借机要求无关重构。
 3. **严格分级（防发散）**：
    - P0：正常路径即可触发的崩溃、数据损坏、安全越权、编译/逻辑硬错误、或核心验收标准完全未实现。
@@ -268,8 +297,8 @@ func buildReviewerPrompt(task *WorkflowTask, u *WorkflowUnit, round int, archTex
 	}
 	if archText != "" {
 		b.WriteString("\n## 架构设计摘要\n")
-		if len(archText) > 8000 {
-			b.WriteString(archText[:8000] + "\n...(已截断)...\n")
+		if clipped, truncated := truncateHeadUTF8(archText, wfMaxReviewerArchBytes); truncated {
+			b.WriteString(clipped + "\n...(已截断)...\n")
 		} else {
 			b.WriteString(archText + "\n")
 		}
@@ -278,8 +307,8 @@ func buildReviewerPrompt(task *WorkflowTask, u *WorkflowUnit, round int, archTex
 	if strings.TrimSpace(testLog) == "" {
 		b.WriteString("（未配置自动化测试命令，标记为未验证）\n")
 	} else {
-		if len(testLog) > 12000 {
-			testLog = testLog[len(testLog)-12000:]
+		if clipped, truncated := truncateTailUTF8(testLog, wfMaxReviewerTestLogBytes); truncated {
+			testLog = "...(前文已截断)...\n" + clipped
 		}
 		b.WriteString(testLog + "\n")
 	}
