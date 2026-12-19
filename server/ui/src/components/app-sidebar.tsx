@@ -1,11 +1,14 @@
 import {
+  AlertCircleIcon,
   ArchiveIcon,
   ArchiveRestoreIcon,
+  CheckCircle2Icon,
   ChevronDownIcon,
   ChevronRightIcon,
   EllipsisIcon,
   EyeOffIcon,
   FolderGit2Icon,
+  LayersIcon,
   LayoutGridIcon,
   ListFilterIcon,
   Loader2Icon,
@@ -56,9 +59,12 @@ import { SidebarResizer } from '@/components/sidebar-resizer'
 import { AsleepMark, asleepHint, chatStatus } from '@/components/asleep-mark'
 import { ActivityDot, StatusDot } from '@/components/state-dot'
 import { TitleInput, useRenaming } from '@/components/title-input'
+import { WorkflowCreateDialog } from '@/components/workflow-create-dialog'
 import { useData, type SessionFilter } from '@/hooks/use-data'
 import { useIsMobile } from '@/hooks/use-mobile'
 import { useReorderSlide } from '@/hooks/use-reorder-slide'
+import { useWorkflowList } from '@/hooks/use-workflows'
+import { TASK_STATUS_LABEL, isTaskWaiting } from '@/lib/workflow'
 import { agentOf } from '@/lib/agents'
 import { foldChats, useChatOrder, useHoldOrder, useUnfolded } from '@/lib/chat-order'
 import { hasChatDrag, isPinned, pinKey, pinnedChats, readChatDrag, setChatDrag, startChatDrag, useChatDrag, type PinnedItem } from '@/lib/pins'
@@ -78,10 +84,12 @@ function sessionCount(p: Project, f: SessionFilter) {
 
 export function AppSidebar({ onLogout }: { onLogout: () => void }) {
   const { projects, tmux, machines, pins, sessionFilter, setSessionFilter, showHidden, setShowHidden } = useData()
+  const { tasks: workflowTasks } = useWorkflowList()
   const hash = useHash()
   const { setOpenMobile } = useSidebar()
   const { resolvedTheme, setTheme } = useTheme()
   const [cloneOpen, setCloneOpen] = useState(false) // 「从 git 克隆项目」（components/clone-project.tsx）
+  const [wfCreateOpen, setWfCreateOpen] = useState(false)
   const close = () => setOpenMobile(false)
   // 只比路径部分：终端链接带的 ?mode=attach 之类不影响高亮
   const path = (h: string) => decodeURIComponent(h.split('?')[0])
@@ -134,6 +142,63 @@ export function AppSidebar({ onLogout }: { onLogout: () => void }) {
         {/* 开着的那一个底下垫的底：换一个对话，它从上一个滑到这一个（components/glide.tsx） */}
         <Glide className="bg-sidebar-accent" />
         <PinnedGroup items={pinned} active={active} onNavigate={close} />
+        <SidebarGroup>
+          <SidebarGroupLabel>编排任务</SidebarGroupLabel>
+          <SidebarGroupAction title="新建编排任务" onClick={() => setWfCreateOpen(true)}>
+            <PlusIcon />
+          </SidebarGroupAction>
+          <WorkflowCreateDialog open={wfCreateOpen} onOpenChange={setWfCreateOpen} />
+          <SidebarGroupContent>
+            <SidebarMenu>
+              {workflowTasks.length === 0 ? (
+                <p className="px-2.5 py-1.5 text-xs text-muted-foreground">点右上角 + 启动多角色编排任务</p>
+              ) : (
+                [...workflowTasks]
+                  .sort((a, b) => Number(isTaskWaiting(b)) - Number(isTaskWaiting(a)) || b.updatedAt - a.updatedAt)
+                  .slice(0, 6)
+                  .map((t) => {
+                    const waiting = isTaskWaiting(t)
+                    const done = t.status === 'completed'
+                    const running =
+                      t.activeUnits > 0 ||
+                      t.status === 'intake' ||
+                      t.status === 'planning' ||
+                      t.status === 'integrating' ||
+                      t.status === 'final_review' ||
+                      t.status === 'merging'
+                    return (
+                      <SidebarMenuItem key={t.id}>
+                        <SidebarMenuButton asChild isActive={active(href.workflow(t.id))} className="h-auto py-2">
+                          <a href={href.workflow(t.id)} onClick={close} title={`${t.title}\n${t.project} · ${TASK_STATUS_LABEL[t.status] ?? t.status}`}>
+                            {done ? (
+                              <CheckCircle2Icon className="size-3.5 shrink-0 text-(--rc-done)" />
+                            ) : waiting ? (
+                              <AlertCircleIcon className="size-3.5 shrink-0 text-(--rc-waiting)" />
+                            ) : running ? (
+                              <Loader2Icon className="size-3.5 shrink-0 animate-spin text-(--rc-running)" />
+                            ) : (
+                              <LayersIcon className="size-3.5 shrink-0 text-muted-foreground" />
+                            )}
+                            <div className="min-w-0 flex-1">
+                              <div className="truncate text-sm">{t.title}</div>
+                              <div className="flex items-center gap-1.5 truncate text-xs text-muted-foreground tabular-nums">
+                                <span className={cn(waiting && 'font-medium text-(--rc-waiting)')}>{TASK_STATUS_LABEL[t.status] ?? t.status}</span>
+                                {t.totalUnits > 0 && (
+                                  <span>
+                                    · {t.doneUnits}/{t.totalUnits}
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                          </a>
+                        </SidebarMenuButton>
+                      </SidebarMenuItem>
+                    )
+                  })
+              )}
+            </SidebarMenu>
+          </SidebarGroupContent>
+        </SidebarGroup>
         {rest.map((g) => (
           <SidebarGroup key={g.key}>
             <SidebarGroupLabel>{g.title}</SidebarGroupLabel>

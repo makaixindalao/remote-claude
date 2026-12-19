@@ -39,6 +39,7 @@ import { TermSettings } from '@/views/settings-term'
 import { TranslateSettings } from '@/views/settings-translate'
 import { VoiceSettings } from '@/views/settings-voice'
 import { ReclaudeSettings } from '@/views/settings-reclaude'
+import { WorkflowSettings } from '@/views/settings-workflows'
 
 // 设置页分几页：外观（主题、字体、字号，只存在这个浏览器里，改了当场生效），
 // 对话（新对话的默认模型 / effort / 权限）、快捷命令（输入框上方那一排）、终端（闲置多久自动关）、通知、reclaude 和 Remote Control（存在机器上，所有浏览器共用）。
@@ -56,6 +57,7 @@ const TABS: [SettingsTab, string, 'browser' | 'here' | 'hub' | 'shared' | 'machi
   ['appearance', '外观', 'browser'],
   ['machines', '机器', 'machines'],
   ['chat', '对话', 'here'],
+  ['workflows', '工作流', 'here'],
   ['translate', '翻译', 'shared'],
   ['voice', '语音', 'shared'],
   ['quick', '快捷命令', 'shared'],
@@ -100,6 +102,8 @@ export function SettingsView({ tab }: { tab: SettingsTab }) {
           </nav>
           {tab === 'chat' ? (
             <ChatSettings />
+          ) : tab === 'workflows' ? (
+            <WorkflowSettings />
           ) : tab === 'translate' ? (
             <TranslateSettings />
           ) : tab === 'voice' ? (

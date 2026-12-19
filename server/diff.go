@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -384,8 +385,14 @@ func (l *limitWriter) Write(p []byte) (int, error) {
 func (s *Server) diffRepo(ctx context.Context, r *http.Request) (root, why string) {
 	q := r.URL.Query()
 	dir := q.Get("cwd")
+	hasRange := strings.TrimSpace(q.Get("base")) != "" && strings.TrimSpace(q.Get("head")) != ""
 	if !filepath.IsAbs(dir) {
 		dir, _ = s.projectPath(q.Get("project"))
+	} else if _, err := os.Stat(dir); err != nil && hasRange && q.Get("project") != "" {
+		// worktree 清理后按提交区间查看历史 Diff，自动回退到项目主仓库
+		if projDir, ok := s.projectPath(q.Get("project")); ok {
+			dir = projDir
+		}
 	}
 	if dir == "" {
 		return "", "不知道在哪个目录"
@@ -434,7 +441,8 @@ func gitBranch(ctx context.Context, root string) string {
 	return strings.TrimSpace(b)
 }
 
-// handleDiff：GET /api/diff?cwd=&project= —— 工作区相对 HEAD 改了哪些文件、各增删几行
+// handleDiff：GET /api/diff?cwd=&project=&base=&head= —— 未传 base/head 时看工作区相对 HEAD，
+// 传了 base 和 head 时看两个提交之间的 diff（供工作流按锁定 SHA 审阅）。
 func (s *Server) handleDiff(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
@@ -443,14 +451,30 @@ func (s *Server) handleDiff(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, diffSummary{Files: []FileChange{}, NotRepo: why})
 		return
 	}
-	base := diffBase(ctx, root)
-	status, err := git(ctx, root, "diff", base, "--name-status", "-z", "-M", "--no-ext-diff")
+	q := r.URL.Query()
+	baseParam, headParam := strings.TrimSpace(q.Get("base")), strings.TrimSpace(q.Get("head"))
+	var diffArgs []string
+	commitRange := false
+	if baseParam != "" && headParam != "" {
+		if !validGitRevParam(baseParam) || !validGitRevParam(headParam) {
+			writeErr(w, http.StatusBadRequest, "提交参数格式不合法")
+			return
+		}
+		diffArgs = []string{"diff", baseParam + ".." + headParam}
+		commitRange = true
+	} else {
+		diffArgs = []string{"diff", diffBase(ctx, root)}
+	}
+	status, err := git(ctx, root, append(slices.Clone(diffArgs), "--name-status", "-z", "-M", "--no-ext-diff")...)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	numstat, _ := git(ctx, root, "diff", base, "--numstat", "-z", "-M", "--no-ext-diff", "--no-textconv")
-	untracked, _ := git(ctx, root, "ls-files", "--others", "--exclude-standard", "-z")
+	numstat, _ := git(ctx, root, append(slices.Clone(diffArgs), "--numstat", "-z", "-M", "--no-ext-diff", "--no-textconv")...)
+	var untracked string
+	if !commitRange {
+		untracked, _ = git(ctx, root, "ls-files", "--others", "--exclude-standard", "-z")
+	}
 
 	stats := parseNumstat(numstat)
 	files := []FileChange{}
@@ -471,6 +495,13 @@ func (s *Server) handleDiff(w http.ResponseWriter, r *http.Request) {
 		files = files[:maxDiffFiles]
 	}
 	writeJSON(w, diffSummary{Root: root, Branch: gitBranch(ctx, root), Files: files, More: more})
+}
+
+func validGitRevParam(rev string) bool {
+	if len(rev) == 0 || len(rev) > 120 || strings.HasPrefix(rev, "-") || strings.Contains(rev, "..") || strings.ContainsAny(rev, " \t\r\n~^:?*[\\") {
+		return false
+	}
+	return true
 }
 
 // --name-status -z：「M\0路径\0」，改名 / 复制是「R100\0旧\0新\0」
@@ -603,9 +634,17 @@ func (s *Server) handleDiffFile(w http.ResponseWriter, r *http.Request) {
 	if old := filepath.Clean(q.Get("oldPath")); q.Get("oldPath") != "" && !filepath.IsAbs(old) && !strings.HasPrefix(old, "..") {
 		paths = []string{old, rel} // 改名要两个路径都在 pathspec 里才认得出来
 	}
-	base := diffBase(ctx, root)
+	baseParam, headParam := strings.TrimSpace(q.Get("base")), strings.TrimSpace(q.Get("head"))
+	diffSpec := diffBase(ctx, root)
+	if baseParam != "" && headParam != "" {
+		if !validGitRevParam(baseParam) || !validGitRevParam(headParam) {
+			writeErr(w, http.StatusBadRequest, "提交参数格式不合法")
+			return
+		}
+		diffSpec = baseParam + ".." + headParam
+	}
 	diff := func(context string) (string, error) {
-		return git(ctx, root, append([]string{"diff", base, "-M", "--no-ext-diff", "--no-textconv", "--no-color", context, "--"}, paths...)...)
+		return git(ctx, root, append([]string{"diff", diffSpec, "-M", "--no-ext-diff", "--no-textconv", "--no-color", context, "--"}, paths...)...)
 	}
 	out, err := diff("-U100000")
 	if err == nil && len(out) >= maxDiffOutput {

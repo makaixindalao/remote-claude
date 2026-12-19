@@ -105,6 +105,7 @@ func main() {
 		go s.chats.watchDialogs() // 终端里等着的权限确认：到点自动同意
 		go s.chats.retryCatchUp() // 重启前后连接断了停下的对话：补上自动重试
 		go s.restoreChats()       // 机器重启过：续上之前开着的对话
+		s.workflows.recoverOnStart()
 	}
 	srv := &http.Server{
 		Addr:              cfg.Listen,
@@ -114,12 +115,15 @@ func main() {
 	// 挂着等网页批准的 PermissionRequest hook 先回空，claude 在 TUI 里接着问，不然 Shutdown 要等它们
 	srv.RegisterOnShutdown(s.chats.releaseAll)
 
+	shutdownDone := make(chan struct{})
 	go func() {
+		defer close(shutdownDone)
 		<-ctx.Done()
 		log.Printf("收到退出信号")
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(shutdownCtx)
+		s.workflows.shutdown()
 	}()
 
 	if cfg.HubOnly {
@@ -135,6 +139,14 @@ func main() {
 	}
 	if err2 != nil && !errors.Is(err2, http.ErrServerClosed) {
 		log.Fatal(err2)
+	}
+	if ctx.Err() != nil {
+		select {
+		case <-shutdownDone:
+		case <-time.After(10 * time.Second):
+		}
+	} else {
+		s.workflows.shutdown()
 	}
 	if restartRequested.Load() {
 		os.Exit(exitRestart) // 升级换好了：退出让 launchd / systemd 拉起新的

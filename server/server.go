@@ -39,6 +39,7 @@ type Server struct {
 	orca       *orcaHub        // Orca 里的终端：当成另一种 tmux 会话接进来（见 orca.go）
 	translator *translator     // 英文自动翻译为中文（见 translate.go）
 	voice      *voiceEngine    // 语音输入：录音转成文字（见 voice.go）
+	workflows  *workflowHub    // 多角色工作流编排（见 workflow_engine.go）
 
 	sessCache sessionCache
 }
@@ -63,6 +64,7 @@ func newServer(cfg *Config) *Server {
 		previewKey: newPreviewKey(),
 	}
 	s.chats = newChatHub(s)
+	s.workflows = newWorkflowHub(s)
 	s.orca.claudeDir = s.claudeDir // 认 Orca 对话的 claude 进程要读它的 sessions/<pid>.json（orca_chat.go）
 	if cfg.Hub != "" {
 		s.uplink = newNodeUplink(s)
@@ -196,6 +198,23 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("GET /api/uploads/{id}/preview", a.require(s.handleUploadFile))
 	mux.HandleFunc("DELETE /api/uploads/{id}", a.require(s.handleUploadDelete))
 	mux.HandleFunc("GET /ws/term", a.require(s.handleTermWS))
+
+	// 多角色工作流编排（见 workflow_api.go）
+	mux.HandleFunc("GET /api/workflows/presets", a.require(s.handleWorkflowPresetsGet))
+	mux.HandleFunc("PUT /api/workflows/presets", a.require(s.handleWorkflowPresetsSave))
+	mux.HandleFunc("GET /api/workflows", a.require(s.handleWorkflowsList))
+	mux.HandleFunc("POST /api/workflows", a.require(s.handleWorkflowCreate))
+	mux.HandleFunc("GET /api/workflows/{id}", a.require(s.handleWorkflowGet))
+	mux.HandleFunc("DELETE /api/workflows/{id}", a.require(s.handleWorkflowDelete))
+	mux.HandleFunc("POST /api/workflows/{id}/message", a.require(s.handleWorkflowMessage))
+	mux.HandleFunc("POST /api/workflows/{id}/confirm-spec", a.require(s.handleWorkflowConfirmSpec))
+	mux.HandleFunc("POST /api/workflows/{id}/approve-plan", a.require(s.handleWorkflowApprovePlan))
+	mux.HandleFunc("POST /api/workflows/{id}/control", a.require(s.handleWorkflowControl))
+	mux.HandleFunc("POST /api/workflows/{id}/merge-main", a.require(s.handleWorkflowMergeMain))
+	mux.HandleFunc("POST /api/workflows/{id}/permission", a.require(s.handleWorkflowPermission))
+	mux.HandleFunc("POST /api/workflows/{id}/units/{unitId}/action", a.require(s.handleWorkflowUnitAction))
+	mux.HandleFunc("GET /api/workflows/{id}/artifacts/{artifactId}", a.require(s.handleWorkflowArtifact))
+	mux.HandleFunc("GET /ws/workflows", a.require(s.handleWorkflowWS))
 
 	// 图标、manifest、service worker 都不用登录：浏览器取它们时不一定带 cookie
 	for p := range iconSizes {

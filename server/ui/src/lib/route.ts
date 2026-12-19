@@ -5,12 +5,13 @@ import { HOST, hostHash } from '@/lib/host'
 // 用 hash 路由：刷新、前进后退、把链接发到手机上都能回到同一个页面，后端也不用管前端路由
 
 // 设置页的分页：外观只存在浏览器里，对话（新对话的默认模型这些）、翻译、语音、快捷命令、终端、通知、reclaude、Remote Control 是 VPS 上的设置
-export type SettingsTab = 'appearance' | 'chat' | 'translate' | 'voice' | 'quick' | 'term' | 'notify' | 'reclaude' | 'rc' | 'machines'
+export type SettingsTab = 'appearance' | 'chat' | 'workflows' | 'translate' | 'voice' | 'quick' | 'term' | 'notify' | 'reclaude' | 'rc' | 'machines'
 
 export type Route =
   | { name: 'home' }
   | { name: 'new'; project?: string }
   | { name: 'project'; project: string }
+  | { name: 'workflow'; id: string } // 多角色编排任务工作台（views/workflow.tsx）
   | { name: 'session'; project: string; id: string; agent?: string }
   | { name: 'chat'; id: string } // 网页对话（claude / codex），id 是 tmux 会话名（../../chat.go）
   // newId：新对话预先定好的会话 ID（claude / grok 的 --session-id，见 ../../term.go）
@@ -30,6 +31,9 @@ export function parseHash(hash: string): Route {
     case 'p':
       if (parts[1]) return { name: 'project', project: parts[1] }
       break
+    case 'w':
+      if (parts[1]) return { name: 'workflow', id: parts[1] }
+      break
     case 's':
       if (parts[1] && parts[2]) return { name: 'session', project: parts[1], id: parts[2], agent: opt('agent') }
       break
@@ -43,7 +47,7 @@ export function parseHash(hash: string): Route {
     case 'demo':
       return { name: 'demo' }
     case 'settings':
-      return { name: 'settings', tab: (['chat', 'translate', 'voice', 'quick', 'term', 'notify', 'reclaude', 'rc', 'machines'] as const).find((t) => t === parts[1]) ?? 'appearance' }
+      return { name: 'settings', tab: (['chat', 'workflows', 'translate', 'voice', 'quick', 'term', 'notify', 'reclaude', 'rc', 'machines'] as const).find((t) => t === parts[1]) ?? 'appearance' }
   }
   return { name: 'home' }
 }
@@ -61,6 +65,7 @@ function hrefs(host: () => string) {
     // 新对话：选项目、选 CLI，claude / codex 是网页对话、grok 直接开终端（views/new-chat.tsx）
     newSession: (project?: string) => at(project ? `#/new?project=${encodeURIComponent(project)}` : '#/new'),
     project: (p: string) => at(`#/p/${encodeURIComponent(p)}`),
+    workflow: (id: string) => at(`#/w/${encodeURIComponent(id)}`),
     // claude 的会话不带 agent 参数，老链接照样能用
     session: (p: string, id: string, agent?: Agent) =>
       at(`#/s/${encodeURIComponent(p)}/${id}${agent && agent !== 'claude' ? `?agent=${agent}` : ''}`),

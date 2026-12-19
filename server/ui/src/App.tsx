@@ -27,6 +27,7 @@ import { ProjectView } from '@/views/project'
 import { SessionView } from '@/views/session'
 import { SettingsView } from '@/views/settings'
 import { FirstMachine } from '@/views/settings-machines'
+import { WorkflowView } from '@/views/workflow'
 
 // xterm 占了前端包的一大半，只在打开终端时才下载
 const TermView = lazy(() => import('@/views/terminal').then((m) => ({ default: m.TermView })))
@@ -133,6 +134,8 @@ function Routes({ hash }: { hash: string }) {
       return <NewChatView key={route.project ?? ''} project={route.project} />
     case 'project':
       return <ProjectView key={route.project} project={route.project} />
+    case 'workflow':
+      return <WorkflowView key={route.id} id={route.id} />
     case 'session':
       return <SessionView key={route.id} project={route.project} id={route.id} agent={route.agent} />
     case 'chat':

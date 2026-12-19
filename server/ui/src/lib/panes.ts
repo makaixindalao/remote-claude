@@ -43,6 +43,8 @@ function routeKey(h: string) {
       return `s/${r.project}/${r.id}`
     case 'project':
       return `p/${r.project}`
+    case 'workflow':
+      return `w/${r.id}`
     case 'home':
     case 'settings':
       return r.name

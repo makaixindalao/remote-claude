@@ -2410,7 +2410,8 @@ type ChatStart struct {
 	Prompt         string   `json:"prompt"`
 	Attachments    []string `json:"attachments"`
 
-	name string // 用这个 tmux 会话名（开机续对话还用原来的，见 boot_restore.go）；空 = 按 chatNameFor 起
+	name    string // 用这个 tmux 会话名（开机续对话还用原来的，见 boot_restore.go）；空 = 按 chatNameFor 起
+	workDir string // 仅内部使用（如工作流逃生舱在指定 worktree 接回终端），不暴露给 HTTP Body
 }
 
 func (o *ChatStart) validate() error {
@@ -2536,6 +2537,9 @@ func (s *Server) startChat(o ChatStart) (ChatInfo, error) {
 		return ChatInfo{}, err
 	}
 	dir := path
+	if o.workDir != "" && isDir(o.workDir) && underDir(s.cfg.Root, o.workDir) {
+		dir = o.workDir
+	}
 	resume, newID, resumeTitle := "", "", ""
 	if o.SessionID != "" {
 		info, ok := s.findSession(path, o.Agent, o.SessionID)

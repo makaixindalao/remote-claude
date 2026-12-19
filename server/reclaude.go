@@ -57,6 +57,9 @@ type Settings struct {
 	Translate *TranslateConfig `json:"translate,omitempty"`
 	// 语音输入：说话转成文字放进输入框（只存在主机上，所有机器共用，见 voice.go）
 	Voice *VoiceConfig `json:"voice,omitempty"`
+	// 多角色工作流默认角色预设（全局与按项目覆写，见 workflow_store.go）
+	Workflow         *WorkflowPresetConfig            `json:"workflow,omitempty"`
+	WorkflowProjects map[string]*WorkflowPresetConfig `json:"workflowProjects,omitempty"`
 }
 
 type settingsStore struct {
@@ -73,19 +76,37 @@ func newSettingsStore(dir string) *settingsStore {
 	return st
 }
 
+func cloneWorkflowSettings(s Settings) Settings {
+	if s.Workflow != nil {
+		cp := s.Workflow.clone()
+		s.Workflow = &cp
+	}
+	if s.WorkflowProjects != nil {
+		m := make(map[string]*WorkflowPresetConfig, len(s.WorkflowProjects))
+		for k, v := range s.WorkflowProjects {
+			if v != nil {
+				cp := v.clone()
+				m[k] = &cp
+			}
+		}
+		s.WorkflowProjects = m
+	}
+	return s
+}
+
 func (st *settingsStore) get() Settings {
 	if st == nil {
 		return Settings{}
 	}
 	st.mu.Lock()
 	defer st.mu.Unlock()
-	return st.v
+	return cloneWorkflowSettings(st.v)
 }
 
 func (st *settingsStore) update(fn func(*Settings)) error {
 	st.mu.Lock()
 	defer st.mu.Unlock()
-	next := st.v
+	next := cloneWorkflowSettings(st.v)
 	fn(&next)
 	if err := os.MkdirAll(filepath.Dir(st.path), 0o700); err != nil {
 		return err

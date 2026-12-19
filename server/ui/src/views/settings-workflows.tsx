@@ -1,0 +1,628 @@
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { PlusIcon, RotateCcwIcon, SaveIcon, Trash2Icon } from 'lucide-react'
+import { toast } from 'sonner'
+import { Button } from '@/components/ui/button'
+import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
+import { Select, SelectContent, SelectItem, SelectSeparator, SelectTrigger, SelectValue } from '@/components/ui/select'
+import { Skeleton } from '@/components/ui/skeleton'
+import { Switch } from '@/components/ui/switch'
+import { MoreModelsItem, useModelSelect } from '@/components/model-options'
+import { SettingsSection as Section } from '@/components/settings-section'
+import { useCatalog } from '@/hooks/use-catalog'
+import { useData } from '@/hooks/use-data'
+import { agentLabel, agentModes, type Agent } from '@/lib/agents'
+import { modelName, optionName, sameModel } from '@/lib/models'
+import { workflowApi, type CommandStep, type ReviewerSlot, type RoleEndpoint, type WorkflowPresetConfig } from '@/lib/workflow'
+
+const WORKFLOW_AGENTS: Agent[] = ['claude', 'codex', 'agy']
+const ALL_EFFORTS = [
+  { value: '__default__', label: '跟随默认' },
+  { value: 'low', label: 'low' },
+  { value: 'medium', label: 'medium' },
+  { value: 'high', label: 'high' },
+  { value: 'xhigh', label: 'xhigh' },
+  { value: 'max', label: 'max' },
+]
+
+function effortsForAgent(agent: Agent) {
+  if (agent === 'codex') {
+    return ALL_EFFORTS.filter((e) => e.value !== 'max')
+  }
+  return ALL_EFFORTS
+}
+
+export function WorkflowSettings() {
+  const { projects } = useData()
+  const [scope, setScope] = useState('') // '' = 全局默认，非空 = 项目覆写
+  const [preset, setPreset] = useState<WorkflowPresetConfig | null>(null)
+  const [inherited, setInherited] = useState(false)
+  const [useReclaude, setUseReclaude] = useState(false)
+  const [saving, setSaving] = useState(false)
+  const loadSeqRef = useRef(0)
+
+  const load = useCallback(async (proj: string) => {
+    const mySeq = ++loadSeqRef.current
+    setPreset(null)
+    try {
+      const res = await workflowApi.getPreset(proj)
+      if (loadSeqRef.current !== mySeq) return
+      setPreset(res.preset)
+      setInherited(res.inherited)
+      setUseReclaude(res.useReclaude)
+    } catch (e) {
+      if (loadSeqRef.current !== mySeq) return
+      toast.error(e instanceof Error ? e.message : String(e))
+    }
+  }, [])
+
+  useEffect(() => {
+    void load(scope)
+  }, [scope, load])
+
+  async function save() {
+    if (!preset) return
+    const reqScope = scope
+    const mySeq = ++loadSeqRef.current
+    setSaving(true)
+    try {
+      const res = await workflowApi.savePreset(reqScope, preset, false)
+      if (loadSeqRef.current !== mySeq) return
+      setPreset(res.preset)
+      setInherited(res.inherited)
+      toast.success(reqScope ? `已保存项目 ${reqScope} 的工作流配置` : '已保存全局工作流角色配置')
+    } catch (e) {
+      if (loadSeqRef.current !== mySeq) return
+      toast.error(e instanceof Error ? e.message : String(e))
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  async function resetProjectOverride() {
+    if (!scope || !preset) return
+    const reqScope = scope
+    const mySeq = ++loadSeqRef.current
+    setSaving(true)
+    try {
+      const res = await workflowApi.savePreset(reqScope, preset, true)
+      if (loadSeqRef.current !== mySeq) return
+      setPreset(res.preset)
+      setInherited(res.inherited)
+      toast.success(`项目 ${reqScope} 已恢复继承全局默认配置`)
+    } catch (e) {
+      if (loadSeqRef.current !== mySeq) return
+      toast.error(e instanceof Error ? e.message : String(e))
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  function updateRole(key: 'pm' | 'architect' | 'developer', patch: Partial<RoleEndpoint>) {
+    setPreset((cur) => (cur ? { ...cur, [key]: { ...cur[key], ...patch } } : cur))
+  }
+
+  function updateReviewer(idx: number, patch: Partial<ReviewerSlot>) {
+    setPreset((cur) => {
+      if (!cur) return cur
+      const next = cur.reviewers.slice()
+      next[idx] = { ...next[idx], ...patch }
+      return { ...cur, reviewers: next }
+    })
+  }
+
+  function updateReviewerRole(idx: number, patch: Partial<RoleEndpoint>) {
+    setPreset((cur) => {
+      if (!cur) return cur
+      const next = cur.reviewers.slice()
+      next[idx] = { ...next[idx], role: { ...next[idx].role, ...patch } }
+      return { ...cur, reviewers: next }
+    })
+  }
+
+  function addReviewer() {
+    setPreset((cur) => {
+      if (!cur) return cur
+      const used = new Set(cur.reviewers.map((r) => r.id))
+      let n = cur.reviewers.length + 1
+      while (used.has(`rev-${n}`)) n++
+      return {
+        ...cur,
+        reviewers: [
+          ...cur.reviewers,
+          {
+            id: `rev-${n}`,
+            name: `审查员 ${n}`,
+            enabled: true,
+            role: { agent: 'codex', model: '', effort: 'high', permissionMode: 'read-only' },
+          },
+        ],
+      }
+    })
+  }
+
+  function removeReviewer(idx: number) {
+    setPreset((cur) => (cur ? { ...cur, reviewers: cur.reviewers.filter((_, i) => i !== idx) } : cur))
+  }
+
+  function updateSteps(kind: 'setupSteps' | 'testSteps', steps: CommandStep[]) {
+    setPreset((cur) => (cur ? { ...cur, [kind]: steps } : cur))
+  }
+
+  return (
+    <div className="space-y-8">
+      <Section title="配置范围" desc="可设置全局默认，或为特定项目覆盖专属角色模型与前置测试命令">
+        <div className="flex flex-wrap items-center gap-3">
+          <Select value={scope || '__global__'} disabled={saving} onValueChange={(v) => setScope(v === '__global__' ? '' : v)}>
+            <SelectTrigger className="w-64">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="__global__">全局默认（所有项目）</SelectItem>
+              {projects
+                .filter((p) => !p.hidden)
+                .map((p) => (
+                  <SelectItem key={p.name} value={p.name}>
+                    项目：{p.name}
+                  </SelectItem>
+                ))}
+            </SelectContent>
+          </Select>
+          {scope && (
+            <span className="text-xs text-muted-foreground">
+              {inherited ? '当前继承全局默认（保存后将生成项目独立配置）' : '已启用项目独立配置'}
+            </span>
+          )}
+          {scope && !inherited && (
+            <Button variant="outline" size="sm" onClick={() => void resetProjectOverride()} disabled={saving}>
+              <RotateCcwIcon className="size-3.5" />
+              恢复继承全局
+            </Button>
+          )}
+        </div>
+      </Section>
+
+      {!preset ? (
+        <div className="space-y-3">
+          <Skeleton className="h-28 rounded-xl" />
+          <Skeleton className="h-28 rounded-xl" />
+        </div>
+      ) : (
+        <>
+          <Section
+            title="核心三角色模型配置"
+            desc={`Claude 角色将自动遵循「reclaude」开关（当前：${useReclaude ? '已启用 reclaude' : '原生 claude'}）。程序员禁止选择只读或 plan 权限模式。`}
+          >
+            <div className="space-y-3">
+              <RoleRow
+                title="产品经理（PM）"
+                desc="负责与用户多轮对齐需求、消除歧义并建议研发档位"
+                project={scope}
+                value={preset.pm}
+                onChange={(p) => updateRole('pm', p)}
+              />
+              <RoleRow
+                title="架构师（Architect）"
+                desc="制定架构、自由拆解任意 N 特性 × M 单元、处理争议仲裁与最终验收"
+                project={scope}
+                value={preset.architect}
+                onChange={(p) => updateRole('architect', p)}
+              />
+              <RoleRow
+                title="程序员（Developer）"
+                desc="在独立 worktree 中编码与修复，支持按单任务或单单元临时覆写"
+                project={scope}
+                value={preset.developer}
+                disallowReadOnly
+                onChange={(p) => updateRole('developer', p)}
+              />
+            </div>
+          </Section>
+
+          <Section
+            title="测试 + 多方独立审查员"
+            desc="同一个执行单元完成前置测试后，将并行拉起全部已启用的审查员在冻结只读快照上独立审阅（例如同时开启 Codex + Claude + AGY）。"
+          >
+            <div className="space-y-3">
+              {preset.reviewers.map((slot, idx) => (
+                <div key={slot.id} className="rounded-xl border bg-card p-3.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2.5">
+                      <Switch checked={slot.enabled} onCheckedChange={(checked) => updateReviewer(idx, { enabled: checked })} />
+                      <Input
+                        value={slot.name}
+                        onChange={(e) => updateReviewer(idx, { name: e.target.value })}
+                        className="h-8 w-44 text-sm font-medium"
+                        placeholder="审查员名称"
+                      />
+                    </div>
+                    {preset.reviewers.length > 1 && (
+                      <Button variant="ghost" size="icon-xs" aria-label="删除审查员" onClick={() => removeReviewer(idx)}>
+                        <Trash2Icon className="size-3.5 text-muted-foreground" />
+                      </Button>
+                    )}
+                  </div>
+                  <div className="mt-3 grid gap-2.5 sm:grid-cols-3">
+                    <div className="space-y-1">
+                      <Label className="text-xs text-muted-foreground">CLI</Label>
+                      <Select
+                        value={slot.role.agent}
+                        onValueChange={(v) => {
+                          const nextAgent = v as Agent
+                          const nextEffort = nextAgent === 'codex' && slot.role.effort === 'max' ? 'xhigh' : slot.role.effort
+                          updateReviewerRole(idx, {
+                            agent: nextAgent,
+                            model: '',
+                            effort: nextEffort,
+                            permissionMode: nextAgent === 'codex' ? 'read-only' : nextAgent === 'claude' ? 'dontAsk' : 'plan',
+                          })
+                        }}
+                      >
+                        <SelectTrigger className="h-8 text-xs">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          {WORKFLOW_AGENTS.map((a) => (
+                            <SelectItem key={a} value={a}>
+                              {agentLabel[a]}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    </div>
+                    <div className="space-y-1">
+                      <Label className="text-xs text-muted-foreground">模型</Label>
+                      <ModelSelect
+                        agent={slot.role.agent}
+                        project={scope}
+                        value={slot.role.model ?? ''}
+                        onChange={(m) => updateReviewerRole(idx, { model: m })}
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <Label className="text-xs text-muted-foreground">推理强度</Label>
+                      <Select
+                        value={slot.role.effort || '__default__'}
+                        onValueChange={(v) => updateReviewerRole(idx, { effort: v === '__default__' ? '' : v })}
+                      >
+                        <SelectTrigger className="h-8 text-xs">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          {effortsForAgent(slot.role.agent).map((e) => (
+                            <SelectItem key={e.value} value={e.value}>
+                              {e.label}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    </div>
+                  </div>
+                </div>
+              ))}
+              <Button variant="outline" size="sm" onClick={addReviewer}>
+                <PlusIcon className="size-3.5" />
+                增加一方审查员
+              </Button>
+            </div>
+          </Section>
+
+          <Section title="并发调度与收敛护栏" desc="特性数与执行单元数无硬上限；最大并发数仅控制同时活跃的 CLI 进程数以保护服务器内存与速率限制。">
+            <div className="grid gap-4 rounded-xl border bg-card p-4 sm:grid-cols-3">
+              <div className="space-y-1.5">
+                <Label htmlFor="wf-max-conc" className="text-xs">
+                  最大同时活跃 CLI 数
+                </Label>
+                <Input
+                  id="wf-max-conc"
+                  type="number"
+                  min={1}
+                  max={32}
+                  value={preset.maxConcurrentAgents}
+                  onChange={(e) => setPreset({ ...preset, maxConcurrentAgents: Math.max(1, Number(e.target.value) || 1) })}
+                  className="h-8 tabular-nums"
+                />
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="wf-max-fix" className="text-xs">
+                  单单元最大修复轮次
+                </Label>
+                <Input
+                  id="wf-max-fix"
+                  type="number"
+                  min={1}
+                  max={10}
+                  value={preset.maxFixRounds}
+                  onChange={(e) => setPreset({ ...preset, maxFixRounds: Math.max(1, Number(e.target.value) || 1) })}
+                  className="h-8 tabular-nums"
+                />
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="wf-max-rb" className="text-xs">
+                  最大无损重设次数
+                </Label>
+                <Input
+                  id="wf-max-rb"
+                  type="number"
+                  min={0}
+                  max={5}
+                  value={preset.maxRollbacks}
+                  onChange={(e) => setPreset({ ...preset, maxRollbacks: Math.max(0, Number(e.target.value) || 0) })}
+                  className="h-8 tabular-nums"
+                />
+              </div>
+            </div>
+
+            <div className="mt-3 space-y-2.5 rounded-xl border bg-card p-4">
+              <div className="flex items-center justify-between gap-4">
+                <div>
+                  <p className="text-sm font-medium">架构拆分后先暂停由我确认（推荐开启）</p>
+                  <p className="text-xs text-muted-foreground">审批架构师拆出的 N 特性 × M 单元与建议测试命令后再批量启动程序员</p>
+                </div>
+                <Switch
+                  checked={preset.requirePlanApproval}
+                  onCheckedChange={(checked) => setPreset({ ...preset, requirePlanApproval: checked })}
+                />
+              </div>
+              <div className="flex items-center justify-between gap-4 border-t pt-2.5">
+                <div>
+                  <p className="text-sm font-medium">新 worktree 开工前运行基线测试冒烟</p>
+                  <p className="text-xs text-muted-foreground">若干净分支测试就挂，自动标为「环境阻塞」而不消耗程序员修复轮次</p>
+                </div>
+                <Switch
+                  checked={preset.runBaselineTests}
+                  onCheckedChange={(checked) => setPreset({ ...preset, runBaselineTests: checked })}
+                />
+              </div>
+            </div>
+          </Section>
+
+          <Section
+            title="Worktree 环境准备与前置测试命令"
+            desc="新建 worktree 缺少被 .gitignore 忽略的产物（如 ui/dist、node_modules）时，可在此配置 setup；未填测试命令时由架构师在计划中建议并经你确认。"
+          >
+            <div className="space-y-4">
+              <CommandStepsEditor
+                title="环境准备步骤（Setup）"
+                steps={preset.setupSteps ?? []}
+                onChange={(s) => updateSteps('setupSteps', s)}
+                placeholderCmd="npm ci && npm run build"
+              />
+              <CommandStepsEditor
+                title="前置测试步骤（Tests）"
+                steps={preset.testSteps ?? []}
+                onChange={(s) => updateSteps('testSteps', s)}
+                placeholderCmd="go test ./..."
+              />
+            </div>
+          </Section>
+
+          <div className="flex items-center gap-3 pt-2">
+            <Button variant="cta" onClick={() => void save()} disabled={saving}>
+              <SaveIcon className="size-3.5" />
+              {saving ? '保存中…' : '保存工作流配置'}
+            </Button>
+          </div>
+        </>
+      )}
+    </div>
+  )
+}
+
+function RoleRow({
+  title,
+  desc,
+  project,
+  value,
+  disallowReadOnly,
+  onChange,
+}: {
+  title: string
+  desc: string
+  project: string
+  value: RoleEndpoint
+  disallowReadOnly?: boolean
+  onChange: (patch: Partial<RoleEndpoint>) => void
+}) {
+  const modes = agentModes[value.agent].filter(
+    (m) => (value.agent === 'agy' ? m !== 'default' : true) && (!disallowReadOnly || (m !== 'plan' && m !== 'read-only')),
+  )
+  return (
+    <div className="rounded-xl border bg-card p-3.5">
+      <div className="mb-3">
+        <p className="text-sm font-medium">{title}</p>
+        <p className="text-xs text-muted-foreground">{desc}</p>
+      </div>
+      <div className="grid gap-2.5 sm:grid-cols-4">
+        <div className="space-y-1">
+          <Label className="text-xs text-muted-foreground">CLI</Label>
+          <Select
+            value={value.agent}
+            onValueChange={(v) => {
+              const a = v as Agent
+              const defMode = disallowReadOnly
+                ? a === 'codex'
+                  ? 'approve-for-me'
+                  : a === 'agy'
+                    ? 'auto'
+                    : 'acceptEdits'
+                : a === 'codex'
+                  ? 'read-only'
+                  : 'plan'
+              const nextEffort = a === 'codex' && value.effort === 'max' ? 'xhigh' : value.effort
+              onChange({ agent: a, model: '', effort: nextEffort, permissionMode: defMode })
+            }}
+          >
+            <SelectTrigger className="h-8 text-xs">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {WORKFLOW_AGENTS.map((a) => (
+                <SelectItem key={a} value={a}>
+                  {agentLabel[a]}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </div>
+        <div className="space-y-1">
+          <Label className="text-xs text-muted-foreground">模型</Label>
+          <ModelSelect agent={value.agent} project={project} value={value.model ?? ''} onChange={(m) => onChange({ model: m })} />
+        </div>
+        <div className="space-y-1">
+          <Label className="text-xs text-muted-foreground">推理强度</Label>
+          <Select value={value.effort || '__default__'} onValueChange={(v) => onChange({ effort: v === '__default__' ? '' : v })}>
+            <SelectTrigger className="h-8 text-xs">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {effortsForAgent(value.agent).map((e) => (
+                <SelectItem key={e.value} value={e.value}>
+                  {e.label}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </div>
+        <div className="space-y-1">
+          <Label className="text-xs text-muted-foreground">权限档位</Label>
+          <Select value={value.permissionMode || modes[0]} onValueChange={(v) => onChange({ permissionMode: v })}>
+            <SelectTrigger className="h-8 text-xs">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {modes.map((m) => (
+                <SelectItem key={m} value={m}>
+                  {m}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+const DEFAULT_MODEL = '__default__' // Select 的选项值不能是空串；存的时候还是空串（= CLI 自己的默认）
+
+// 模型下拉：选项是这台机器上那个 CLI 报的模型（/api/catalog，和输入框下面、设置 → 对话用的是同一份），
+// 常用的几个直接列，其余收在「更多」里（components/model-options.tsx）。目录里的 default 不单列，并进最上面的「默认」。
+// 存的值可能是全名（预设里的 claude-fable-5-2），目录里那一项却是别名（fable）：按全名认出是哪一项来打勾，存的值不动；
+// 认不出来的（这台机器的 CLI 没报这个模型）也列出来，不然下拉里看不到现在选的是什么
+function ModelSelect({ agent, project, value, onChange }: { agent: Agent; project: string; value: string; onChange: (v: string) => void }) {
+  const catalog = useCatalog(project, agent)
+  const all = catalog?.models ?? []
+  const def = all.find((m) => m.value === 'default')
+  const models = all.filter((m) => m.value !== 'default')
+  const isDefault = !value || value === 'default'
+  const match = isDefault
+    ? undefined
+    : (models.find((m) => m.value === value) ?? models.find((m) => !!m.resolvedModel && sameModel(m.resolvedModel, value)))
+  const selected = isDefault ? DEFAULT_MODEL : (match?.value ?? value)
+  const picker = useModelSelect(agent, models, selected, (v) => onChange(v === DEFAULT_MODEL ? '' : v))
+  const defName = def ? optionName(def) : ''
+  const label = isDefault ? `默认${defName ? `（${defName}）` : ''}` : match ? optionName(match) : modelName(value, catalog)
+  return (
+    <Select value={selected} {...picker.select}>
+      <SelectTrigger className="h-8 w-full text-xs">
+        <SelectValue>
+          <span className="truncate">{label}</span>
+        </SelectValue>
+      </SelectTrigger>
+      <SelectContent>
+        <ModelOption value={DEFAULT_MODEL} title="默认" hint={defName ? `${agentLabel[agent]} 自己的默认：${defName}` : `${agentLabel[agent]} 自己的默认模型`} />
+        <SelectSeparator />
+        {picker.main.map((m) => (
+          <ModelOption key={m.value} value={m.value} title={optionName(m)} hint={m.description} />
+        ))}
+        {!catalog && <div className="px-2.5 py-2 text-xs text-muted-foreground">正在问 {agentLabel[agent]} 有哪些模型…</div>}
+        {catalog && !models.length && <div className="px-2.5 py-2 text-xs text-muted-foreground">这台机器上的 {agentLabel[agent]} 没报模型列表</div>}
+        {!isDefault && !match && <ModelOption value={value} title={modelName(value, catalog)} hint="这台机器上的 CLI 没报这个模型" />}
+        <MoreModelsItem count={picker.more.length} expanded={picker.expanded} />
+        {picker.expanded && picker.more.map((m) => <ModelOption key={m.value} value={m.value} title={optionName(m)} hint={m.description} />)}
+      </SelectContent>
+    </Select>
+  )
+}
+
+function ModelOption({ value, title, hint }: { value: string; title: string; hint?: string }) {
+  return (
+    <SelectItem value={value}>
+      <span className="grid">
+        <span>{title}</span>
+        {hint && <span className="text-xs text-muted-foreground">{hint}</span>}
+      </span>
+    </SelectItem>
+  )
+}
+
+function CommandStepsEditor({
+  title,
+  steps,
+  onChange,
+  placeholderCmd,
+}: {
+  title: string
+  steps: CommandStep[]
+  onChange: (steps: CommandStep[]) => void
+  placeholderCmd: string
+}) {
+  function add() {
+    onChange([...steps, { name: '', cwd: '', argv: ['sh', '-c', ''], timeoutSeconds: 300 }])
+  }
+  function update(idx: number, patch: Partial<CommandStep>) {
+    const next = steps.slice()
+    next[idx] = { ...next[idx], ...patch }
+    onChange(next)
+  }
+  function cmdText(st: CommandStep) {
+    if (st.argv.length === 3 && st.argv[0] === 'sh' && st.argv[1] === '-c') return st.argv[2]
+    return st.argv.join(' ')
+  }
+  return (
+    <div className="rounded-xl border bg-card p-3.5">
+      <div className="mb-2.5 flex items-center justify-between gap-2">
+        <span className="text-sm font-medium">{title}</span>
+        <Button variant="outline" size="xs" onClick={add}>
+          <PlusIcon className="size-3" />
+          添加步骤
+        </Button>
+      </div>
+      {steps.length === 0 ? (
+        <p className="text-xs text-muted-foreground">暂未配置步骤</p>
+      ) : (
+        <div className="space-y-2">
+          {steps.map((st, idx) => (
+            <div key={idx} className="grid gap-2 sm:grid-cols-[120px_1fr_90px_auto]">
+              <Input
+                value={st.cwd ?? ''}
+                onChange={(e) => update(idx, { cwd: e.target.value })}
+                placeholder="相对目录 (如 server)"
+                className="h-8 font-mono text-xs"
+              />
+              <Input
+                value={cmdText(st)}
+                onChange={(e) => update(idx, { argv: ['sh', '-c', e.target.value], name: e.target.value.slice(0, 32) })}
+                placeholder={placeholderCmd}
+                className="h-8 font-mono text-xs"
+              />
+              <Input
+                type="number"
+                min={10}
+                max={3600}
+                value={st.timeoutSeconds || 300}
+                onChange={(e) => update(idx, { timeoutSeconds: Number(e.target.value) || 300 })}
+                className="h-8 font-mono text-xs tabular-nums"
+                title="超时秒数"
+              />
+              <Button variant="ghost" size="icon-xs" aria-label="删除步骤" onClick={() => onChange(steps.filter((_, i) => i !== idx))}>
+                <Trash2Icon className="size-3.5 text-muted-foreground" />
+              </Button>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  )
+}

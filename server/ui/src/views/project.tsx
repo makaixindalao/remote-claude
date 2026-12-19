@@ -8,6 +8,7 @@ import {
   EyeIcon,
   EyeOffIcon,
   GitBranchIcon,
+  LayersIcon,
   PlusIcon,
   SquareTerminalIcon,
   Trash2Icon,
@@ -23,7 +24,10 @@ import { GitBar } from '@/components/git-status'
 import { PageHeader } from '@/components/page-header'
 import { StartComposer } from '@/components/start-composer'
 import { StatusDot, statusLabel } from '@/components/state-dot'
+import { WorkflowCreateDialog } from '@/components/workflow-create-dialog'
+import { WorkflowTaskCard } from '@/components/workflow-task-card'
 import { useData } from '@/hooks/use-data'
+import { useWorkflowList } from '@/hooks/use-workflows'
 import { AGENTS, agentLabel, agentOf, type Agent } from '@/lib/agents'
 import { api, type SessionInfo } from '@/lib/api'
 import { timeAgo } from '@/lib/format'
@@ -36,7 +40,9 @@ type Filter = 'active' | 'archived' | 'all'
 
 export function ProjectView({ project }: { project: string }) {
   const { projects, agents, loaded, archiveSession, deleteSession, hideProject } = useData()
+  const { tasks: workflowTasks, refresh: refreshWorkflows } = useWorkflowList(project)
   const p = projects.find((x) => x.name === project)
+  const [createOpen, setCreateOpen] = useState(false)
   const [filter, setFilter] = useState<Filter>('active')
   const [only, setOnly] = useState<Agent | 'all'>('all')
   const [sessions, setSessions] = useState<SessionInfo[] | null>(null)
@@ -83,6 +89,11 @@ export function ProjectView({ project }: { project: string }) {
     <>
       <PageHeader title={project} subtitle={p && [p.hidden && '已隐藏', p.path].filter(Boolean).join(' · ')}>
         {/* 新对话：每次新开一个 tmux 会话（claude 是网页对话）；「终端」接回这个项目共用的那个（和 Mac 上 scc 是同一个） */}
+        {p?.exists && (
+          <Button variant="outline" size="sm" onClick={() => setCreateOpen(true)}>
+            <LayersIcon /> <span className="hidden @2xl/header:inline">新建任务</span>
+          </Button>
+        )}
         {p?.exists && (
           <Button variant="cta" size="sm" asChild>
             <a href={href.newSession(project)}>
@@ -136,6 +147,7 @@ export function ProjectView({ project }: { project: string }) {
           </DropdownMenu>
         )}
       </PageHeader>
+      <WorkflowCreateDialog open={createOpen} onOpenChange={setCreateOpen} defaultProject={project} />
       {loaded && !p ? (
         <NotFound
           title={`找不到项目「${project}」`}
@@ -152,6 +164,21 @@ export function ProjectView({ project }: { project: string }) {
           <div className="mx-auto max-w-3xl p-4 md:p-8">
             {/* 代码在机器之间靠 git 走：这台上的这份和远端差多少 */}
             {p?.exists && <GitBar project={project} className="mb-5" />}
+            {workflowTasks.length > 0 && (
+              <section className="mb-6 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <h2 className="text-sm font-medium text-muted-foreground tabular-nums">多角色编排任务 · {workflowTasks.length}</h2>
+                  <Button variant="ghost" size="xs" onClick={() => setCreateOpen(true)}>
+                    <PlusIcon className="size-3.5" /> 新建任务
+                  </Button>
+                </div>
+                <div className="grid gap-3 sm:grid-cols-2">
+                  {workflowTasks.map((t) => (
+                    <WorkflowTaskCard key={t.id} task={t} showProject={false} onDeleted={() => void refreshWorkflows()} />
+                  ))}
+                </div>
+              </section>
+            )}
             <div className="relative isolate mb-5 inline-flex rounded-xl bg-muted p-1">
               {/* 选中的那格底下垫的底，换一格时滑过去 */}
               <Glide selector='[aria-pressed="true"]' className="bg-background shadow-xs" />
