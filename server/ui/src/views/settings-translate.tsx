@@ -421,7 +421,8 @@ export function TranslateSettings() {
   )
 }
 
-function SecretInput({
+// 密钥输入框：存着的不回显，留空 = 不动它。语音那一页也用（settings-voice.tsx）
+export function SecretInput({
   value,
   hasSaved,
   savedHint,
@@ -470,7 +471,7 @@ function SecretInput({
   )
 }
 
-function Choice({ value, title, hint }: { value: string; title: string; hint: string }) {
+export function Choice({ value, title, hint }: { value: string; title: string; hint: string }) {
   return (
     <label className="flex cursor-pointer items-center gap-3.5 rounded-xl border px-4 py-3 transition-colors hover:bg-muted/50 has-data-[state=checked]:border-primary has-data-[state=checked]:bg-primary/5">
       <RadioGroupItem value={value} />

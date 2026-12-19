@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
 import {
   ArrowUpIcon,
   ChevronDownIcon,
@@ -22,6 +22,7 @@ import { Select, SelectContent, SelectItem, SelectSeparator, SelectTrigger } fro
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle, SheetTrigger } from '@/components/ui/sheet'
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
+import { VoiceButton } from '@/components/voice-button'
 import { agentLabel, agentModes, dangerMode, modeHint, type Agent } from '@/lib/agents'
 import type { Catalog, CommandInfo, ModelInfo } from '@/lib/api'
 import { caretEdges } from '@/lib/caret'
@@ -32,10 +33,12 @@ import type { Settings } from '@/lib/prefs'
 import { modeColor } from '@/lib/palette'
 import { usePane } from '@/lib/panes'
 import { cn } from '@/lib/utils'
+import { useVoiceConfig, useVoiceInput } from '@/lib/voice'
 
 // 输入框：打 / 弹出斜杠命令菜单（CLI 报的全部命令 + 网页自己的几个），
 // 下面一排是模型 / effort / 权限模式（项目页上开新对话时，最前面还有选哪个 CLI）。新对话、续会话、聊天中共用这一个。
 // 文件和图片可以粘贴、拖进窗口、点回形针选，选中就开始传，发的时候等它们传完（见 attachments.tsx）。
+// 点麦克风可以用说的：认出来的字放到光标那里，不自动发（见 lib/voice.ts）。
 // 三样都显示具体的值：模型是 Opus 5.5 (1M) 而不是「Default」，effort 没选也写出实际用的那一档；
 // 对话里实际回复的模型和选的不一样（被降级）时，模型那一格标黄。
 
@@ -231,12 +234,66 @@ export function Composer({
   }, [fill?.seq])
 
   function recall(value: string) {
+    settleVoice()
     setText(value)
     setDismissed(true) // 翻出来的 /命令 不要弹菜单
     requestAnimationFrame(() => {
       const el = ref.current
       if (el) el.selectionStart = el.selectionEnd = el.value.length
     })
+  }
+
+  // 语音输入（lib/voice.ts）：认出来的字放到光标那里（选中了一段就换掉那一段），不自动发。
+  // 浏览器自带的识别边说边出字：开口那一刻记下光标前后各是什么（voiceAt），之后每次拿新的全文重拼中间那一段
+  const voiceCfg = useVoiceConfig()
+  const voiceAt = useRef<{ before: string; after: string } | null>(null)
+  // 字换好以后光标放哪：识别结果多半是在 React 的事件外面到的（录音、请求回来），等新的字真画上去了再放，
+  // 不然浏览器把字换掉的时候又把光标挪到最后
+  const caretTo = useRef<{ pos: number; focus: boolean } | null>(null)
+  useLayoutEffect(() => {
+    const el = ref.current
+    const want = caretTo.current
+    if (!el || !want) return
+    caretTo.current = null
+    el.selectionStart = el.selectionEnd = want.pos
+    if (want.focus) el.focus()
+  }, [text])
+  function setTextAt(value: string, pos: number, focus = false) {
+    caretTo.current = { pos, focus }
+    setText(value)
+  }
+  function caretSplit() {
+    const el = ref.current
+    const v = el?.value ?? text
+    return { before: v.slice(0, el?.selectionStart ?? v.length), after: v.slice(el?.selectionEnd ?? v.length) }
+  }
+  function putSaid(at: { before: string; after: string }, said: string, done: boolean) {
+    // 英文单词挨着英文单词才补空格，中文不用
+    const gap = (a: string, b: string) => (/[A-Za-z0-9.,;:!?]$/.test(a) && /^[A-Za-z0-9]/.test(b) ? ' ' : '')
+    const head = at.before + gap(at.before, said) + said
+    setTextAt(head + gap(said, at.after) + at.after, head.length, done && !touch)
+    setDismissed(true) // 说出来的话以 / 开头也不弹命令菜单
+    setHIdx(-1)
+  }
+  const voice = useVoiceInput({
+    onLive: (said) => putSaid((voiceAt.current ??= caretSplit()), said, false),
+    onDone: (said) => {
+      putSaid(voiceAt.current ?? caretSplit(), said, true)
+      voiceAt.current = null
+    },
+    onAbort: (why) => {
+      const at = voiceAt.current
+      voiceAt.current = null
+      if (!at || why !== 'cancel') return
+      // Esc：边说边出的那些字也不要了，光标回到开口时的位置
+      setTextAt(at.before + at.after, at.before.length)
+    },
+  })
+  // 边说边出字的时候输入框被别的改了（自己动手打字、发出去了、翻历史）：到此为止，已经出来的字就算打进去的
+  function settleVoice() {
+    if (!voiceAt.current) return
+    voiceAt.current = null
+    voice.cancel()
   }
 
   // 只在敲命令名的时候弹菜单：以 / 开头、还没打空格
@@ -269,6 +326,7 @@ export function Composer({
 
   // 发出去了就清空。草稿当场删掉，不等下一次渲染：新对话发完马上跳到对话页，这个输入框等不到那一次
   function clearText() {
+    settleVoice()
     setText('')
     if (draftKey) saveDraft(draftKey, '')
   }
@@ -429,6 +487,7 @@ export function Composer({
             value={text}
             autoFocus={autoFocus && !touch && pane.focused}
             onChange={(e) => {
+              settleVoice()
               setText(e.target.value)
               setDismissed(false)
               setHIdx(-1)
@@ -480,6 +539,7 @@ export function Composer({
                   <kbd className="rounded border bg-muted px-1.5 font-mono text-3xs">Tab</kbd> 采纳建议
                 </button>
               )}
+              {voiceCfg.enabled && <VoiceButton voice={voice} disabled={disabled} />}
               {running && onInterrupt && (
                 <Button
                   size="icon-sm"

@@ -502,6 +502,27 @@ rcweb 起的 Claude 会报自己的状态：起的时候用 `--settings` 额外�
 - **终端页**：传完把服务器上的路径打进终端（空格之类用反斜杠转义，和把文件拖进本地终端一样），跟着写你要它干什么就行。
   Claude 看到图片路径会直接当成图片附上（`[Image #1]`）。
 
+## 语音输入
+
+对话输入框右下角的麦克风：点一下开始说，再点一下说完，认出来的字放到光标那里（选中了一段就换掉那一段），看一眼再发，不会自动发出去。
+说着的时候前面走着时间，按 Esc 不要了（浏览器自带的识别边说边出的字也一起收回）；最长一次 5 分钟，到点自己停下去识别。
+
+Claude Code、Codex 这些 CLI 只收文字，所以话都是先在网页这头转成文字。识别引擎在「设置 → 语音」里选，三种：
+
+- **浏览器自带**（默认）：Web Speech API，边说边出字，不用配。声音由浏览器交给它自家的服务（Chrome 走 Google，Safari 走 Apple），
+  不经过 rcweb；Chrome 在国内连不上它的服务时会报「连不上」，换下面两种。Firefox 大多没有它。
+- **转写接口**：OpenAI 兼容的 `/audio/transcriptions`。快捷填入 OpenAI（`gpt-transcribe`）、Groq（`whisper-large-v3-turbo`）、
+  硅基流动（`FunAudioLLM/SenseVoiceSmall`），自己起的 whisper 服务也行。
+- **能听音频的对话模型**：OpenAI 兼容的 `/chat/completions`，录音放在 `input_audio` 里。快捷填入 Gemini（`gemini-3.5-flash-lite`，
+  它的兼容接口没有转写那个地址，只能走这条）、OpenAI（`gpt-audio-1.5`）。中英文混着说、技术名词认得准，口头语会顺手去掉。
+
+后两种是网页录音、转成 16kHz 单声道 WAV，传到主机（`POST /api/voice/transcribe`），主机带上密钥转给接口 —— 密钥只存在主机的
+`settings.json`（`voice`），页面上不回显；录音不落盘。「常用词」填项目名、术语（空格隔开），帮它把这些词认对；
+「说一句试试」用表单里还没保存的值录一句，看认出来的是什么。语言选「自动」或者指定一种，中英文混着说选中文。
+
+浏览器只在 https 或 localhost 下给用麦克风：用 `http://<VPS IP>:7681` 打开的话点麦克风会提示，换 Tailscale（自带 https）或者配上证书。
+手机上也可以直接用输入法键盘上的语音键，那个不归这里管；不想要麦克风可以在设置里关掉。
+
 ## Codex、Grok 和 Antigravity
 
 VPS 上装了 `codex`（OpenAI Codex CLI）、`grok`（Grok Build）或 `agy`（Google 的 Antigravity CLI），新对话里就能选它们，
@@ -682,6 +703,10 @@ effort 还可以「跟着模型」（不指定，用模型自己的那一档）�
 （发出去的那句：斜杠命令，或者一句常说的话，比如「继续」）。直接在格子里改，离开格子或者按回车就存，Esc 不改了；命令删空了会退回原来的，
 要去掉用删除。能加（最多 24 条）、删、上移下移；删除和「恢复默认」不问，提示条上有「撤销」。删光了那一排就不显示。
 存在机器上（`settings.json` 的 `quickCommands`），手机和电脑是同一套，每台机器各一份。
+
+### 语音
+
+`#/settings/voice`：输入框上显不显示麦克风、说哪种语言、用哪个识别引擎，见上面「语音输入」。存在主机上，所有机器、所有浏览器共用一套。
 
 ### 通知
 

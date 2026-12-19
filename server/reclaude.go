@@ -55,6 +55,8 @@ type Settings struct {
 	MachineOrder []string `json:"machineOrder,omitempty"`
 	// 自动翻译英文思考过程和模型回复（只存在主机上，所有机器共用，见 translate.go）
 	Translate *TranslateConfig `json:"translate,omitempty"`
+	// 语音输入：说话转成文字放进输入框（只存在主机上，所有机器共用，见 voice.go）
+	Voice *VoiceConfig `json:"voice,omitempty"`
 }
 
 type settingsStore struct {
