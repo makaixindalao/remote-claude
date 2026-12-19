@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unicode"
 )
 
 // 方式 2 执行器层：纯 Go 直连三家 CLI 的原生结构化流协议（零外部 Node/ACP 桥依赖）
@@ -641,22 +642,102 @@ func (c *claudeStreamSession) Close() error {
 // ============================================================================
 
 // agy 无头运行（-p）时没法弹窗要命令权限：没在 permissions.allow 里的 run_command 会被直接拒掉，
-// 而且整轮立刻结束（result 仍是 SUCCESS、response 为空，只多一个 denied_actions）。
+// 而且整轮立刻结束（result 仍是 SUCCESS，response 只有被拒前说的那句开场白、可能为空，另带 denied_actions）。
 // PM / 架构师 / 审查员都跑在 plan + --sandbox 下，沙箱在系统层面挡写文件，agy 自己也会拦 find -delete、重定向这类写法，
 // 所以这里放一份常用只读命令白名单（按词前缀匹配，复合命令逐段检查）。
 // 注意 --settings 里的 permissions 会整个替换用户 settings.json 里那份 allow，正好不把用户给交互会话开的部署类命令带进来。
+// 另外 agy 1.6.1 不管白名单怎么写都直接放行 `cd 任意目录`（实测）。白名单本来也管不住读哪个目录（cat 绝对路径就能读别处），
+// 它只管「能跑哪些命令」；写入靠沙箱挡。
 var agyPlanReadOnlyCommands = []string{
 	"ls", "cat", "head", "tail", "wc", "pwd", "tree", "file", "stat", "du", "which", "echo",
 	"basename", "dirname", "realpath", "sort", "uniq", "cut", "diff", "cmp", "jq", "nl", "column",
 	"grep", "egrep", "fgrep", "rg", "find", "fd",
-	"git log", "git show", "git diff", "git status", "git ls-files", "git ls-tree", "git grep",
-	"git blame", "git rev-parse", "git describe", "git shortlog", "git cat-file", "git merge-base", "git rev-list",
 }
 
-func agyPlanReadOnlySettings() string {
-	allow := make([]string, 0, len(agyPlanReadOnlyCommands))
+var agyPlanReadOnlyGitSubcommands = []string{
+	"log", "show", "diff", "status", "ls-files", "ls-tree", "grep",
+	"blame", "rev-parse", "describe", "shortlog", "cat-file", "merge-base", "rev-list",
+}
+
+// agyGitCDirs 给 `git -C <dir> <子命令>` 白名单挑目录：`.`、工作目录的真实路径（agy 报给模型的 cwd 就是它），
+// 以及调用方传进来的字面绝对路径；每个都要和系统实际进入的目录是同一个（os.SameFile）才放，目录进不去就只放 `.`。
+// 真实路径要在真实 cwd 上逐段解析链接：`filepath.Abs` 用的 $PWD 可能经过符号链接，又会先按字面消掉 `..`，
+// 碰上「链接/..」会算到别的目录去。
+// 路径只允许字母、数字和 `/._-`，别的一律不生成——没核实过 agy 怎么解析带特殊字符的规则，
+// 宁可让模型被拒后改用内置工具，也不冒规则被截短放宽的险。
+func agyGitCDirs(workDir string) []string {
+	dirs := []string{"."}
+	if workDir == "" {
+		return dirs
+	}
+	target, err := os.Stat(workDir)
+	if err != nil {
+		return dirs
+	}
+	var cands []string
+	add := func(p string) {
+		if !filepath.IsAbs(p) {
+			return
+		}
+		p = filepath.Clean(p)
+		for _, c := range cands {
+			if c == p {
+				return
+			}
+		}
+		if fi, err := os.Stat(p); err == nil && os.SameFile(fi, target) {
+			cands = append(cands, p)
+		}
+	}
+	full := workDir
+	if !filepath.IsAbs(full) {
+		if wd, err := os.Getwd(); err == nil {
+			if rwd, err := filepath.EvalSymlinks(wd); err == nil {
+				full = rwd + string(filepath.Separator) + workDir
+			}
+		}
+	}
+	if real, err := filepath.EvalSymlinks(full); err == nil {
+		add(real)
+	}
+	if lex, err := filepath.Abs(workDir); err == nil {
+		add(lex)
+	}
+	for _, d := range cands {
+		if agyRulePathSafe(d) {
+			dirs = append(dirs, d)
+		}
+	}
+	return dirs
+}
+
+func agyRulePathSafe(p string) bool {
+	if p == "" {
+		return false
+	}
+	for _, r := range p {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) || unicode.IsMark(r) || strings.ContainsRune("/._-", r) {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+// agyPlanReadOnlySettings 生成只读白名单。agy 的白名单只认字面前缀、不支持通配符，
+// 模型又很爱写 `git -C <仓库绝对路径> log`，所以把工作目录原样拼进 `git -C <dir> <子命令>`；
+// 只放这一个目录，不放任意 `git -C`，免得 `git -C 别处 push` 之类也跟着过。
+func agyPlanReadOnlySettings(workDir string) string {
+	dirs := agyGitCDirs(workDir)
+	allow := make([]string, 0, len(agyPlanReadOnlyCommands)+len(agyPlanReadOnlyGitSubcommands)*(1+len(dirs)))
 	for _, c := range agyPlanReadOnlyCommands {
 		allow = append(allow, "command("+c+")")
+	}
+	for _, sub := range agyPlanReadOnlyGitSubcommands {
+		allow = append(allow, "command(git "+sub+")")
+		for _, d := range dirs {
+			allow = append(allow, "command(git -C "+d+" "+sub+")")
+		}
 	}
 	raw, _ := json.Marshal(map[string]any{"permissions": map[string]any{"allow": allow}})
 	return string(raw)
@@ -686,6 +767,138 @@ func agyDeniedToolTarget(toolName string, info json.RawMessage) (string, bool) {
 // agyMaxDeniedContinues 一轮里因命令被自动拒绝而替模型续跑的最多次数
 const agyMaxDeniedContinues = 3
 
+// agyAttempt 记一次实际请求（原消息或一次续跑）里和「是不是被权限检查掐断」有关的信号。
+//
+// 实测 agy 1.6.1：
+//   - 命令被拒时整轮立刻收掉，被拒的工具步骤以 ERROR 收尾，之后不再有正文；
+//     result.response 是被拒前说的那句开场白（没说就是空），所以不能拿 response 空不空判断。
+//   - denied_actions 是整个会话累计的，拒过一次之后每轮都带着，哪怕这一轮正常答完了。
+//
+// 所以看「收尾形态」：被拒的一轮停在出错的命令上；正常的一轮最后是正文。
+// 实测 text_delta 只出现在 agent_response 步骤上，只有它算模型的正文；命令非零退出是 DONE 不是 ERROR。
+type agyAttempt struct {
+	denied     []string       // 本次被权限检查拒掉的命令
+	stepTools  map[int]string // step_index → 工具名（ERROR 事件没带 tool_name 时用 ACTIVE 时记下的）
+	errSteps   map[int]bool   // 已处理过的出错步骤（按 step_index 去重，重复下发的 ERROR 不再改状态）
+	deniedTail bool           // 认得出的被拒之后模型还没再说过话
+	cmdErrTail bool           // run_command 出错（文案认不出是不是被拒）之后模型还没再说过话，期间也没有认得出的被拒
+	lastErrCmd string         // 那次出错的命令，续跑提示里列出来
+	text       strings.Builder
+}
+
+func newAgyAttempt() *agyAttempt {
+	return &agyAttempt{stepTools: map[int]string{}, errSteps: map[int]bool{}}
+}
+
+func (s *agyAttempt) onText(stepType, delta string) {
+	if stepType != "" && stepType != "agent_response" {
+		return
+	}
+	s.text.WriteString(delta)
+	if strings.TrimSpace(delta) != "" {
+		s.deniedTail = false
+		s.cmdErrTail = false
+	}
+}
+
+// onToolStep 处理每个工具步骤事件（不管带没带 tool_name），出错的交给 onToolError。
+func (s *agyAttempt) onToolStep(stepIndex int, state, toolName string, info json.RawMessage) {
+	if toolName == "" {
+		toolName = s.stepTools[stepIndex]
+	}
+	if toolName == "" {
+		var ti struct {
+			Name string `json:"name"`
+		}
+		if json.Unmarshal(info, &ti) == nil {
+			toolName = ti.Name
+		}
+	}
+	if toolName != "" {
+		s.stepTools[stepIndex] = toolName
+	}
+	if state == "ERROR" {
+		s.onToolError(stepIndex, toolName, info)
+	}
+}
+
+func (s *agyAttempt) onToolError(stepIndex int, toolName string, info json.RawMessage) {
+	if s.errSteps[stepIndex] {
+		return
+	}
+	s.errSteps[stepIndex] = true
+	if d, ok := agyDeniedToolTarget(toolName, info); ok {
+		s.denied = append(s.denied, d)
+		s.deniedTail = true
+		s.cmdErrTail = false // 之前认不出的那次出错不再列成「被拒」，免得模型连本来能用的命令也不敢用
+		return
+	}
+	// 只有命令出错可能是认不出文案的被拒；read_file 找不到文件这类普通出错不算
+	if toolName == "run_command" {
+		s.cmdErrTail = true
+		s.lastErrCmd = agyCommandLine(info)
+	}
+}
+
+// wasDenied 判断这次请求是不是被权限检查掐断了。
+// 认得出的被拒：之后模型没再说话就算（说了就是它自己绕过去了）。
+// 否则只要这次有过被拒迹象（认得出的被拒或带 denied_actions）：停在出错的命令上，
+// 或者有工具出过错、整次又什么都没产出，才算——只调了成功的工具、没说话的不算命令被拒。
+func (s *agyAttempt) wasDenied(deniedActions int, response string) bool {
+	if s.deniedTail {
+		return true
+	}
+	if len(s.denied) == 0 && deniedActions == 0 {
+		return false
+	}
+	if s.cmdErrTail {
+		return true
+	}
+	return len(s.errSteps) > 0 && strings.TrimSpace(response) == "" && strings.TrimSpace(s.text.String()) == ""
+}
+
+// deniedList 是续跑提示和界面里要列出的被拒命令：认得出的那些，再加上停在出错命令上时的那条。
+func (s *agyAttempt) deniedList() []string {
+	out := append([]string(nil), s.denied...)
+	if s.cmdErrTail && s.lastErrCmd != "" {
+		for _, d := range out {
+			if d == s.lastErrCmd {
+				return out
+			}
+		}
+		out = append(out, s.lastErrCmd)
+	}
+	return out
+}
+
+// finalText 是这次请求要交给上层的回复：优先 result.response，空的话用本次流出来的正文（不含之前被拒那几次的）。
+func (s *agyAttempt) finalText(response string) string {
+	if strings.TrimSpace(response) != "" {
+		return response
+	}
+	return s.text.String()
+}
+
+// exitText 是进程中途退出时交给上层的文本。sendTurnManaged 靠 Text 空不空区分「--resume 一启动就退」和「跑到一半断了」，
+// 续跑换了新缓冲后这次还没说过话的话要退回之前最近一次非空的回复，免得被当成秒退、在新会话里把原请求重跑一遍。
+func (s *agyAttempt) exitText(prevResp string) string {
+	if strings.TrimSpace(s.text.String()) != "" {
+		return s.text.String()
+	}
+	return prevResp
+}
+
+func agyCommandLine(info json.RawMessage) string {
+	var ti struct {
+		Parameters map[string]any `json:"parameters"`
+	}
+	if json.Unmarshal(info, &ti) != nil {
+		return ""
+	}
+	cl, _ := ti.Parameters["CommandLine"].(string)
+	return strings.TrimSpace(cl)
+}
+
 func agyDeniedContinuePrompt(denied []string, planMode bool) string {
 	var b strings.Builder
 	b.WriteString("[系统提示] 刚才的命令被自动拒绝了：当前是无头运行，没法弹窗向用户申请命令权限，这一步没有执行。")
@@ -698,6 +911,7 @@ func agyDeniedContinuePrompt(denied []string, planMode bool) string {
 	b.WriteString("不要重试这些命令，也不要换个写法绕过。请改用内置工具（view_file、list_dir、grep_search、find_by_name）继续完成刚才的任务。")
 	if planMode {
 		b.WriteString("单条只读命令（ls、cat、head、grep、rg、find、git log / show / diff / status 等）可以直接用，别用管道或 && 串上不在这个范围里的命令。")
+		b.WriteString("命令本来就在当前工作目录执行，git 直接写 `git log ...` 就行，不用加 `-C`。")
 	}
 	b.WriteString("如果确实非跑某条命令不可，就在回复里说明需要哪条命令、为什么，然后结束本轮。")
 	return b.String()
@@ -738,7 +952,7 @@ func startAgyStreamSession(ctx context.Context, bin string, opts StreamStartOpts
 	case "bypassPermissions":
 		args = append(args, "--dangerously-skip-permissions")
 	case "plan":
-		args = append(args, "--mode", "plan", "--sandbox", "--settings", agyPlanReadOnlySettings())
+		args = append(args, "--mode", "plan", "--sandbox", "--settings", agyPlanReadOnlySettings(opts.WorkDir))
 	case "accept-edits", "acceptEdits":
 		args = append(args, "--mode", "accept-edits")
 	case "", "auto":
@@ -881,7 +1095,6 @@ func (a *agyStreamSession) SendTurn(ctx context.Context, text string) (StreamTur
 	}
 
 	var curMsgID string
-	var textBuf strings.Builder
 	finishMsg := func() {
 		if curMsgID != "" && a.opts.CB.OnMsgDone != nil {
 			a.opts.CB.OnMsgDone(curMsgID)
@@ -889,8 +1102,9 @@ func (a *agyStreamSession) SendTurn(ctx context.Context, text string) (StreamTur
 		curMsgID = ""
 	}
 	defer finishMsg()
-	// 本轮（含替模型续跑的几次）里被无头权限检查拒掉的命令
-	var denied []string
+	// 当前这次实际请求（原消息或某次续跑）的正文与被拒信号；每次续跑换一个新的
+	att := newAgyAttempt()
+	lastResp := "" // 之前被拒的那几次里最近一次非空的回复，进程中途退出 / 写不进 stdin 时兜底用，见 exitText
 	continues := 0
 
 	for {
@@ -912,7 +1126,7 @@ func (a *agyStreamSession) SendTurn(ctx context.Context, text string) (StreamTur
 				if errMsg == "" {
 					errMsg = "agy 进程提前退出"
 				}
-				return StreamTurnResult{SessionID: a.SessionID(), Text: textBuf.String(), IsError: true, Error: errMsg}, errors.New(errMsg)
+				return StreamTurnResult{SessionID: a.SessionID(), Text: att.exitText(lastResp), IsError: true, Error: errMsg}, errors.New(errMsg)
 			}
 			line = strings.TrimSpace(line)
 			if !strings.HasPrefix(line, "{") {
@@ -985,10 +1199,14 @@ func (a *agyStreamSession) SendTurn(ctx context.Context, text string) (StreamTur
 					} else if a.opts.CB.OnDelta != nil {
 						a.opts.CB.OnDelta(curMsgID, su.TextDelta)
 					}
-					textBuf.WriteString(su.TextDelta)
+					att.onText(su.StepType, su.TextDelta)
 				}
 				if su.StepType == "agent_response" && su.State == "DONE" {
 					finishMsg()
+				}
+				if su.StepType == "tool" {
+					// 被拒判定不依赖 tool_name：ERROR 事件没带的话用同一步骤 ACTIVE 时的或 tool_info 里的
+					att.onToolStep(su.StepIndex, su.State, su.ToolName, su.ToolInfo)
 				}
 				if su.StepType == "tool" && su.ToolName != "" {
 					finishMsg()
@@ -1008,11 +1226,6 @@ func (a *agyStreamSession) SendTurn(ctx context.Context, text string) (StreamTur
 							Text:     oneLine(string(su.ToolInfo), 220),
 							At:       time.Now().UnixMilli(),
 						})
-					}
-					if su.State == "ERROR" {
-						if d, ok := agyDeniedToolTarget(su.ToolName, su.ToolInfo); ok {
-							denied = append(denied, d)
-						}
 					}
 					if su.ToolName == "invoke_subagent" {
 						subID := fmt.Sprintf("agy-step-%d", su.StepIndex)
@@ -1041,10 +1254,7 @@ func (a *agyStreamSession) SendTurn(ctx context.Context, text string) (StreamTur
 					continue
 				}
 				finishMsg()
-				resp := ev.Result.Response
-				if resp == "" {
-					resp = textBuf.String()
-				}
+				resp := att.finalText(ev.Result.Response)
 				stUpper := strings.ToUpper(strings.TrimSpace(ev.Result.Status))
 				isErr := stUpper == "ERROR" || stUpper == "CANCELED" || stUpper == "CANCELLED" || stUpper == "INTERRUPTED" || ev.Result.Error != ""
 				errText := ev.Result.Error
@@ -1053,7 +1263,9 @@ func (a *agyStreamSession) SendTurn(ctx context.Context, text string) (StreamTur
 				}
 				// 无头模式下命令被自动拒绝时 agy 会直接收掉整轮（仍报 SUCCESS），模型根本没机会接着干。
 				// 这里替它续一句话让它换只读工具接着做；续够次数还被拒就当出错报上去，别把半截开场白当成回复。
-				if !isErr && (len(ev.Result.DeniedActions) > 0 || len(denied) > 0) {
+				// denied_actions 是会话累计的、response 被拒时也可能有开场白，判断规则见 agyAttempt.wasDenied。
+				if !isErr && att.wasDenied(len(ev.Result.DeniedActions), ev.Result.Response) {
+					denied := att.deniedList()
 					what := strings.Join(denied, "；")
 					if what == "" {
 						for _, d := range ev.Result.DeniedActions {
@@ -1077,12 +1289,15 @@ func (a *agyStreamSession) SendTurn(ctx context.Context, text string) (StreamTur
 						})
 					}
 					follow := agyDeniedContinuePrompt(denied, a.opts.Endpoint.PermissionMode == "plan")
-					denied = nil
+					if strings.TrimSpace(resp) != "" {
+						lastResp = resp
+					}
+					att = newAgyAttempt()
 					if err := a.writeLine(ctx, map[string]any{
 						"event":   "user",
 						"message": map[string]any{"role": "user", "content": follow},
 					}); err != nil {
-						return StreamTurnResult{SessionID: a.SessionID(), Text: textBuf.String(), IsError: true, Error: err.Error()}, fmt.Errorf("写入 agy stdin 失败: %w", err)
+						return StreamTurnResult{SessionID: a.SessionID(), Text: lastResp, IsError: true, Error: err.Error()}, fmt.Errorf("写入 agy stdin 失败: %w", err)
 					}
 					continue
 				}
@@ -1801,7 +2016,7 @@ func runAgyHeadlessJSON(ctx context.Context, bin string, opts HeadlessReviewOpts
 	args := []string{
 		"--mode", "plan",
 		"--sandbox",
-		"--settings", agyPlanReadOnlySettings(),
+		"--settings", agyPlanReadOnlySettings(opts.WorkDir),
 		"--output-format", "json",
 		"--json-schema", schemaFile,
 	}
