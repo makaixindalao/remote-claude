@@ -11,6 +11,7 @@ import { MoreModelsItem, useModelSelect } from '@/components/model-options'
 import { SettingsSection as Section } from '@/components/settings-section'
 import { useCatalog } from '@/hooks/use-catalog'
 import { useData } from '@/hooks/use-data'
+import { projectLabel } from '@/lib/api'
 import { agentLabel, agentModes, type Agent } from '@/lib/agents'
 import { modelName, optionName, sameModel } from '@/lib/models'
 import { workflowApi, type CommandStep, type ReviewerSlot, type RoleEndpoint, type WorkflowPresetConfig } from '@/lib/workflow'
@@ -163,7 +164,7 @@ export function WorkflowSettings() {
                 .filter((p) => !p.hidden)
                 .map((p) => (
                   <SelectItem key={p.name} value={p.name}>
-                    项目：{p.name}
+                    项目：{projectLabel(p)}
                   </SelectItem>
                 ))}
             </SelectContent>

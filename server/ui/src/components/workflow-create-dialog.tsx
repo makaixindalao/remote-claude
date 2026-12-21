@@ -9,6 +9,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { Textarea } from '@/components/ui/textarea'
 import { AgentBadge } from '@/components/agent-badge'
 import { useData } from '@/hooks/use-data'
+import { projectLabel } from '@/lib/api'
 import { href, navigate } from '@/lib/route'
 import { workflowApi, type WorkflowPresetConfig } from '@/lib/workflow'
 
@@ -120,7 +121,7 @@ export function WorkflowCreateDialog({ open, onOpenChange, defaultProject }: Pro
                 <SelectContent>
                   {visibleProjects.map((p) => (
                     <SelectItem key={p.name} value={p.name}>
-                      {p.name}
+                      {projectLabel(p)}
                     </SelectItem>
                   ))}
                 </SelectContent>

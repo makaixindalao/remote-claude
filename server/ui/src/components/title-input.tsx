@@ -1,10 +1,23 @@
 import { useEffect, useRef, useState } from 'react'
 import { cn } from '@/lib/utils'
 
-// 对话的名称就地改：双击名称，或者「…」菜单里的「重命名」。回车、点到别处是保存，Esc 是取消。
-// 名称平时是 claude 自己起的（终端窗口上那个）；手动改了的优先，清空再保存就回到自动的（见 ../../../titles.go）
+// 对话、项目的名称就地改：双击名称，或者「…」菜单里的「重命名」。回车、点到别处是保存，Esc 是取消。
+// 对话的名称平时是 claude 自己起的（终端窗口上那个）；手动改了的优先，清空再保存就回到自动的（见 ../../../titles.go）。
+// 项目的平时是目录名，清空就回到它（见 ../../../projects_manage.go）：给 project = 目录名
 
-export function TitleInput({ value, onSave, onClose, className }: { value: string; onSave: (title: string) => void; onClose: () => void; className?: string }) {
+export function TitleInput({
+  value,
+  project,
+  onSave,
+  onClose,
+  className,
+}: {
+  value: string
+  project?: string
+  onSave: (title: string) => void
+  onClose: () => void
+  className?: string
+}) {
   const ref = useRef<HTMLInputElement>(null)
   useEffect(() => {
     ref.current?.focus()
@@ -24,8 +37,8 @@ export function TitleInput({ value, onSave, onClose, className }: { value: strin
       ref={ref}
       defaultValue={value}
       maxLength={80}
-      placeholder="留空用自动起的名称"
-      aria-label="对话名称"
+      placeholder={project ? `留空用目录名 ${project}` : '留空用自动起的名称'}
+      aria-label={project ? '项目名称' : '对话名称'}
       enterKeyHint="done"
       className={cn('w-full min-w-0 rounded-md bg-background px-1.5 text-foreground ring-1 ring-ring outline-none placeholder:font-normal placeholder:text-muted-foreground', className)}
       // 外面可能是个链接（侧栏）：在输入框里点、选字都不算点链接

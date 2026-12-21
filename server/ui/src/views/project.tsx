@@ -9,6 +9,7 @@ import {
   EyeOffIcon,
   GitBranchIcon,
   LayersIcon,
+  PencilIcon,
   PlusIcon,
   SquareTerminalIcon,
   Trash2Icon,
@@ -26,10 +27,11 @@ import { StartComposer } from '@/components/start-composer'
 import { StatusDot, statusLabel } from '@/components/state-dot'
 import { WorkflowCreateDialog } from '@/components/workflow-create-dialog'
 import { WorkflowTaskCard } from '@/components/workflow-task-card'
+import { useRenaming } from '@/components/title-input'
 import { useData } from '@/hooks/use-data'
 import { useWorkflowList } from '@/hooks/use-workflows'
 import { AGENTS, agentLabel, agentOf, type Agent } from '@/lib/agents'
-import { api, type SessionInfo } from '@/lib/api'
+import { api, projectLabel, type SessionInfo } from '@/lib/api'
 import { timeAgo } from '@/lib/format'
 import { href, termName } from '@/lib/route'
 import { statusText } from '@/lib/palette'
@@ -39,7 +41,8 @@ import { cn } from '@/lib/utils'
 type Filter = 'active' | 'archived' | 'all'
 
 export function ProjectView({ project }: { project: string }) {
-  const { projects, agents, loaded, archiveSession, deleteSession, hideProject } = useData()
+  const { projects, agents, loaded, archiveSession, deleteSession, hideProject, renameProject } = useData()
+  const renaming = useRenaming()
   const { tasks: workflowTasks, activeTasks: activeWorkflowTasks, archivedTasks: archivedWorkflowTasks, refresh: refreshWorkflows } = useWorkflowList(project)
   const p = projects.find((x) => x.name === project)
   const [createOpen, setCreateOpen] = useState(false)
@@ -90,7 +93,11 @@ export function ProjectView({ project }: { project: string }) {
 
   return (
     <>
-      <PageHeader title={project} subtitle={p && [p.hidden && '已隐藏', p.path].filter(Boolean).join(' · ')}>
+      <PageHeader
+        title={p ? projectLabel(p) : project}
+        subtitle={p && [p.hidden && '已隐藏', p.path].filter(Boolean).join(' · ')}
+        rename={p && { value: projectLabel(p), project, ...renaming, onSave: (title) => void renameProject(project, title) }}
+      >
         {/* 新对话：每次新开一个 tmux 会话（claude 是网页对话）；「终端」接回这个项目共用的那个（和 Mac 上 scc 是同一个） */}
         {p?.exists && (
           <Button variant="outline" size="sm" onClick={() => setCreateOpen(true)}>
@@ -141,7 +148,10 @@ export function ProjectView({ project }: { project: string }) {
                 <EllipsisVerticalIcon />
               </Button>
             </DropdownMenuTrigger>
-            <DropdownMenuContent align="end">
+            <DropdownMenuContent align="end" onCloseAutoFocus={renaming.onMenuClosed}>
+              <DropdownMenuItem onClick={renaming.fromMenu}>
+                <PencilIcon /> 重命名
+              </DropdownMenuItem>
               <DropdownMenuItem onClick={() => hideProject(project, !p.hidden)}>
                 {p.hidden ? <EyeIcon /> : <EyeOffIcon />}
                 {p.hidden ? '取消隐藏' : '隐藏项目'}

@@ -34,7 +34,7 @@ export function SessionView({ project, id, agent: agentParam }: { project: strin
   const [data, setData] = useState<Data | null>(null)
   const [error, setError] = useState('')
   const scrollRef = useRef<HTMLDivElement>(null)
-  const { projects, archiveSession, deleteSession, renameSession } = useData()
+  const { projects, archiveSession, deleteSession, renameSession, projectName } = useData()
   const renaming = useRenaming()
   const view = useView()
   const pane = usePane() // 分着栏（lib/panes.ts）时这一页只是其中一栏
@@ -120,7 +120,7 @@ export function SessionView({ project, id, agent: agentParam }: { project: strin
         title={s?.title || '会话记录'}
         rename={s && { value: s.title, ...renaming, onSave: rename }}
         subtitle={
-          s && [agent !== 'claude' && agentLabel[agent], project, s.worktree && `worktree ${s.worktree}`, timeAgo(s.mtime)].filter(Boolean).join(' · ')
+          s && [agent !== 'claude' && agentLabel[agent], projectName(project), s.worktree && `worktree ${s.worktree}`, timeAgo(s.mtime)].filter(Boolean).join(' · ')
         }
       >
         {/* 会话还没拿到（或者不存在）时，页头不给任何针对它的操作。
@@ -186,7 +186,7 @@ export function SessionView({ project, id, agent: agentParam }: { project: strin
           actions={
             <>
               <Button asChild>
-                <a href={href.project(project)}>回到 {project}</a>
+                <a href={href.project(project)}>回到 {projectName(project)}</a>
               </Button>
               <Button variant="outline" asChild>
                 <a href={href.home()}>回首页</a>

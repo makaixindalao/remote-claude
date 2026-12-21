@@ -29,7 +29,7 @@ export function TermView({ session, project, mode, resume, newId }: { session: s
   const [sig, setSig] = useState(0)
   const pane = useRef<TerminalHandle>(null)
   const pick = useRef<HTMLInputElement>(null)
-  const { tmux, projects, closeChat, closeTerminal, renameSession } = useData()
+  const { tmux, projects, closeChat, closeTerminal, renameSession, projectName } = useData()
   const renaming = useRenaming()
   const here = usePane() // 分着栏（lib/panes.ts）时这一页只是其中一栏
   const t = tmux.find((x) => x.name === session)
@@ -43,7 +43,7 @@ export function TermView({ session, project, mode, resume, newId }: { session: s
     <>
       <PageHeader
         title={t?.title || session}
-        subtitle={[t?.title && session, project].filter(Boolean).join(' · ')}
+        subtitle={[t?.title && session, project && projectName(project)].filter(Boolean).join(' · ')}
         // 认出了会话的 CLI 才有名称可改（普通终端显示的是 tmux 会话名）
         rename={t?.sessionId ? { value: t.title ?? '', ...renaming, onSave: (title) => renameSession(t.sessionId!, title) } : undefined}
       >

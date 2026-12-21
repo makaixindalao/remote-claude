@@ -3,7 +3,7 @@ import { toast } from 'sonner'
 import { AttentionSignals } from '@/components/attention'
 import { confirm } from '@/components/confirm'
 import { agentLabel, agentOf, type Agent } from '@/lib/agents'
-import { api, type Machine, type PinnedChat, type Project, type SessionInfo, type TmuxSession } from '@/lib/api'
+import { api, projectLabel, type Machine, type PinnedChat, type Project, type SessionInfo, type TmuxSession } from '@/lib/api'
 import { readLocal, writeLocal } from '@/lib/cache'
 import { prefetchChats } from '@/lib/chat-prefetch'
 import { HOST, hostKey } from '@/lib/host'
@@ -37,6 +37,10 @@ type Data = {
   showHidden: boolean // 列表里把隐藏的项目也摆出来（好取消隐藏），只管这一次打开页面
   setShowHidden: (show: boolean) => void
   hideProject: (name: string, hidden: boolean) => Promise<void>
+  // 项目显示成什么名字（只知道项目名、手上没有 Project 的地方用）；不在列表里的就是它自己
+  projectName: (name: string) => string
+  // 改显示名称，目录不动；title 为空 = 回到目录名
+  renameProject: (name: string, title: string) => Promise<void>
   // 从列表里删掉项目；trash 再把目录挪进回收站，返回挪到了哪（../../../projects_manage.go）。不成就抛出去，由删除框写在原地
   deleteProject: (name: string, trash: boolean) => Promise<string>
   agents: Agent[] // 这台机器上装了的 CLI
@@ -273,6 +277,28 @@ export function DataProvider({ children }: { children: ReactNode }) {
     })
   }, [])
 
+  const projectName = useCallback(
+    (name: string) => {
+      const p = projects.find((x) => x.name === name)
+      return p ? projectLabel(p) : name
+    },
+    [projects],
+  )
+
+  // 先在页面上改掉；没改成（重名了）说一声，再按服务器那份摆回去
+  const renameProject = useCallback(
+    async (name: string, title: string) => {
+      setProjects((old) => old.map((p) => (p.name === name ? { ...p, title: title || undefined } : p)))
+      try {
+        await api('/api/project/rename', { method: 'POST', body: { project: name, title } })
+      } catch (e) {
+        toast.error(`没改成：${(e as Error).message}`)
+      }
+      refresh()
+    },
+    [refresh],
+  )
+
   // 隐藏只是个标记，存在 VPS 上（手机和电脑是同一份）。先在页面上改掉，服务器答了再对一遍
   const hideProject = useCallback(
     async function hide(name: string, hidden: boolean) {
@@ -280,7 +306,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
       if (hidden) collapseProject(name)
       try {
         await api('/api/project/hide', { method: 'POST', body: { project: name, hidden } })
-        toast.success(hidden ? `已隐藏 ${name}` : `已取消隐藏 ${name}`, {
+        toast.success(`${hidden ? '已隐藏' : '已取消隐藏'} ${projectName(name)}`, {
           action: hidden ? { label: '撤销', onClick: () => void hide(name, false) } : undefined,
         })
       } catch (e) {
@@ -288,7 +314,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
       }
       refresh()
     },
-    [refresh, collapseProject],
+    [refresh, collapseProject, projectName],
   )
 
   const deleteProject = useCallback(
@@ -499,6 +525,8 @@ export function DataProvider({ children }: { children: ReactNode }) {
       showHidden,
       setShowHidden,
       hideProject,
+      projectName,
+      renameProject,
       deleteProject,
       archiveSession,
       deleteSession,
@@ -528,6 +556,8 @@ export function DataProvider({ children }: { children: ReactNode }) {
       toggleProject,
       showHidden,
       hideProject,
+      projectName,
+      renameProject,
       deleteProject,
       archiveSession,
       deleteSession,

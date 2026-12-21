@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, type KeyboardEvent, type ReactNode } from '
 import { AgentMark } from '@/components/agent-mark'
 import { StatusDot } from '@/components/state-dot'
 import { AGENTS, agentLabel, type Agent } from '@/lib/agents'
-import { isAgent, type Project, type TmuxSession } from '@/lib/api'
+import { isAgent, projectLabel, type Project, type TmuxSession } from '@/lib/api'
 import { timeAgo } from '@/lib/format'
 import { cn } from '@/lib/utils'
 
@@ -204,7 +204,7 @@ export function ProjectPicker({
               >
                 {on && <span className="size-1.5 rounded-full bg-primary-foreground" />}
               </span>
-              <span className="truncate text-sm font-medium">{p.name}</span>
+              <span className="truncate text-sm font-medium">{projectLabel(p)}</span>
               <span className="ml-auto flex shrink-0 items-center gap-2.5 pl-1 text-xs text-(--meta)">
                 {now?.waiting ? (
                   <span className="flex items-center gap-1 font-medium text-(--rc-waiting)" title={`${now.waiting} 个对话在等你回答`}>

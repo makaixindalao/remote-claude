@@ -19,6 +19,7 @@ import '@xyflow/react/dist/style.css'
 import { AlertCircleIcon, BotIcon, CheckCircle2Icon, CompassIcon, FolderGit2Icon, GitBranchIcon, LayersIcon, ShieldCheckIcon, WrenchIcon } from 'lucide-react'
 import { AgentBadge } from '@/components/agent-badge'
 import { Button } from '@/components/ui/button'
+import { useData } from '@/hooks/use-data'
 import { readLocal, writeLocal } from '@/lib/cache'
 import { hostKey } from '@/lib/host'
 import { href, navigate } from '@/lib/route'
@@ -74,6 +75,7 @@ type UnitOverviewNodeData = {
 
 function ProjectGroupNode({ data }: NodeProps<Node<ProjectNodeData>>) {
   const { project, tasks, tier } = data
+  const { projectName } = useData()
   const waiting = tasks.reduce((acc, t) => acc + (isTaskWaiting(t) ? 1 : 0), 0)
   const active = tasks.reduce((acc, t) => acc + t.activeUnits, 0)
   return (
@@ -87,7 +89,7 @@ function ProjectGroupNode({ data }: NodeProps<Node<ProjectNodeData>>) {
       <div className="flex items-center justify-between gap-2">
         <div className="flex min-w-0 items-center gap-2">
           <FolderGit2Icon className="size-4 shrink-0 text-primary" />
-          <span className="truncate text-sm font-semibold">{project}</span>
+          <span className="truncate text-sm font-semibold">{projectName(project)}</span>
         </div>
         {waiting > 0 && (
           <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-(--rc-waiting)/15 px-2 py-0.5 text-[11px] font-medium text-(--rc-waiting) tabular-nums">

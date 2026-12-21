@@ -4,6 +4,7 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardAction, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
+import { useData } from '@/hooks/use-data'
 import { archiveWorkflowTask, deleteWorkflowTask } from '@/hooks/use-workflows'
 import { timeAgo } from '@/lib/format'
 import { href } from '@/lib/route'
@@ -30,6 +31,7 @@ export function WorkflowTaskCard({
   onDeleted?: () => void
   onChanged?: () => void
 }) {
+  const { projectName } = useData()
   const archived = isTaskArchived(task)
   const waiting = isTaskWaiting(task)
   const done = task.status === 'completed'
@@ -106,7 +108,7 @@ export function WorkflowTaskCard({
             <>
               <span className="inline-flex items-center gap-1 truncate">
                 <FolderIcon className="size-3 shrink-0" />
-                {task.project}
+                {projectName(task.project)}
               </span>
               <span>·</span>
             </>

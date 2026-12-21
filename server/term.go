@@ -36,8 +36,9 @@ type TmuxSession struct {
 	Created  int64  `json:"created"`
 	Activity int64  `json:"activity"` // 最后一次有人操作（按键、接进来）
 	Path     string `json:"path"`
-	Command  string `json:"command"`       // 活动窗格里在跑的程序
-	Via      string `json:"via,omitempty"` // 在哪儿跑："orca" 是 Orca 里的终端（见 orca.go），空着是 tmux
+	Place    string `json:"place,omitempty"` // Path 是改过显示名称的项目时，那个名称（页面上本来写目录名的地方写它）
+	Command  string `json:"command"`         // 活动窗格里在跑的程序
+	Via      string `json:"via,omitempty"`   // 在哪儿跑："orca" 是 Orca 里的终端（见 orca.go），空着是 tmux
 
 	Output     int64 `json:"output"`              // 最后一次有输出
 	LastActive int64 `json:"lastActive"`          // 上面两个里新的那个：多久没动静了
@@ -161,8 +162,10 @@ func (s *Server) tmuxSessions() []TmuxSession {
 		}
 	}
 	idle, unused, sleep := s.termIdle(), s.chatArchive(), s.chatSleep()
+	places := s.projectPlaces()
 	for i := range list {
 		t := &list[i]
+		t.Place = places[t.Path]
 		if t.Via == viaOrca || t.Via == viaOrcaChat {
 			continue // Orca 里的终端、对话是 Orca 的标签页：不替它自动关、归档、休眠（页面上手动关照样关）
 		}

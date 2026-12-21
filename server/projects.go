@@ -40,7 +40,8 @@ func mangle(p string) string {
 const worktreeInfix = "--claude-worktrees-"
 
 type Project struct {
-	Name       string         `json:"name"` // 相对 Root，界面上显示、接口里当 key
+	Name       string         `json:"name"`            // 相对 Root，接口里当 key；没改过名称的，界面上显示的也是它
+	Title      string         `json:"title,omitempty"` // 手动改的显示名称（projects_manage.go 的 handleProjectRename）
 	Path       string         `json:"path"`
 	Exists     bool           `json:"exists"`
 	Sessions   int            `json:"sessions"` // 没归档的
@@ -195,11 +196,11 @@ func (s *Server) projects() []Project {
 	refs := s.projectList()
 	out := make([]Project, len(refs))
 	byPath := map[string]*Project{}
-	hidden := s.settings.get().HiddenProjects
+	st := s.settings.get()
 	since := time.Now().Add(-recentWindow).UnixMilli()
 	for i, r := range refs {
-		p := Project{Name: r.name, Path: r.path, Discovered: r.discovered, Agents: map[string]int{}}
-		p.Hidden = slices.Contains(hidden, r.name)
+		p := Project{Name: r.name, Title: st.ProjectTitles[r.name], Path: r.path, Discovered: r.discovered, Agents: map[string]int{}}
+		p.Hidden = slices.Contains(st.HiddenProjects, r.name)
 		p.Exists = isDir(p.Path)
 		for _, d := range s.sessionDirs(p.Path) {
 			entries, _ := os.ReadDir(d.dir)

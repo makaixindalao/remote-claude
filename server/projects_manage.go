@@ -5,21 +5,26 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
-// 设置 → 项目：新建、删除（隐藏 / 显示见 projects.go 的 handleProjectHide，从 git 克隆见 projects_git.go）。
+// 设置 → 项目：新建、改名、删除（隐藏 / 显示见 projects.go 的 handleProjectHide，从 git 克隆见 projects_git.go）。
 //
 // 新建 = 在 Root 下建好目录，记进这台机器的 settings.json（extraProjects）；目录本来就有的直接加进列表。
 //
 // 删除 = 从列表里拿掉。项目不只是配置里列的，还有从会话记录里发现的，光从名单上划掉它自己又会冒出来，
 // 所以另记一份删掉了的（removedProjects），projectList 不再列它；用同一个名字新建、克隆、sync 过来就又回来了。
 // 可以顺带把目录挪进 <Root>/.rcweb-trash/（和删会话一样是挪走，不真删）。会话记录两种都不动。
+//
+// 改名 = 只改页面上显示的名称（projectTitles），目录不动、接口里认的还是目录名：会话记录、worktree、同步、在跑的对话
+// 全是按目录路径认项目的，目录一改名就都对不上了。
 
 // 放在 Root 下、但不是项目的目录：回收站，工作流给各单元建的 worktree（workflow_git.go 的 worktreeBase）
 const (
@@ -152,6 +157,10 @@ func (s *Server) handleProjectDelete(w http.ResponseWriter, r *http.Request) {
 			v.ExtraProjects = without(v.ExtraProjects, body.Project)
 			v.HiddenProjects = without(v.HiddenProjects, body.Project)
 			v.RemovedProjects = without(v.RemovedProjects, body.Project)
+			// 只移出列表的留着改过的名称，加回来（撤销）还是它；目录都挪走了的，以后同名的是另一个项目
+			if trash {
+				v.setProjectTitle(body.Project, "")
+			}
 			// 目录挪走了，就只有配置里写死的还会列出来；目录还在的，会话记录也会把它再带出来
 			if !trash || slices.Contains(s.cfg.Projects, body.Project) {
 				v.RemovedProjects = append(v.RemovedProjects, body.Project)
@@ -171,6 +180,67 @@ func (s *Server) handleProjectDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, map[string]any{"ok": true, "trash": dest})
+}
+
+// POST /api/project/rename {"project": "…", "title": "…"}：改显示名称。title 为空、或者就是目录名 = 回到显示目录名
+func (s *Server) handleProjectRename(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Project string `json:"project"`
+		Title   string `json:"title"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求格式不对")
+		return
+	}
+	title := strings.Join(strings.Fields(body.Title), " ")
+	if title == body.Project {
+		title = ""
+	}
+	if utf8.RuneCountInString(title) > titleMax {
+		writeErr(w, http.StatusBadRequest, "名称太长了")
+		return
+	}
+	refs, titles := s.projectList(), s.settings.get().ProjectTitles
+	if !slices.ContainsFunc(refs, func(p projRef) bool { return p.name == body.Project }) {
+		writeErr(w, http.StatusNotFound, "没有这个项目")
+		return
+	}
+	// 选项目的地方只看得到名称，两个一样的就分不出来了
+	for _, p := range refs {
+		if title != "" && p.name != body.Project && (title == p.name || title == titles[p.name]) {
+			writeErr(w, http.StatusConflict, "已经有项目叫「"+title+"」了")
+			return
+		}
+	}
+	if err := s.settings.update(func(v *Settings) { v.setProjectTitle(body.Project, title) }); err != nil {
+		writeErr(w, http.StatusInternalServerError, "存不下: "+err.Error())
+		return
+	}
+	writeJSON(w, map[string]bool{"ok": true})
+}
+
+// setProjectTitle：title 为空 = 不要了。换一份新的 map，不改原来那份：settings.get 给出去的和它是同一份，别处可能正在读
+func (v *Settings) setProjectTitle(name, title string) {
+	next := maps.Clone(v.ProjectTitles)
+	if title == "" {
+		delete(next, name)
+	} else {
+		if next == nil {
+			next = map[string]string{}
+		}
+		next[name] = title
+	}
+	v.ProjectTitles = next
+}
+
+// projectPlaces：改过显示名称的项目，目录 → 名称。会话列表、通知里写目录名的地方用
+func (s *Server) projectPlaces() map[string]string {
+	titles := s.settings.get().ProjectTitles
+	out := make(map[string]string, len(titles))
+	for name, title := range titles {
+		out[filepath.Join(s.cfg.Root, filepath.FromSlash(name))] = title
+	}
+	return out
 }
 
 // projectInUse：项目还在用就说清楚是什么占着，没有返回空串。

@@ -108,6 +108,7 @@ type statusStore struct {
 	onModel  func(model, effort string)    // 某个会话实际换了模型 / effort（状态栏报的）：记成「上次用的」，新对话默认用它
 	onSync   func(map[string]agentState)   // 扫完 tmux，还在的那些（记下开着哪些对话，开机续上用，见 boot_restore.go）
 	manual   func(sessionID string) string // 手动改的对话名称（titles.go）；通知里写是哪个会话时用
+	places   func() map[string]string      // 改过显示名称的项目：目录 → 名称（projects_manage.go）；同上
 }
 
 func newStatusStore(dir string) *statusStore {
@@ -471,14 +472,18 @@ func (st *statusStore) update(name string, create bool, fn func(a *agentState)) 
 	}
 }
 
-// where：通知里写是哪个会话 —— 对话的名称（手动改的 > claude 起的 > 第一句话，都没有就用 tmux 名）· 目录名
+// where：通知里写是哪个会话 —— 对话的名称（手动改的 > claude 起的 > 第一句话，都没有就用 tmux 名）· 目录名（项目改过名称的写那个名称）
 func (st *statusStore) where(a *agentState, name string) string {
 	w := cmp.Or(a.Name, a.Title, name)
 	if st.manual != nil {
 		w = cmp.Or(st.manual(a.SessionID), w)
 	}
 	if a.Cwd != "" {
-		w += " · " + filepath.Base(a.Cwd)
+		place := ""
+		if st.places != nil {
+			place = st.places()[a.Cwd]
+		}
+		w += " · " + cmp.Or(place, filepath.Base(a.Cwd))
 	}
 	return w
 }

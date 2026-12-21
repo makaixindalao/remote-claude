@@ -12,6 +12,7 @@ import {
   Loader2Icon,
   MessageSquareIcon,
   NetworkIcon,
+  PencilIcon,
   PlusIcon,
   Settings2Icon,
   Trash2Icon,
@@ -32,11 +33,12 @@ import { PageHeader } from '@/components/page-header'
 import { ActivityDot, StatusDot, statusLabel } from '@/components/state-dot'
 import { WorkflowCreateDialog } from '@/components/workflow-create-dialog'
 import { WorkflowTaskCard } from '@/components/workflow-task-card'
+import { TitleInput, useRenaming } from '@/components/title-input'
 import { useData } from '@/hooks/use-data'
 import { useReorderSlide } from '@/hooks/use-reorder-slide'
 import { useWorkflowList } from '@/hooks/use-workflows'
 import { agentLabel, agentOf } from '@/lib/agents'
-import { api, isAgent, type Project, type SessionInfo, type TmuxSession } from '@/lib/api'
+import { api, isAgent, placeOf, projectLabel, type Project, type SessionInfo, type TmuxSession } from '@/lib/api'
 import { readLocal, writeLocal } from '@/lib/cache'
 import { useChatOrder, useHoldOrder } from '@/lib/chat-order'
 import { quietFor, timeAgo, timeUntil } from '@/lib/format'
@@ -57,7 +59,7 @@ const HOME_MODE_KEY = 'rcweb.home.mode'
 // 打开页面最常做的就是接着刚才那个会话
 
 export function HomeView() {
-  const { projects, tmux, loaded, agents, name, showHidden, setShowHidden } = useData()
+  const { projects, tmux, loaded, agents, name, showHidden, setShowHidden, projectName } = useData()
   const { tasks, activeTasks, archivedTasks, refresh: refreshWorkflows } = useWorkflowList()
   const { isMobile, state } = useSidebar()
   const sidebarShown = !isMobile && state === 'expanded'
@@ -177,7 +179,7 @@ export function HomeView() {
                       className="inline-flex max-w-full items-center gap-2 rounded-lg border border-(--rc-waiting)/35 bg-card px-3 py-1.5 text-xs transition-colors hover:border-(--rc-waiting)"
                     >
                       <span className="truncate font-medium text-foreground">{t.title}</span>
-                      <span className="shrink-0 text-muted-foreground">{t.project}</span>
+                      <span className="shrink-0 text-muted-foreground">{projectName(t.project)}</span>
                       <span className="shrink-0 font-medium text-(--rc-waiting)">{TASK_STATUS_LABEL[t.status] ?? t.status}</span>
                     </a>
                   ))}
@@ -281,7 +283,7 @@ export function HomeView() {
                           <span className="truncate">{s.title || <span className="text-muted-foreground">（无标题）</span>}</span>
                         </div>
                         <div className="mt-1 flex items-center gap-2 text-xs text-muted-foreground">
-                          <span className="truncate">{s.project}</span>
+                          <span className="truncate">{projectName(s.project)}</span>
                           <span className="shrink-0">{timeAgo(s.mtime)}</span>
                           {s.status && <span className={cn('shrink-0 font-medium text-foreground', statusText[s.status])}>{statusLabel[s.status]}</span>}
                         </div>
@@ -359,7 +361,7 @@ function TmuxCard({ t, host }: { t: TmuxSession; host?: string }) {
   const line = agent
     ? [
         t.doing,
-        t.path.split('/').filter(Boolean).pop(),
+        placeOf(t),
         quiet,
         t.sleepAt && `${timeUntil(t.sleepAt)}休眠`,
         t.archiveAt && `${timeUntil(t.archiveAt)}自动归档`,
@@ -438,15 +440,25 @@ function TmuxCard({ t, host }: { t: TmuxSession; host?: string }) {
 }
 
 function ProjectCard({ p }: { p: Project }) {
-  const { hideProject } = useData()
+  const { hideProject, renameProject } = useData()
+  const renaming = useRenaming()
   return (
     <Card size="sm" className={cn(p.hidden && 'bg-card/50')}>
       <CardHeader>
         <CardTitle className={cn('flex items-center gap-2', p.hidden && 'text-muted-foreground')}>
           <FolderIcon className="size-4 shrink-0 text-muted-foreground" />
-          <a href={href.project(p.name)} className="truncate hover:underline">
-            {p.name}
-          </a>
+          {renaming.editing ? (
+            <TitleInput
+              value={projectLabel(p)}
+              project={p.name}
+              onSave={(title) => void renameProject(p.name, title)}
+              onClose={() => renaming.setEditing(false)}
+            />
+          ) : (
+            <a href={href.project(p.name)} className="truncate hover:underline" title={p.title && p.path}>
+              {projectLabel(p)}
+            </a>
+          )}
         </CardTitle>
         <CardDescription>{p.exists ? `${p.sessions} 个会话${p.lastActive ? ` · ${timeAgo(p.lastActive)}` : ''}` : '目录不存在'}</CardDescription>
         <CardAction className="-mt-1 -mr-1.5">
@@ -461,7 +473,10 @@ function ProjectCard({ p }: { p: Project }) {
                   <EllipsisIcon />
                 </Button>
               </DropdownMenuTrigger>
-              <DropdownMenuContent align="end">
+              <DropdownMenuContent align="end" onCloseAutoFocus={renaming.onMenuClosed}>
+                <DropdownMenuItem onClick={renaming.fromMenu}>
+                  <PencilIcon /> 重命名
+                </DropdownMenuItem>
                 <DropdownMenuItem onClick={() => hideProject(p.name, true)}>
                   <EyeOffIcon /> 隐藏项目
                 </DropdownMenuItem>

@@ -45,7 +45,7 @@ import { cn } from '@/lib/utils'
 // 网页对话：tmux 里的 claude / codex（见 ../../chat.go、../../chat_codex.go）。id 就是 tmux 会话名，右上角「终端」切到同一个 TUI
 export function ChatView({ id }: { id: string }) {
   const chat = useChat(id)
-  const { refreshTmux, closeChat, renameSession } = useData()
+  const { refreshTmux, closeChat, renameSession, projectName } = useData()
   // 分着栏（lib/panes.ts）的时候这一页只是其中一栏：跳转跳自己这一栏，挂在整个页面上的按键只在自己是当前栏时管
   const pane = usePane()
   const navigate = pane.navigate
@@ -309,7 +309,7 @@ export function ChatView({ id }: { id: string }) {
     <>
       <PageHeader
         title={info?.title || '新对话'}
-        subtitle={info && [agent !== 'claude' && who, info.project, shownModel && modelName(shownModel, chat.catalog)].filter(Boolean).join(' · ')}
+        subtitle={info && [agent !== 'claude' && who, projectName(info.project), shownModel && modelName(shownModel, chat.catalog)].filter(Boolean).join(' · ')}
         // 名称是 claude 自己起的；双击（或者右边菜单里的「重命名」）手动改，改了的优先
         rename={info?.sessionId ? { value: info.title, ...renaming, onSave: (title) => renameSession(info.sessionId, title) } : undefined}
       >

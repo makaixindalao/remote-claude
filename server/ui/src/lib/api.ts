@@ -44,7 +44,8 @@ export type Lead = { index: number; entry: Entry }
 export type ToolDetail = { input?: Record<string, unknown>; result?: { text: string; isError?: boolean }; files?: FileChange[] }
 
 export type Project = {
-  name: string
+  name: string // 相对项目根目录的路径，接口和网址里认的都是它
+  title?: string // 手动改的显示名称（../../projects_manage.go 的 handleProjectRename），没改过的没有
   path: string
   exists: boolean
   sessions: number // 没归档的
@@ -55,6 +56,9 @@ export type Project = {
   discovered?: boolean
   hidden?: boolean // 页面上隐藏了：列表里不列，按名字照样打得开（../../projects.go 的 handleProjectHide）
 }
+
+// 页面上项目写什么名字：改过的写改过的，没改过就是目录名
+export const projectLabel = (p: Pick<Project, 'name' | 'title'>) => p.title || p.name
 
 export type SessionInfo = {
   id: string
@@ -87,6 +91,7 @@ export type TmuxSession = {
   doing?: string // 在干什么，一句话：运行 sleep 8 / 思考中 / 正在回复（认出了会话的 CLI 才有）
   health?: AgentHealth // codex / grok 的健康状况
   path: string
+  place?: string // path 是改过显示名称的项目时，那个名称
   command: string
   // 状态：rcweb 起的 claude 用 hooks 报（../../agent_status.go），别处起的 claude 和 codex / grok 靠扫
   // （../../tmux_scan.go、../../tmux_agents.go）；找不到会话记录的 codex / grok 只有按输出算的 running / idle；普通终端都没有
@@ -97,6 +102,9 @@ export type TmuxSession = {
   title?: string // 对话的名称：手动改的 > claude 自己起的（终端窗口上那个）> 第一句话（../../titles.go）
   since?: number
 }
+
+// 会话在哪个目录里：一般写目录名，那个目录是改过名称的项目就写项目的名称
+export const placeOf = (t: Pick<TmuxSession, 'path' | 'place'>) => t.place || t.path.split('/').filter(Boolean).pop()
 
 // 一个限额窗口（如 codex 的 5h primary / 7d secondary，保留 0%）
 export type RateWindow = {

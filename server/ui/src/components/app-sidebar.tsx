@@ -69,7 +69,7 @@ import { agentOf } from '@/lib/agents'
 import { foldChats, useChatOrder, useHoldOrder, useUnfolded } from '@/lib/chat-order'
 import { hasChatDrag, isPinned, pinKey, pinnedChats, readChatDrag, setChatDrag, startChatDrag, useChatDrag, type PinnedItem } from '@/lib/pins'
 import { swapTheme } from '@/lib/theme-transition'
-import { isAgent, type Project, type SessionInfo, type TmuxSession } from '@/lib/api'
+import { isAgent, placeOf, projectLabel, type Project, type SessionInfo, type TmuxSession } from '@/lib/api'
 import { quietFor, timeAgo, timeUntil } from '@/lib/format'
 import { HOST } from '@/lib/host'
 import { href, hrefOn, navigate, parseHash, useHash } from '@/lib/route'
@@ -321,6 +321,7 @@ function WorkflowTaskItem({
   active: (h: string) => boolean
   onNavigate: () => void
 }) {
+  const { projectName } = useData()
   const archived = isTaskArchived(t)
   const waiting = isTaskWaiting(t)
   const done = t.status === 'completed'
@@ -360,7 +361,7 @@ function WorkflowTaskItem({
           onClick={onNavigate}
           title={[
             t.title,
-            `${t.project} · ${TASK_STATUS_LABEL[t.status] ?? t.status}${archived ? '（已归档）' : ''}`,
+            `${projectName(t.project)} · ${TASK_STATUS_LABEL[t.status] ?? t.status}${archived ? '（已归档）' : ''}`,
             !archived && t.liveActivity ? `当前：${t.liveActivity}` : '',
             !archived && t.liveNote ? `最新播报：${t.liveNote}` : '',
           ]
@@ -679,7 +680,7 @@ function TmuxItem({
   const mark = t.status ? <StatusDot status={t.status} agent={agentOf(t.agent)} /> : <ActivityDot at={t.lastActive} />
   // 在跑的先写它在干什么（运行 cargo test / 思考中），再是目录和多久没动静
   const line = agent
-    ? [t.doing, t.path.split('/').filter(Boolean).pop(), quiet, soon && autoArchive]
+    ? [t.doing, placeOf(t), quiet, soon && autoArchive]
     : [t.command, timeAgo(t.lastActive ?? 0), closing]
   return (
     <SidebarMenuItem>
@@ -792,29 +793,44 @@ function TmuxItem({
   )
 }
 
-// 侧栏里的一个项目：点开列出它的会话；右边悬停时出「+ 新对话」和「…」（隐藏 / 取消隐藏），平时那个位置是会话数
+// 侧栏里的一个项目：点开列出它的会话；右边悬停时出「+ 新对话」和「…」（重命名、隐藏 / 取消隐藏），平时那个位置是会话数
 function ProjectItem({ p, active, onNavigate }: { p: Project; active: (h: string) => boolean; onNavigate: () => void }) {
-  const { sessions, expanded, sessionFilter, toggleProject, hideProject } = useData()
+  const { sessions, expanded, sessionFilter, toggleProject, hideProject, renameProject } = useData()
+  const renaming = useRenaming()
+  // 右边留两个按钮的位置；触屏上按钮一直在，隔开些免得点错
+  const row = cn(
+    'group-has-data-[sidebar=menu-action]/menu-item:pr-18 md:group-has-data-[sidebar=menu-action]/menu-item:pr-15',
+    p.hidden && 'text-muted-foreground',
+  )
+  const chevron = <ChevronRightIcon className="transition-transform group-data-[state=open]/collapsible:rotate-90" />
   return (
     <Collapsible open={expanded.has(p.name)} onOpenChange={() => toggleProject(p.name)} className="group/collapsible" asChild>
       <SidebarMenuItem>
-        <CollapsibleTrigger asChild>
-          <SidebarMenuButton
-            isActive={active(href.project(p.name))}
-            // 右边留两个按钮的位置；触屏上按钮一直在，隔开些免得点错
-            className={cn(
-              'group-has-data-[sidebar=menu-action]/menu-item:pr-18 md:group-has-data-[sidebar=menu-action]/menu-item:pr-15',
-              p.hidden && 'text-muted-foreground',
-            )}
-          >
-            <ChevronRightIcon className="transition-transform group-data-[state=open]/collapsible:rotate-90" />
-            <span className="truncate">{p.name}</span>
-            {/* 桌面上按钮悬停才出来，数字就摆在它们的位置上，按钮出来时（悬停、键盘聚焦、菜单开着）让开 */}
-            <span className="ml-auto text-xs text-muted-foreground tabular-nums transition-opacity group-hover/menu-item:opacity-0 md:-mr-12.5 md:group-focus-within/menu-item:opacity-0 md:group-has-[[data-sidebar=menu-action][data-state=open]]/menu-item:opacity-0">
-              {sessionCount(p, sessionFilter)}
-            </span>
+        {renaming.editing ? (
+          // 展开的开关是个按钮，输入框不能放在里面（打空格就成了点它）：改名时换成普通的一行
+          <SidebarMenuButton asChild className={row}>
+            <div>
+              {chevron}
+              <TitleInput
+                value={projectLabel(p)}
+                project={p.name}
+                onSave={(title) => void renameProject(p.name, title)}
+                onClose={() => renaming.setEditing(false)}
+              />
+            </div>
           </SidebarMenuButton>
-        </CollapsibleTrigger>
+        ) : (
+          <CollapsibleTrigger asChild>
+            <SidebarMenuButton isActive={active(href.project(p.name))} className={row} title={p.title && p.path}>
+              {chevron}
+              <span className="truncate">{projectLabel(p)}</span>
+              {/* 桌面上按钮悬停才出来，数字就摆在它们的位置上，按钮出来时（悬停、键盘聚焦、菜单开着）让开 */}
+              <span className="ml-auto text-xs text-muted-foreground tabular-nums transition-opacity group-hover/menu-item:opacity-0 md:-mr-12.5 md:group-focus-within/menu-item:opacity-0 md:group-has-[[data-sidebar=menu-action][data-state=open]]/menu-item:opacity-0">
+                {sessionCount(p, sessionFilter)}
+              </span>
+            </SidebarMenuButton>
+          </CollapsibleTrigger>
+        )}
         {p.exists && (
           <SidebarMenuAction showOnHover asChild title="在这个项目里开新对话" className="right-10 md:right-8">
             <a href={href.newSession(p.name)} onClick={onNavigate}>
@@ -828,7 +844,8 @@ function ProjectItem({ p, active, onNavigate }: { p: Project; active: (h: string
               <EllipsisIcon />
             </SidebarMenuAction>
           </DropdownMenuTrigger>
-          <DropdownMenuContent side="right" align="start">
+          <DropdownMenuContent side="right" align="start" onCloseAutoFocus={renaming.onMenuClosed}>
+            <DropdownMenuItem onClick={renaming.fromMenu}>重命名</DropdownMenuItem>
             <DropdownMenuItem onClick={() => hideProject(p.name, !p.hidden)}>{p.hidden ? '取消隐藏' : '隐藏项目'}</DropdownMenuItem>
           </DropdownMenuContent>
         </DropdownMenu>

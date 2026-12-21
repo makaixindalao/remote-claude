@@ -55,6 +55,7 @@ import { DrawnSpark, Spark } from '@/components/spark'
 import { parseWorkflowTool, toolGroupLabel, toolIcon } from '@/components/tool-view'
 import { ViewMenuItems, ViewToggles } from '@/components/view-toggles'
 import { WorkflowCommitDiff } from '@/components/workflow-commit-diff'
+import { useData } from '@/hooks/use-data'
 import { archiveWorkflowTask, deleteWorkflowTask, useWorkflowTask } from '@/hooks/use-workflows'
 import { useIsMobile } from '@/hooks/use-mobile'
 import { agentLabel, type Agent } from '@/lib/agents'
@@ -103,6 +104,7 @@ type MobilePane = 'chat' | 'board' | 'waiting'
 const SPLIT_KEY = 'rcweb.wf.splitPct'
 
 export function WorkflowView({ id }: { id: string }) {
+  const { projectName } = useData()
   const { task, setTask, conn, error, refresh } = useWorkflowTask(id)
   const isMobile = useIsMobile()
   const pane = usePane()
@@ -327,7 +329,7 @@ export function WorkflowView({ id }: { id: string }) {
         subtitle={
           <span className="inline-flex items-center gap-1.5">
             <a href={href.project(task.project)} className="hover:text-foreground hover:underline">
-              {task.project}
+              {projectName(task.project)}
             </a>
             <span>·</span>
             <span className="font-mono">{task.shortId}</span>

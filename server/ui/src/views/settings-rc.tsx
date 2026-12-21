@@ -9,7 +9,7 @@ import { Switch } from '@/components/ui/switch'
 import { SettingsSection as Section } from '@/components/settings-section'
 import { useData } from '@/hooks/use-data'
 import { modeHint } from '@/lib/agents'
-import { api, type RCStatus, type RemoteControl } from '@/lib/api'
+import { api, projectLabel, type RCStatus, type RemoteControl } from '@/lib/api'
 import { href } from '@/lib/route'
 import { cn } from '@/lib/utils'
 
@@ -324,7 +324,7 @@ function ProjectSelect({ value, onChange }: { value: string; onChange: (project:
           .filter((p) => p.exists && (!p.hidden || p.name === value))
           .map((p) => (
             <SelectItem key={p.name} value={p.name}>
-              {p.name}
+              {projectLabel(p)}
             </SelectItem>
           ))}
       </SelectContent>

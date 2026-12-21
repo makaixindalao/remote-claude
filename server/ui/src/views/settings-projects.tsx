@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState, type FormEvent } from 'react'
-import { EyeIcon, EyeOffIcon, FolderGit2Icon, FolderIcon, FolderXIcon, Loader2Icon, PlusIcon, Trash2Icon, XIcon } from 'lucide-react'
+import { EyeIcon, EyeOffIcon, FolderGit2Icon, FolderIcon, FolderXIcon, Loader2Icon, PencilIcon, PlusIcon, Trash2Icon, XIcon } from 'lucide-react'
 import { toast } from 'sonner'
 import {
   AlertDialog,
@@ -19,14 +19,16 @@ import { CloneProjectDialog } from '@/components/clone-project'
 import { liveByProject } from '@/components/project-picker'
 import { SettingsSection as Section } from '@/components/settings-section'
 import { StatusDot } from '@/components/state-dot'
+import { TitleInput } from '@/components/title-input'
 import { useData } from '@/hooks/use-data'
-import { api, type Project } from '@/lib/api'
+import { api, projectLabel, type Project } from '@/lib/api'
 import { timeAgo } from '@/lib/format'
 import { HOST } from '@/lib/host'
 import { href, navigate } from '@/lib/route'
 import { cn } from '@/lib/utils'
 
-// 设置页的「项目」：这台机器上的项目新建、删除（../../../projects_manage.go）、隐藏 / 显示（../../../projects.go 的 handleProjectHide）。
+// 设置页的「项目」：这台机器上的项目新建、改名、删除（../../../projects_manage.go）、隐藏 / 显示（../../../projects.go 的 handleProjectHide）。
+// 改名只改页面上显示的名称，目录不动，在哪儿都能改（侧栏、首页的「…」，项目页的标题）；这里写上原来的目录名。
 // 隐藏随时能改回来，点了就做；删除要选目录留不留，在框里问一句。
 // 「归档」是会话的事（../../../state.go），项目没有这个状态：不想看见就隐藏
 
@@ -36,7 +38,7 @@ type Created = { name: string; path: string; existed: boolean }
 const createProject = (name: string) => api<Created>('/api/projects', { method: 'POST', body: { name } })
 
 export function ProjectSettings() {
-  const { projects, tmux, loaded, offline, name, root, hideProject } = useData()
+  const { projects, tmux, loaded, offline, name, root, hideProject, renameProject } = useData()
   const [creating, setCreating] = useState(false)
   const [cloneOpen, setCloneOpen] = useState(false)
   const [deleting, setDeleting] = useState<Project>()
@@ -50,7 +52,14 @@ export function ProjectSettings() {
   const rows = (list: Project[]) => (
     <ul className="divide-y rounded-xl border">
       {list.map((p) => (
-        <ProjectRow key={p.name} p={p} live={live.get(p.name)} onHide={() => void hideProject(p.name, !p.hidden)} onDelete={() => setDeleting(p)} />
+        <ProjectRow
+          key={p.name}
+          p={p}
+          live={live.get(p.name)}
+          onRename={(title) => void renameProject(p.name, title)}
+          onHide={() => void hideProject(p.name, !p.hidden)}
+          onDelete={() => setDeleting(p)}
+        />
       ))}
     </ul>
   )
@@ -107,7 +116,21 @@ export function ProjectSettings() {
   )
 }
 
-function ProjectRow({ p, live, onHide, onDelete }: { p: Project; live?: Live; onHide: () => void; onDelete: () => void }) {
+function ProjectRow({
+  p,
+  live,
+  onRename,
+  onHide,
+  onDelete,
+}: {
+  p: Project
+  live?: Live
+  onRename: (title: string) => void
+  onHide: () => void
+  onDelete: () => void
+}) {
+  const [editing, setEditing] = useState(false)
+  const label = projectLabel(p)
   const Icon = p.exists ? FolderIcon : FolderXIcon
   const HideIcon = p.hidden ? EyeIcon : EyeOffIcon
   const meta = [
@@ -120,13 +143,17 @@ function ProjectRow({ p, live, onHide, onDelete }: { p: Project; live?: Live; on
       <Icon className={cn('size-5 shrink-0', p.exists ? 'text-muted-foreground' : 'text-(--rc-waiting)')} />
       <div className="min-w-0 flex-1">
         <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
-          <a
-            href={href.project(p.name)}
-            title={p.path}
-            className={cn('min-w-0 font-medium break-words underline-offset-4 hover:underline', p.hidden && 'text-muted-foreground')}
-          >
-            {p.name}
-          </a>
+          {editing ? (
+            <TitleInput value={label} project={p.name} onSave={onRename} onClose={() => setEditing(false)} className="max-w-96 font-medium" />
+          ) : (
+            <a
+              href={href.project(p.name)}
+              title={p.path}
+              className={cn('min-w-0 font-medium break-words underline-offset-4 hover:underline', p.hidden && 'text-muted-foreground')}
+            >
+              {label}
+            </a>
+          )}
           {!p.exists && <span className="text-xs font-medium text-(--rc-waiting)">目录不存在</span>}
           {!!live?.waiting && (
             <span className="flex items-center gap-1.5 text-xs font-medium text-(--rc-waiting)">
@@ -139,17 +166,37 @@ function ProjectRow({ p, live, onHide, onDelete }: { p: Project; live?: Live; on
             </span>
           )}
         </div>
-        <div className="mt-0.5 text-xs text-muted-foreground tabular-nums">{meta.join(' · ')}</div>
+        <div className="mt-0.5 text-xs text-muted-foreground tabular-nums">
+          {/* 改过名称的写上是哪个目录 */}
+          {p.title && (
+            <>
+              <span className="font-mono break-all">{p.name}</span> ·{' '}
+            </>
+          )}
+          {meta.join(' · ')}
+        </div>
       </div>
-      <div className="flex shrink-0 items-center gap-1">
-        <Button variant="ghost" size="sm" onClick={onHide} aria-label={`${p.hidden ? '显示' : '隐藏'} ${p.name}`}>
+      {/* 手机上放不下：改名时这排按钮先让出位置 */}
+      <div className={cn('flex shrink-0 items-center gap-1', editing && 'max-sm:hidden')}>
+        <Button
+          variant="ghost"
+          size="icon-sm"
+          onClick={() => setEditing(true)}
+          aria-label={`重命名 ${label}`}
+          title="重命名"
+          // 正在改的时候点它：先失焦存下，再点就又打开了，干脆收起来
+          className={cn('text-muted-foreground', editing && 'invisible')}
+        >
+          <PencilIcon />
+        </Button>
+        <Button variant="ghost" size="sm" onClick={onHide} aria-label={`${p.hidden ? '显示' : '隐藏'} ${label}`}>
           <HideIcon /> <span className="max-sm:hidden">{p.hidden ? '显示' : '隐藏'}</span>
         </Button>
         <Button
           variant="ghost"
           size="icon-sm"
           onClick={onDelete}
-          aria-label={`删除 ${p.name}`}
+          aria-label={`删除 ${label}`}
           title="删除"
           className="text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
         >
@@ -250,10 +297,10 @@ function DeleteProject({ p, root, onClose }: { p?: Project; root: string; onClos
     setErr('')
   }, [p])
 
-  async function undo(name: string) {
+  async function undo(p: Project) {
     try {
-      await createProject(name)
-      toast.success(`${name} 加回来了`)
+      await createProject(p.name)
+      toast.success(`${projectLabel(p)} 加回来了`)
     } catch (e) {
       toast.error(`没加回来：${(e as Error).message}`)
     }
@@ -266,9 +313,9 @@ function DeleteProject({ p, root, onClose }: { p?: Project; root: string; onClos
     setErr('')
     try {
       const dest = await deleteProject(p.name, trash)
-      if (dest) toast.success(`已删除 ${p.name}`, { description: `目录在 ${dest}` })
+      if (dest) toast.success(`已删除 ${projectLabel(p)}`, { description: `目录在 ${dest}` })
       // 目录本来就没了的，加回来会凭空建一个，不给撤销
-      else toast.success(`已从列表移除 ${p.name}`, { action: p.exists ? { label: '撤销', onClick: () => void undo(p.name) } : undefined })
+      else toast.success(`已从列表移除 ${projectLabel(p)}`, { action: p.exists ? { label: '撤销', onClick: () => void undo(p) } : undefined })
       onClose()
     } catch (e) {
       setErr((e as Error).message)
@@ -290,14 +337,14 @@ function DeleteProject({ p, root, onClose }: { p?: Project; root: string; onClos
         <AlertDialogHeader>
           <AlertDialogTitle>删除项目？</AlertDialogTitle>
           <div className="rounded-lg bg-muted px-3 py-2">
-            <p className="font-medium break-words">{shown?.name}</p>
+            <p className="font-medium break-words">{shown && projectLabel(shown)}</p>
             <p className="font-mono text-xs break-all text-muted-foreground">{shown?.path}</p>
           </div>
           <AlertDialogDescription>
             {trash
               ? '整个目录一起挪走，没提交、没推送的改动也在里面。会话记录不动。'
               : shown?.exists
-                ? '只是不再列出来，目录和会话记录都不动；以后用同一个名字新建就加回来了。'
+                ? '只是不再列出来，目录和会话记录都不动；以后用同一个目录名新建就加回来了。'
                 : '目录已经不在了，这里把它从列表里去掉；会话记录不动。'}
           </AlertDialogDescription>
         </AlertDialogHeader>

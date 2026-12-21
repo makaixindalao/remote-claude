@@ -100,11 +100,12 @@ func (s *Server) sleepingSessions(live []TmuxSession) []TmuxSession {
 	for _, t := range live {
 		up[t.Name] = true
 	}
+	places := s.projectPlaces()
 	for name, a := range s.status.asleep() {
 		if up[name] {
 			continue
 		}
-		t := TmuxSession{Name: name, Windows: 1, Created: a.Asleep, Activity: a.Asleep, Path: a.Cwd, Command: normAgent(a.Agent),
+		t := TmuxSession{Name: name, Windows: 1, Created: a.Asleep, Activity: a.Asleep, Path: a.Cwd, Place: places[a.Cwd], Command: normAgent(a.Agent),
 			Output: a.Asleep, LastActive: a.Asleep, Chat: true, Asleep: a.Asleep, Used: max(a.Since, a.Seen),
 			Status: a.Status, Detail: a.Detail, Agent: a.Agent, SessionID: a.SessionID, Title: s.title(a), Since: a.Since}
 		if unused > 0 && t.Used > 0 {

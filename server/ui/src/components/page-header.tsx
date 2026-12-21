@@ -8,8 +8,8 @@ import { HOST } from '@/lib/host'
 import { usePane } from '@/lib/panes'
 import { cn } from '@/lib/utils'
 
-// 标题是对话名称的页面：双击标题就地改名（见 components/title-input.tsx）。editing 放在外面，菜单里的「重命名」也能把它置上
-export type Rename = { value: string; editing: boolean; setEditing: (on: boolean) => void; onSave: (title: string) => void }
+// 标题是对话、项目名称的页面（项目的带上 project = 目录名）：双击标题就地改名（见 components/title-input.tsx）。editing 放在外面，菜单里的「重命名」也能把它置上
+export type Rename = { value: string; project?: string; editing: boolean; setEditing: (on: boolean) => void; onSave: (title: string) => void }
 
 export function PageHeader({ title, subtitle, children, rename }: { title: ReactNode; subtitle?: ReactNode; children?: ReactNode; rename?: Rename }) {
   const editing = !!rename?.editing
@@ -44,7 +44,7 @@ export function PageHeader({ title, subtitle, children, rename }: { title: React
       )}
       <div className="min-w-0 flex-1">
         {rename && editing ? (
-          <TitleInput value={rename.value} onSave={rename.onSave} onClose={() => rename.setEditing(false)} className="text-base leading-snug font-medium" />
+          <TitleInput value={rename.value} project={rename.project} onSave={rename.onSave} onClose={() => rename.setEditing(false)} className="text-base leading-snug font-medium" />
         ) : (
           // 每页一个 h1，读屏软件按标题跳转时有落脚点
           <h1

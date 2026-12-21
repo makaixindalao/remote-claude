@@ -53,6 +53,8 @@ type Settings struct {
 	ExtraProjects []string `json:"extraProjects,omitempty"`
 	// 在页面上删掉了的项目：配置里写着、会话记录里发现的都不再列（见 projects_manage.go）
 	RemovedProjects []string `json:"removedProjects,omitempty"`
+	// 项目的显示名称：项目名（相对 Root 的目录）→ 页面上显示的名称，没改过的不在里面（见 projects_manage.go 的 handleProjectRename）
+	ProjectTitles map[string]string `json:"projectTitles,omitempty"`
 	// 机器的排列顺序（只存在主机上，见 machine_order.go）：侧栏、机器菜单、设置 → 机器都照它摆，名单外的排后面按名字
 	MachineOrder []string `json:"machineOrder,omitempty"`
 	// 自动翻译英文思考过程和模型回复（只存在主机上，所有机器共用，见 translate.go）

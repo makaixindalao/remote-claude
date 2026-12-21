@@ -290,3 +290,95 @@ func TestInternalDirsNotProjects(t *testing.T) {
 		t.Errorf("列表 = %s", got)
 	}
 }
+
+func (r *projectRig) rename(name, title string) (int, map[string]any) {
+	r.t.Helper()
+	return r.post(r.s.handleProjectRename, map[string]any{"project": name, "title": title})
+}
+
+// title：重新起一个 Server 来看，确认存住了
+func (r *projectRig) title(name string) string {
+	r.t.Helper()
+	for _, p := range newServer(r.s.cfg).projects() {
+		if p.Name == name {
+			return p.Title
+		}
+	}
+	r.t.Fatalf("列表里没有 %s", name)
+	return ""
+}
+
+func TestProjectRename(t *testing.T) {
+	r := newProjectRig(t, "app", "tool/x")
+	if code, v := r.rename("app", "  我的  应用 "); code != 200 {
+		t.Fatalf("改名: %d %v", code, v)
+	}
+	if got := r.title("app"); got != "我的 应用" {
+		t.Errorf("名称 = %q", got)
+	}
+	// 目录、接口里认的名字都不变
+	if r.names() != "app,tool/x" || !isDir(r.dir("app")) {
+		t.Errorf("项目或目录变了: %s", r.names())
+	}
+
+	for _, c := range []struct {
+		name, title string
+		code        int
+	}{
+		{"nope", "x", 404},
+		{"tool/x", "我的 应用", 409},                 // 和别的项目的显示名称一样
+		{"tool/x", "app", 409},                   // 和别的项目的目录名一样
+		{"tool/x", strings.Repeat("长", 81), 400}, // 太长
+		{"app", "我的 应用", 200},                    // 没变
+	} {
+		if code, v := r.rename(c.name, c.title); code != c.code {
+			t.Errorf("%s → %q: %d %v，要 %d", c.name, c.title, code, v, c.code)
+		}
+	}
+	if got := r.title("tool/x"); got != "" {
+		t.Errorf("没改成的也存了: %q", got)
+	}
+
+	// 写目录名的地方跟着换；子目录还是写自己的
+	for dir, want := range map[string]string{"app": "修登录 · 我的 应用", "app/web": "修登录 · web"} {
+		if got := r.s.status.where(&agentState{Title: "修登录", Cwd: r.dir(dir)}, "cc-app"); got != want {
+			t.Errorf("通知里 %s: %q", dir, got)
+		}
+	}
+	r.s.status.update("cc-app", true, func(a *agentState) {
+		a.Agent, a.Status, a.Cwd, a.Asleep = agentClaude, "idle", r.dir("app"), 1
+	})
+	if list := r.s.sleepingSessions(nil); len(list) != 1 || list[0].Place != "我的 应用" {
+		t.Errorf("会话列表里: %+v", list)
+	}
+
+	// 清空、填回目录名都是不要了
+	for _, back := range []string{"", "app"} {
+		must(t, r.s.settings.update(func(v *Settings) { v.setProjectTitle("app", "旧名") }))
+		if code, _ := r.rename("app", back); code != 200 || r.title("app") != "" {
+			t.Errorf("填 %q 没回到目录名: %d %q", back, code, r.title("app"))
+		}
+	}
+}
+
+// 只移出列表的，加回来还是改过的名称；目录移走了的不留
+func TestProjectRenameThenDelete(t *testing.T) {
+	r := newProjectRig(t, "app", "gone")
+	for _, name := range []string{"app", "gone"} {
+		if code, v := r.rename(name, name+" 改过"); code != 200 {
+			t.Fatalf("改名: %d %v", code, v)
+		}
+	}
+	if code, v := r.remove("app", false); code != 200 {
+		t.Fatalf("移出列表: %d %v", code, v)
+	}
+	if code, v := r.create("app"); code != 200 || r.title("app") != "app 改过" {
+		t.Errorf("加回来: %d %v", code, v)
+	}
+	if code, v := r.remove("gone", true); code != 200 {
+		t.Fatalf("移走目录: %d %v", code, v)
+	}
+	if code, v := r.create("gone"); code != 200 || r.title("gone") != "" {
+		t.Errorf("重新新建的不该带着旧名称: %d %v", code, v)
+	}
+}

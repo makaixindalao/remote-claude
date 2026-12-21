@@ -75,6 +75,7 @@ func newServer(cfg *Config) *Server {
 	s.status.onChange = s.chats.changed
 	s.status.onModel = s.rememberUsed
 	s.status.manual = s.titles.get
+	s.status.places = s.projectPlaces
 	s.status.onSync = s.open.note
 	if tok, err := loadHookToken(); err != nil {
 		log.Printf("终端里的 claude 不报状态: %v", err)
@@ -125,6 +126,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /api/projects", a.require(s.handleProjectCreate))
 	mux.HandleFunc("POST /api/project/delete", a.require(s.handleProjectDelete))
 	mux.HandleFunc("POST /api/project/hide", a.require(s.handleProjectHide))
+	mux.HandleFunc("POST /api/project/rename", a.require(s.handleProjectRename))
 	mux.HandleFunc("POST /api/projects/clone", a.require(s.handleProjectClone))
 	mux.HandleFunc("GET /api/projects/clone/{id}", a.require(s.handleProjectCloneStatus))
 	mux.HandleFunc("GET /api/project/git", a.require(s.handleProjectGit))
