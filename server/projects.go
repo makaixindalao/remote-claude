@@ -88,13 +88,15 @@ type projRef struct {
 	discovered bool
 }
 
-// projectList：配置里列的 + 从会话记录里发现的、位于 Root 下的项目。只要名字和路径，不做统计 ——
-// 每个接口都要拿它校验项目名，得便宜
+// projectList：配置里列的 + 从会话记录里发现的、位于 Root 下的项目，去掉页面上删了的（projects_manage.go）。
+// 只要名字和路径，不做统计 —— 每个接口都要拿它校验项目名，得便宜
 func (s *Server) projectList() []projRef {
+	st, synced := s.settings.get(), syncedProjects(s.cfg.Root)
+	removed := removedProjects(st, synced)
 	seen := map[string]bool{}
 	var out []projRef
 	add := func(name string, discovered bool) {
-		if !seen[name] {
+		if !seen[name] && !removed[name] && !(discovered && internalDir(name)) {
 			seen[name] = true
 			out = append(out, projRef{name: name, path: filepath.Join(s.cfg.Root, name), discovered: discovered})
 		}
@@ -102,10 +104,10 @@ func (s *Server) projectList() []projRef {
 	for _, name := range s.cfg.Projects {
 		add(name, false)
 	}
-	for _, name := range s.settings.get().ExtraProjects { // 页面上克隆来的（projects_git.go）
+	for _, name := range st.ExtraProjects { // 页面上新建的、克隆来的（projects_manage.go、projects_git.go）
 		add(name, false)
 	}
-	for _, name := range syncedProjects(s.cfg.Root) {
+	for _, name := range synced {
 		add(name, false)
 	}
 	for _, name := range s.discover() {
@@ -134,9 +136,14 @@ func (s *Server) projectList() []projRef {
 		return len(cwds[i]) < len(cwds[j]) || len(cwds[i]) == len(cwds[j]) && cwds[i] < cwds[j]
 	})
 	cwds = slices.Compact(cwds)
+	// 在删掉了的项目的子目录里开的，跟着它一起不列，不然删了一个又冒出它的几个子目录来
+	var gone []string
+	for name := range removed {
+		gone = append(gone, filepath.Join(s.cfg.Root, name))
+	}
 	for _, cwd := range cwds {
 		rel, err := filepath.Rel(s.cfg.Root, cwd)
-		if err != nil || rel == "." || strings.HasPrefix(rel, "..") || ownedBy(cwd, refPaths(out)) != "" || !isDir(cwd) {
+		if err != nil || rel == "." || strings.HasPrefix(rel, "..") || ownedBy(cwd, refPaths(out)) != "" || ownedBy(cwd, gone) != "" || !isDir(cwd) {
 			continue
 		}
 		add(rel, true)

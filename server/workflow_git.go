@@ -207,7 +207,7 @@ func wfSanitizeSlug(s string) string {
 }
 
 func (g *wfGitManager) worktreeBase(rcRoot, project, taskShort string) string {
-	return filepath.Join(rcRoot, ".rc-worktrees", wfSanitizeSlug(project), wfSanitizeSlug(taskShort))
+	return filepath.Join(rcRoot, workflowTreesDir, wfSanitizeSlug(project), wfSanitizeSlug(taskShort))
 }
 
 // createIntegrationBranch 基于 baseSHA 创建任务总集成分支 wf/<short>/main（若已存在则返回当前 SHA）。

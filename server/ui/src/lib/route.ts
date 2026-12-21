@@ -4,8 +4,8 @@ import { HOST, hostHash } from '@/lib/host'
 
 // 用 hash 路由：刷新、前进后退、把链接发到手机上都能回到同一个页面，后端也不用管前端路由
 
-// 设置页的分页：外观只存在浏览器里，对话（新对话的默认模型这些）、翻译、语音、快捷命令、终端、通知、reclaude、Remote Control 是 VPS 上的设置
-export type SettingsTab = 'appearance' | 'chat' | 'workflows' | 'translate' | 'voice' | 'quick' | 'term' | 'notify' | 'reclaude' | 'rc' | 'machines'
+// 设置页的分页：外观只存在浏览器里，项目、对话（新对话的默认模型这些）、翻译、语音、快捷命令、终端、通知、reclaude、Remote Control 是 VPS 上的设置
+export type SettingsTab = 'appearance' | 'chat' | 'workflows' | 'translate' | 'voice' | 'quick' | 'term' | 'notify' | 'reclaude' | 'rc' | 'machines' | 'projects'
 
 export type Route =
   | { name: 'home' }
@@ -47,7 +47,7 @@ export function parseHash(hash: string): Route {
     case 'demo':
       return { name: 'demo' }
     case 'settings':
-      return { name: 'settings', tab: (['chat', 'workflows', 'translate', 'voice', 'quick', 'term', 'notify', 'reclaude', 'rc', 'machines'] as const).find((t) => t === parts[1]) ?? 'appearance' }
+      return { name: 'settings', tab: (['chat', 'workflows', 'translate', 'voice', 'quick', 'term', 'notify', 'reclaude', 'rc', 'machines', 'projects'] as const).find((t) => t === parts[1]) ?? 'appearance' }
   }
   return { name: 'home' }
 }

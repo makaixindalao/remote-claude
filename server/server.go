@@ -122,6 +122,8 @@ func (s *Server) routes() http.Handler {
 		mux.HandleFunc("GET /install.sh", s.handleInstallScript)
 	}
 	mux.HandleFunc("GET /api/projects", a.require(s.handleProjects))
+	mux.HandleFunc("POST /api/projects", a.require(s.handleProjectCreate))
+	mux.HandleFunc("POST /api/project/delete", a.require(s.handleProjectDelete))
 	mux.HandleFunc("POST /api/project/hide", a.require(s.handleProjectHide))
 	mux.HandleFunc("POST /api/projects/clone", a.require(s.handleProjectClone))
 	mux.HandleFunc("GET /api/projects/clone/{id}", a.require(s.handleProjectCloneStatus))

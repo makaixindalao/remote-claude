@@ -37,8 +37,11 @@ type Data = {
   showHidden: boolean // 列表里把隐藏的项目也摆出来（好取消隐藏），只管这一次打开页面
   setShowHidden: (show: boolean) => void
   hideProject: (name: string, hidden: boolean) => Promise<void>
+  // 从列表里删掉项目；trash 再把目录挪进回收站，返回挪到了哪（../../../projects_manage.go）。不成就抛出去，由删除框写在原地
+  deleteProject: (name: string, trash: boolean) => Promise<string>
   agents: Agent[] // 这台机器上装了的 CLI
   name: string // 这台机器叫什么（没问到之前是空的）
+  root: string // 这台机器的项目根目录（同上）
   machines: Machine[] // 打开的这台服务器 + 连在它上面的节点；只有一台时页面上不出现「机器」这回事
   offline: boolean // 现在看的是节点，而它没连着：这一页的数据都拿不到
   // 置顶的对话（见 ../lib/pins.ts、../../../pins.go）：哪台机器上的都行，顺序是自己摆的。存在主机上，所有浏览器共用
@@ -123,6 +126,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
   const loaded = fresh || !!cached
   const [agents, setAgents] = useState<Agent[]>(cached?.agents ?? ['claude'])
   const [name, setName] = useState(cached?.name || seed?.name || '')
+  const [root, setRoot] = useState('')
   const [machines, setMachines] = useState<Machine[]>(seed?.machines ?? cached?.machines ?? [])
   // 带过来的是刚问到的，算数：换到一台掉了线的机器上，马上就说没连上
   const [machinesFresh, setMachinesFresh] = useState(!!seed)
@@ -184,10 +188,11 @@ export function DataProvider({ children }: { children: ReactNode }) {
 
   // 装了哪些 CLI、叫什么不会变，登录后问一次
   useEffect(() => {
-    api<{ agents?: string[]; name?: string }>('/api/me')
+    api<{ agents?: string[]; name?: string; root?: string }>('/api/me')
       .then((me) => {
         if (me.agents?.length) setAgents(me.agents.map(agentOf))
         if (me.name) setName(me.name)
+        if (me.root) setRoot(me.root)
       })
       .catch(() => {})
   }, [])
@@ -257,20 +262,22 @@ export function DataProvider({ children }: { children: ReactNode }) {
     [refresh],
   )
 
+  // 项目不在列表里了（隐藏、删除）：顺手收起来，别再每 10 秒拉它的会话
+  const collapseProject = useCallback((name: string) => {
+    setExpanded((old) => {
+      if (!old.has(name)) return old
+      const next = new Set(old)
+      next.delete(name)
+      saveExpanded(next)
+      return next
+    })
+  }, [])
+
   // 隐藏只是个标记，存在 VPS 上（手机和电脑是同一份）。先在页面上改掉，服务器答了再对一遍
   const hideProject = useCallback(
     async function hide(name: string, hidden: boolean) {
       setProjects((old) => old.map((p) => (p.name === name ? { ...p, hidden } : p)))
-      if (hidden) {
-        // 顺手收起来：不在列表里了，别再每 10 秒拉它的会话
-        setExpanded((old) => {
-          if (!old.has(name)) return old
-          const next = new Set(old)
-          next.delete(name)
-          saveExpanded(next)
-          return next
-        })
-      }
+      if (hidden) collapseProject(name)
       try {
         await api('/api/project/hide', { method: 'POST', body: { project: name, hidden } })
         toast.success(hidden ? `已隐藏 ${name}` : `已取消隐藏 ${name}`, {
@@ -281,7 +288,18 @@ export function DataProvider({ children }: { children: ReactNode }) {
       }
       refresh()
     },
-    [refresh],
+    [refresh, collapseProject],
+  )
+
+  const deleteProject = useCallback(
+    async (name: string, trash: boolean) => {
+      const r = await api<{ trash?: string }>('/api/project/delete', { method: 'POST', body: { project: name, trash } })
+      setProjects((old) => old.filter((p) => p.name !== name))
+      collapseProject(name)
+      void refresh()
+      return r.trash ?? ''
+    },
+    [refresh, collapseProject],
   )
 
   // 哪台机器上现在有哪些 tmux 会话，只放拿得准的（服务器答过了、那台机器连着、列表也到了）：
@@ -469,6 +487,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
       fresh,
       agents,
       name,
+      root,
       machines,
       offline,
       pins,
@@ -480,6 +499,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
       showHidden,
       setShowHidden,
       hideProject,
+      deleteProject,
       archiveSession,
       deleteSession,
       renameSession,
@@ -497,6 +517,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
       fresh,
       agents,
       name,
+      root,
       machines,
       offline,
       pins,
@@ -507,6 +528,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
       toggleProject,
       showHidden,
       hideProject,
+      deleteProject,
       archiveSession,
       deleteSession,
       renameSession,

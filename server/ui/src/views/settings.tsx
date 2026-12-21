@@ -33,6 +33,7 @@ import { cn } from '@/lib/utils'
 import { ChatSettings } from '@/views/settings-chat'
 import { MachineSettings } from '@/views/settings-machines'
 import { NotifySettings } from '@/views/settings-notify'
+import { ProjectSettings } from '@/views/settings-projects'
 import { QuickCommandSettings } from '@/views/settings-quick'
 import { RemoteControlSettings } from '@/views/settings-rc'
 import { TermSettings } from '@/views/settings-term'
@@ -42,7 +43,7 @@ import { ReclaudeSettings } from '@/views/settings-reclaude'
 import { WorkflowSettings } from '@/views/settings-workflows'
 
 // 设置页分几页：外观（主题、字体、字号，只存在这个浏览器里，改了当场生效），
-// 对话（新对话的默认模型 / effort / 权限）、快捷命令（输入框上方那一排）、终端（闲置多久自动关）、通知、reclaude 和 Remote Control（存在机器上，所有浏览器共用）。
+// 项目（新建、删除、隐藏）、对话（新对话的默认模型 / effort / 权限）、快捷命令（输入框上方那一排）、终端（闲置多久自动关）、通知、reclaude 和 Remote Control（存在机器上，所有浏览器共用）。
 // 存在机器上的那几页是现在看的那台机器的（lib/host.ts）；通知例外，哪台机器上的会话都由主机发，设置也只有主机那一份
 
 const SAMPLE = `字号和字体改了马上生效，**整个页面**都跟着变。The quick brown fox jumps over the lazy dog.
@@ -56,6 +57,7 @@ const total = items.reduce((sum, x) => sum + x.price, 0)
 const TABS: [SettingsTab, string, 'browser' | 'here' | 'hub' | 'shared' | 'machines'][] = [
   ['appearance', '外观', 'browser'],
   ['machines', '机器', 'machines'],
+  ['projects', '项目', 'here'],
   ['chat', '对话', 'here'],
   ['workflows', '工作流', 'here'],
   ['translate', '翻译', 'shared'],
@@ -120,6 +122,8 @@ export function SettingsView({ tab }: { tab: SettingsTab }) {
             <RemoteControlSettings />
           ) : tab === 'machines' ? (
             <MachineSettings />
+          ) : tab === 'projects' ? (
+            <ProjectSettings />
           ) : (
             <AppearanceSettings />
           )}

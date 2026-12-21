@@ -49,8 +49,10 @@ type Settings struct {
 	QuickCommands *[]QuickCommand `json:"quickCommands,omitempty"`
 	// 置顶的对话：侧栏最上面那一组，照这个顺序摆（见 pins.go）
 	PinnedChats []PinnedChat `json:"pinnedChats,omitempty"`
-	// 在页面上从 git 地址克隆到这台机器上的项目（相对 Root，见 projects_git.go），和 RCWEB_PROJECTS 一样列出来
+	// 在页面上新建的、从 git 地址克隆到这台机器上的项目（相对 Root，见 projects_manage.go、projects_git.go），和 RCWEB_PROJECTS 一样列出来
 	ExtraProjects []string `json:"extraProjects,omitempty"`
+	// 在页面上删掉了的项目：配置里写着、会话记录里发现的都不再列（见 projects_manage.go）
+	RemovedProjects []string `json:"removedProjects,omitempty"`
 	// 机器的排列顺序（只存在主机上，见 machine_order.go）：侧栏、机器菜单、设置 → 机器都照它摆，名单外的排后面按名字
 	MachineOrder []string `json:"machineOrder,omitempty"`
 	// 自动翻译英文思考过程和模型回复（只存在主机上，所有机器共用，见 translate.go）

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -141,15 +142,12 @@ func gitNet(ctx context.Context, dir string, args ...string) *exec.Cmd {
 	return cmd
 }
 
-// addExtraProject：克隆好的项目记进这台机器的设置
+// addExtraProject：新建、克隆好的项目记进这台机器的设置。以前删过、隐藏过同名的，这下都不算了
 func (s *Server) addExtraProject(name string) error {
-	for _, p := range s.cfg.Projects {
-		if p == name {
-			return nil
-		}
-	}
 	return s.settings.update(func(v *Settings) {
-		if !slices.Contains(v.ExtraProjects, name) {
+		v.RemovedProjects = without(v.RemovedProjects, name)
+		v.HiddenProjects = without(v.HiddenProjects, name)
+		if !slices.Contains(s.cfg.Projects, name) && !slices.Contains(v.ExtraProjects, name) {
 			v.ExtraProjects = append(v.ExtraProjects, name)
 		}
 	})
@@ -170,12 +168,9 @@ func (s *Server) handleProjectClone(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "git 地址要像 https://github.com/you/repo.git 或 git@github.com:you/repo.git")
 		return
 	}
-	name := strings.Trim(strings.TrimSpace(body.Name), "/")
-	if name == "" {
-		name = repoName(raw)
-	}
-	if !projectNameRe.MatchString(name) || strings.Contains(name, "..") {
-		writeErr(w, http.StatusBadRequest, "项目名只能是字母、数字、. _ -，可以用 / 分层: "+name)
+	name, err := cleanProjectName(cmp.Or(strings.Trim(strings.TrimSpace(body.Name), "/"), repoName(raw)))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	dir := filepath.Join(s.cfg.Root, filepath.FromSlash(name))

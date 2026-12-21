@@ -75,7 +75,8 @@ import { HOST } from '@/lib/host'
 import { href, hrefOn, navigate, parseHash, useHash } from '@/lib/route'
 import { cn } from '@/lib/utils'
 
-const filterLabel: Record<SessionFilter, string> = { active: '活跃', archived: '已归档', all: '全部' }
+// 筛的是项目底下列哪些会话。写全「会话」：标题只写「项目 · 已归档」会看成是项目归档了（项目只有隐藏，没有归档）
+const filterLabel: Record<SessionFilter, string> = { active: '活跃会话', archived: '已归档会话', all: '全部会话' }
 
 // 项目旁边的数字跟着筛选走
 function sessionCount(p: Project, f: SessionFilter) {
@@ -170,7 +171,7 @@ export function AppSidebar({ onLogout }: { onLogout: () => void }) {
           <CloneProjectDialog open={cloneOpen} onOpenChange={setCloneOpen} />
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
-              <SidebarGroupAction title="筛选会话" className={cn(sessionFilter !== 'active' && 'text-primary')}>
+              <SidebarGroupAction title="项目下面列哪些会话" className={cn(sessionFilter !== 'active' && 'text-primary')}>
                 <ListFilterIcon />
               </SidebarGroupAction>
             </DropdownMenuTrigger>
