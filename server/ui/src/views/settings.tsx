@@ -1,5 +1,24 @@
 import { useEffect, useId, useState, type CSSProperties, type ReactNode } from 'react'
-import { MinusIcon, MonitorIcon, MoonIcon, PlusIcon, SunIcon } from 'lucide-react'
+import {
+  BellIcon,
+  FolderIcon,
+  LanguagesIcon,
+  LayersIcon,
+  MessageSquareIcon,
+  MicIcon,
+  MinusIcon,
+  MonitorIcon,
+  MoonIcon,
+  PaletteIcon,
+  PlusIcon,
+  RadioIcon,
+  ServerIcon,
+  SquareTerminalIcon,
+  SunIcon,
+  WaypointsIcon,
+  ZapIcon,
+  type LucideIcon,
+} from 'lucide-react'
 import { useTheme } from 'next-themes'
 import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
@@ -54,19 +73,19 @@ const total = items.reduce((sum, x) => sum + x.price, 0)
 \`\`\``
 
 // 第三项：这一页的设置存在哪。here = 现在看的这台机器上；shared = 存在主机上、所有机器共用；machines = 主机上的机器登记
-const TABS: [SettingsTab, string, 'browser' | 'here' | 'hub' | 'shared' | 'machines'][] = [
-  ['appearance', '外观', 'browser'],
-  ['machines', '机器', 'machines'],
-  ['projects', '项目', 'here'],
-  ['chat', '对话', 'here'],
-  ['workflows', '工作流', 'here'],
-  ['translate', '翻译', 'shared'],
-  ['voice', '语音', 'shared'],
-  ['quick', '快捷命令', 'shared'],
-  ['term', '终端', 'here'],
-  ['notify', '通知', 'hub'],
-  ['reclaude', 'reclaude', 'here'],
-  ['rc', 'Remote Control', 'here'],
+const TABS: [SettingsTab, string, 'browser' | 'here' | 'hub' | 'shared' | 'machines', LucideIcon][] = [
+  ['appearance', '外观', 'browser', PaletteIcon],
+  ['machines', '机器', 'machines', ServerIcon],
+  ['projects', '项目', 'here', FolderIcon],
+  ['chat', '对话', 'here', MessageSquareIcon],
+  ['workflows', '工作流', 'here', LayersIcon],
+  ['translate', '翻译', 'shared', LanguagesIcon],
+  ['voice', '语音', 'shared', MicIcon],
+  ['quick', '快捷命令', 'shared', ZapIcon],
+  ['term', '终端', 'here', SquareTerminalIcon],
+  ['notify', '通知', 'hub', BellIcon],
+  ['reclaude', 'reclaude', 'here', WaypointsIcon],
+  ['rc', 'Remote Control', 'here', RadioIcon],
 ]
 
 export function SettingsView({ tab }: { tab: SettingsTab }) {
@@ -84,49 +103,62 @@ export function SettingsView({ tab }: { tab: SettingsTab }) {
   return (
     <>
       <PageHeader title="设置" subtitle={where} />
-      <div className="min-h-0 flex-1 overflow-y-auto">
-        <div className="mx-auto max-w-3xl space-y-10 p-4 md:p-8">
-          <nav className="relative isolate flex max-w-full gap-0.5 overflow-x-auto rounded-xl border p-1 [scrollbar-width:none] sm:inline-flex">
+      {/* @container/settings 看这一栏自己的宽度（分栏时屏幕够宽、单栏可能很窄）：
+          够宽时栏目立在左侧并吸顶，窄栏或手机上放在顶部自动换行，不横向裁切遮挡 */}
+      <div className="@container/settings min-h-0 flex-1 overflow-y-auto">
+        <div className="mx-auto max-w-3xl space-y-6 p-4 md:space-y-8 md:p-8 @[56rem]/settings:flex @[56rem]/settings:max-w-5xl @[56rem]/settings:items-start @[56rem]/settings:gap-8 @[56rem]/settings:space-y-0 @[64rem]/settings:gap-10">
+          <nav
+            aria-label="设置栏目"
+            className="relative isolate flex flex-wrap gap-1 border-b pb-3.5 @[56rem]/settings:sticky @[56rem]/settings:top-8 @[56rem]/settings:-mt-1.5 @[56rem]/settings:min-w-48 @[56rem]/settings:shrink-0 @[56rem]/settings:flex-col @[56rem]/settings:flex-nowrap @[56rem]/settings:gap-0.5 @[56rem]/settings:border-b-0 @[56rem]/settings:pb-0"
+          >
             {/* 选中的那一页底下垫的底，换页时滑过去 */}
             <Glide selector='[aria-current="page"]' className="bg-muted" />
-            {TABS.map(([t, label]) => (
+            {TABS.map(([t, label, , Icon]) => (
               <Button
                 key={t}
                 asChild
                 size="sm"
                 variant="ghost"
                 aria-current={tab === t ? 'page' : undefined}
-                className={cn('px-3.5 aria-[current=page]:bg-muted aria-[current=page]:text-foreground', tab !== t && 'text-muted-foreground')}
+                className={cn(
+                  'gap-1.5 px-2 aria-[current=page]:bg-muted aria-[current=page]:text-foreground @[56rem]/settings:w-full @[56rem]/settings:justify-start @[56rem]/settings:gap-2.5 @[56rem]/settings:px-3',
+                  tab !== t && 'text-muted-foreground',
+                )}
               >
-                <a href={href.settings(t)}>{label}</a>
+                <a href={href.settings(t)}>
+                  <Icon className={cn('size-3.5 @[56rem]/settings:size-4', tab !== t && 'opacity-70')} />
+                  <span>{label}</span>
+                </a>
               </Button>
             ))}
           </nav>
-          {tab === 'chat' ? (
-            <ChatSettings />
-          ) : tab === 'workflows' ? (
-            <WorkflowSettings />
-          ) : tab === 'translate' ? (
-            <TranslateSettings />
-          ) : tab === 'voice' ? (
-            <VoiceSettings />
-          ) : tab === 'quick' ? (
-            <QuickCommandSettings />
-          ) : tab === 'term' ? (
-            <TermSettings />
-          ) : tab === 'notify' ? (
-            <NotifySettings />
-          ) : tab === 'reclaude' ? (
-            <ReclaudeSettings />
-          ) : tab === 'rc' ? (
-            <RemoteControlSettings />
-          ) : tab === 'machines' ? (
-            <MachineSettings />
-          ) : tab === 'projects' ? (
-            <ProjectSettings />
-          ) : (
-            <AppearanceSettings />
-          )}
+          <div className="min-w-0 flex-1 space-y-10">
+            {tab === 'chat' ? (
+              <ChatSettings />
+            ) : tab === 'workflows' ? (
+              <WorkflowSettings />
+            ) : tab === 'translate' ? (
+              <TranslateSettings />
+            ) : tab === 'voice' ? (
+              <VoiceSettings />
+            ) : tab === 'quick' ? (
+              <QuickCommandSettings />
+            ) : tab === 'term' ? (
+              <TermSettings />
+            ) : tab === 'notify' ? (
+              <NotifySettings />
+            ) : tab === 'reclaude' ? (
+              <ReclaudeSettings />
+            ) : tab === 'rc' ? (
+              <RemoteControlSettings />
+            ) : tab === 'machines' ? (
+              <MachineSettings />
+            ) : tab === 'projects' ? (
+              <ProjectSettings />
+            ) : (
+              <AppearanceSettings />
+            )}
+          </div>
         </div>
       </div>
     </>
