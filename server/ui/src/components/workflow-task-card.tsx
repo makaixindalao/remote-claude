@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { AlertCircleIcon, ArchiveIcon, ArchiveRestoreIcon, CheckCircle2Icon, EllipsisIcon, FolderIcon, LayersIcon, Loader2Icon, Trash2Icon } from 'lucide-react'
+import { AlertCircleIcon, ArchiveIcon, ArchiveRestoreIcon, CheckCircle2Icon, EllipsisIcon, FolderIcon, LayersIcon, Loader2Icon, ShieldCheckIcon, Trash2Icon } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardAction, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
@@ -182,6 +182,22 @@ export function WorkflowTaskCard({
             {task.totalUnits > 0 ? `${task.featureCount} 特性 · ${task.doneUnits}/${task.totalUnits} 单元` : `分支 ${task.baseBranch}`}
           </span>
           <div className="flex items-center gap-2">
+            {!archived && task.guardianEnabled && (
+              <span
+                className={cn(
+                  'inline-flex items-center gap-1 text-[11px]',
+                  task.guardianActive
+                    ? 'font-medium text-(--rc-running)'
+                    : task.guardianLastDecision === 'escalate_human' || task.guardianLastDecision === 'error'
+                      ? 'font-medium text-(--rc-waiting)'
+                      : 'text-(--rc-done)',
+                )}
+                title={task.guardianActive ? '守护者巡检中' : '已启用流程守护者'}
+              >
+                <ShieldCheckIcon className="size-3" />
+                {task.guardianActive ? '巡检中' : task.guardianInterventions ? `守护·${task.guardianInterventions}` : '守护'}
+              </span>
+            )}
             {active && hb.text && task.totalUnits === 0 && (
               <span className={cn('font-mono text-[11px]', hb.quiet ? 'text-(--rc-waiting)' : 'text-(--rc-done)')}>{hb.text}</span>
             )}

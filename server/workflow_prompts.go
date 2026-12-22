@@ -182,6 +182,24 @@ const finalAcceptanceSchema = `{
   "required": ["verdict", "summary", "blockers"]
 }`
 
+// wfGuardianSchemaJSON 流程守护者严格结构化决策 Schema（兼容 Codex / Claude / AGY）
+const wfGuardianSchemaJSON = `{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "decision": {
+      "type": "string",
+      "enum": ["noop_wait", "nudge_channel", "retry_unit", "resume_task", "escalate_human"]
+    },
+    "target": { "type": "string" },
+    "diagnosis": { "type": "string" },
+    "message": { "type": "string" },
+    "delay_seconds": { "type": "integer" },
+    "recommended_action": { "type": "string" }
+  },
+  "required": ["decision", "target", "diagnosis", "message", "delay_seconds", "recommended_action"]
+}`
+
 func buildPMInitialPrompt(project, rawPrompt string) string {
 	return fmt.Sprintf(`你是项目 "%s" 的产品经理（PM），正在直接与用户沟通需求。
 

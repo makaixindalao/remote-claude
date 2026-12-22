@@ -16,7 +16,7 @@ import { useData } from '@/hooks/use-data'
 import { projectLabel } from '@/lib/api'
 import { agentLabel, agentModes, type Agent } from '@/lib/agents'
 import { modelName, optionName, sameModel } from '@/lib/models'
-import { workflowApi, type CommandStep, type ReviewerSlot, type RoleEndpoint, type WorkflowPresetConfig } from '@/lib/workflow'
+import { workflowApi, defaultGuardianConfig, type CommandStep, type GuardianConfig, type GuardianMode, type ReviewerSlot, type RoleEndpoint, type WorkflowPresetConfig } from '@/lib/workflow'
 
 const WORKFLOW_AGENTS: Agent[] = ['claude', 'codex', 'agy']
 const ALL_EFFORTS = [
@@ -159,6 +159,22 @@ export function WorkflowSettings() {
 
   function updateRole(key: 'pm' | 'architect' | 'developer', patch: Partial<RoleEndpoint>) {
     setPreset((cur) => (cur ? { ...cur, [key]: { ...cur[key], ...patch } } : cur))
+  }
+
+  function updateGuardian(patch: Partial<GuardianConfig>) {
+    setPreset((cur) => {
+      if (!cur) return cur
+      const base = defaultGuardianConfig(cur.guardian)
+      return { ...cur, guardian: { ...base, ...patch } }
+    })
+  }
+
+  function updateGuardianRole(patch: Partial<RoleEndpoint>) {
+    setPreset((cur) => {
+      if (!cur) return cur
+      const base = defaultGuardianConfig(cur.guardian)
+      return { ...cur, guardian: { ...base, role: { ...base.role, ...patch } } }
+    })
   }
 
   function updateReviewer(idx: number, patch: Partial<ReviewerSlot>) {
@@ -454,6 +470,210 @@ export function WorkflowSettings() {
               </div>
             </div>
           </Section>
+
+          {(() => {
+            const g = defaultGuardianConfig(preset.guardian)
+            const triggerInvalid = g.enabled && !g.hookWakeup && (g.intervalMinutes ?? 0) <= 0
+            return (
+              <Section
+                title="流程守护者（可选）"
+                desc="启动编排任务时可按需开启，用只读模型监督异常阻塞、静默卡顿与工具死循环；严禁替人批权限、强制放行或合入主线。"
+              >
+                <div className="space-y-4 rounded-xl border bg-card p-4">
+                  <div className="flex items-center justify-between gap-4">
+                    <div>
+                      <p className="text-sm font-medium">新建任务默认启用守护者</p>
+                      <p className="text-xs text-muted-foreground">
+                        可在新建任务弹窗或任务详情页随时开关与微调；使用独立并发槽位，不与开发/审查进程争抢额度
+                      </p>
+                    </div>
+                    <Switch
+                      checked={g.enabled}
+                      onCheckedChange={(checked) =>
+                        updateGuardian({
+                          enabled: checked,
+                          hookWakeup: checked && !g.hookWakeup && (g.intervalMinutes ?? 0) <= 0 ? true : g.hookWakeup,
+                        })
+                      }
+                    />
+                  </div>
+
+                  <div className="grid gap-2.5 border-t pt-3.5 sm:grid-cols-3">
+                    <div className="space-y-1">
+                      <Label className="text-xs text-muted-foreground">守护者 CLI（强制只读）</Label>
+                      <Select
+                        value={g.role.agent}
+                        onValueChange={(v) => {
+                          const nextAgent = v as Agent
+                          const nextEffort = nextAgent === 'codex' && g.role.effort === 'max' ? 'high' : g.role.effort
+                          updateGuardianRole({
+                            agent: nextAgent,
+                            model: '',
+                            effort: nextEffort,
+                            permissionMode: nextAgent === 'codex' ? 'read-only' : nextAgent === 'agy' ? 'plan' : 'dontAsk',
+                          })
+                        }}
+                      >
+                        <SelectTrigger className="h-8 text-xs">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          {WORKFLOW_AGENTS.map((a) => (
+                            <SelectItem key={a} value={a}>
+                              {agentLabel[a]}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    </div>
+                    <div className="space-y-1">
+                      <Label className="text-xs text-muted-foreground">模型（推荐轻量快模型）</Label>
+                      <ModelSelect
+                        agent={g.role.agent}
+                        project={scope}
+                        value={g.role.model ?? ''}
+                        onChange={(m) => updateGuardianRole({ model: m })}
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <Label className="text-xs text-muted-foreground">推理强度</Label>
+                      <Select
+                        value={g.role.effort || '__default__'}
+                        onValueChange={(v) => updateGuardianRole({ effort: v === '__default__' ? '' : v })}
+                      >
+                        <SelectTrigger className="h-8 text-xs">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          {effortsForAgent(g.role.agent).map((e) => (
+                            <SelectItem key={e.value} value={e.value}>
+                              {e.label}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    </div>
+                  </div>
+
+                  <div className="grid gap-3 border-t pt-3.5 sm:grid-cols-2 lg:grid-cols-5">
+                    <div className="space-y-1">
+                      <Label className="text-xs text-muted-foreground">介入策略</Label>
+                      <Select
+                        value={g.mode || 'auto_recover'}
+                        onValueChange={(v) => updateGuardian({ mode: v as GuardianMode })}
+                      >
+                        <SelectTrigger className="h-8 text-xs">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="auto_recover">安全自动恢复</SelectItem>
+                          <SelectItem value="diagnose">仅诊断与通知</SelectItem>
+                        </SelectContent>
+                      </Select>
+                    </div>
+                    <div className="space-y-1">
+                      <Label className="text-xs text-muted-foreground">定时巡检周期</Label>
+                      <Select
+                        value={String(g.intervalMinutes ?? 5)}
+                        onValueChange={(v) => updateGuardian({ intervalMinutes: Number(v) })}
+                      >
+                        <SelectTrigger className="h-8 text-xs">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="0">关闭（仅 Hook）</SelectItem>
+                          <SelectItem value="3">每 3 分钟</SelectItem>
+                          <SelectItem value="5">每 5 分钟</SelectItem>
+                          <SelectItem value="10">每 10 分钟</SelectItem>
+                          <SelectItem value="15">每 15 分钟</SelectItem>
+                          <SelectItem value="30">每 30 分钟</SelectItem>
+                        </SelectContent>
+                      </Select>
+                    </div>
+                    <div className="space-y-1">
+                      <Label htmlFor="wf-guard-idle" className="text-xs text-muted-foreground">
+                        静默阈值（分钟）
+                      </Label>
+                      <Input
+                        id="wf-guard-idle"
+                        type="number"
+                        min={2}
+                        max={60}
+                        value={g.idleTimeoutMinutes || ''}
+                        onChange={(e) =>
+                          updateGuardian({ idleTimeoutMinutes: e.target.value === '' ? 0 : Number(e.target.value) })
+                        }
+                        onBlur={() =>
+                          updateGuardian({
+                            idleTimeoutMinutes: Math.min(60, Math.max(2, Math.round(g.idleTimeoutMinutes || 6))),
+                          })
+                        }
+                        className="h-8 text-xs tabular-nums"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <Label htmlFor="wf-guard-max" className="text-xs text-muted-foreground">
+                        最大自动介入次数
+                      </Label>
+                      <Input
+                        id="wf-guard-max"
+                        type="number"
+                        min={1}
+                        max={30}
+                        value={g.maxInterventions || ''}
+                        onChange={(e) =>
+                          updateGuardian({ maxInterventions: e.target.value === '' ? 0 : Number(e.target.value) })
+                        }
+                        onBlur={() =>
+                          updateGuardian({
+                            maxInterventions: Math.min(30, Math.max(1, Math.round(g.maxInterventions || 6))),
+                          })
+                        }
+                        className="h-8 text-xs tabular-nums"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <Label htmlFor="wf-guard-cd" className="text-xs text-muted-foreground">
+                        同目标冷却（秒）
+                      </Label>
+                      <Input
+                        id="wf-guard-cd"
+                        type="number"
+                        min={10}
+                        max={3600}
+                        value={g.cooldownSeconds || ''}
+                        onChange={(e) =>
+                          updateGuardian({ cooldownSeconds: e.target.value === '' ? 0 : Number(e.target.value) })
+                        }
+                        onBlur={() =>
+                          updateGuardian({
+                            cooldownSeconds: Math.min(3600, Math.max(10, Math.round(g.cooldownSeconds || 90))),
+                          })
+                        }
+                        className="h-8 text-xs tabular-nums"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-4 border-t pt-3">
+                    <div>
+                      <p className="text-sm font-medium">事件 Hook 实时唤醒</p>
+                      <p className="text-xs text-muted-foreground">
+                        单元阻塞、异常暂停、静默卡顿或工具死循环时经去抖合并实时唤醒；定时巡检则先跑零 Token 探针，命中异常才调模型
+                      </p>
+                    </div>
+                    <Switch
+                      checked={g.hookWakeup ?? true}
+                      onCheckedChange={(checked) => updateGuardian({ hookWakeup: checked })}
+                    />
+                  </div>
+                  {triggerInvalid && (
+                    <p className="text-xs text-(--rc-error)">启用守护者时，事件 Hook 唤醒与定时巡检至少开启一项。</p>
+                  )}
+                </div>
+              </Section>
+            )
+          })()}
 
           <Section
             title="AGY 无头只读命令白名单（全局）"

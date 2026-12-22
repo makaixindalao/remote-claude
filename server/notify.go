@@ -26,11 +26,13 @@ import (
 // 有人正开着这个对话 / 终端的页面（在前台）就不发（见 statusStore.watch）。设置存在 settings.json 的 notify 下。
 
 type Notice struct {
-	Kind  string // done | waiting | error
-	Title string
-	Body  string
-	Tmux  string // tmux 会话名：点通知打开这个对话
-	Node  string // 哪台节点上的（主机收到节点报上来的通知时填，见 node.go）；空 = 这台自己的
+	Kind       string // done | waiting | error
+	Title      string
+	Body       string
+	Tmux       string // tmux 会话名：点通知打开这个对话
+	WorkflowID string `json:"workflowId,omitempty"` // 工作流任务 ID：点通知打开编排任务
+	UnitID     string `json:"unitId,omitempty"`     // 可选：定位到指定执行单元
+	Node       string // 哪台节点上的（主机收到节点报上来的通知时填，见 node.go）；空 = 这台自己的
 }
 
 var noticeKinds = []string{"done", "waiting", "error"}
@@ -113,7 +115,24 @@ func (s *Server) notifyConfig() NotifyConfig {
 // sendNotice 同时发给所有订阅的浏览器和配了的 App；only 非空就只发这一条路（设置页的「试一下」）
 func (s *Server) sendNotice(n Notice, cfg NotifyConfig, only string) []error {
 	path, topic, tag := "/", "", "rcweb-"
-	if n.Tmux != "" {
+	if n.WorkflowID != "" {
+		wfPath := "/w/" + url.PathEscape(n.WorkflowID)
+		if n.UnitID != "" {
+			wfPath += "?unit=" + url.QueryEscape(n.UnitID)
+		}
+		if n.Node != "" {
+			path = "/#/@" + url.PathEscape(n.Node) + wfPath
+		} else {
+			path = "/#" + wfPath
+		}
+		id := "wf:" + n.WorkflowID
+		if n.Node != "" {
+			id = n.Node + ":" + id
+		}
+		tag = "rcweb-" + id
+		sum := sha256.Sum256([]byte(id))
+		topic = hex.EncodeToString(sum[:])[:32]
+	} else if n.Tmux != "" {
 		path = "/#/c/" + url.PathEscape(n.Tmux) // 挂着 hooks 的都是 claude，打开它的网页对话（那里能切到终端）
 		id := n.Tmux
 		if n.Node != "" { // 节点上的：地址里带着是哪台（见 ui 的 lib/host.ts）；两台机器上可能有同名的 tmux 会话

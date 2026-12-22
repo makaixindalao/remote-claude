@@ -29,6 +29,7 @@ import {
   SendIcon,
   ShieldAlertIcon,
   ShieldCheckIcon,
+  ShieldIcon,
   SquareIcon,
   TerminalIcon,
   TestTube2Icon,
@@ -55,6 +56,7 @@ import { DrawnSpark, Spark } from '@/components/spark'
 import { parseWorkflowTool, toolGroupLabel, toolIcon } from '@/components/tool-view'
 import { ViewMenuItems, ViewToggles } from '@/components/view-toggles'
 import { WorkflowCommitDiff } from '@/components/workflow-commit-diff'
+import { WorkflowGuardianPanel } from '@/components/workflow-guardian-panel'
 import { useData } from '@/hooks/use-data'
 import { archiveWorkflowTask, deleteWorkflowTask, useWorkflowTask } from '@/hooks/use-workflows'
 import { useIsMobile } from '@/hooks/use-mobile'
@@ -172,7 +174,7 @@ export function WorkflowView({ id, initialUnit }: { id: string; initialUnit?: st
   // 当单元被删或重规划替换时回落到当前活跃角色频道
   useEffect(() => {
     if (!task) return
-    if (channel !== 'pm' && channel !== 'architect' && !task.units.some((u) => u.id === channel)) {
+    if (channel !== 'pm' && channel !== 'architect' && channel !== 'guardian' && !task.units.some((u) => u.id === channel)) {
       setChannel(preferredChannelForTask(task))
     }
     if (lastUnitId && !task.units.some((u) => u.id === lastUnitId)) {
@@ -186,7 +188,7 @@ export function WorkflowView({ id, initialUnit }: { id: string; initialUnit?: st
     (next: string, nextTab: InspectorTab = 'chat') => {
       navVersionRef.current++
       setChannel(next)
-      if (next !== 'pm' && next !== 'architect') setLastUnitId(next)
+      if (next !== 'pm' && next !== 'architect' && next !== 'guardian') setLastUnitId(next)
       setTab(nextTab)
       if (compact) setMobilePane('chat')
     },
@@ -380,6 +382,41 @@ export function WorkflowView({ id, initialUnit }: { id: string; initialUnit?: st
           {conn === 'open' ? '实时' : '重连中'}
         </span>
 
+        {!archived && (!isTerminal || (task.guardian?.logs?.length ?? 0) > 0) && (
+          <button
+            type="button"
+            onClick={() => selectChannel('guardian', 'chat')}
+            className={cn(
+              'hidden items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] transition-colors tabular-nums @lg/header:inline-flex',
+              task.guardian?.active
+                ? 'border-(--rc-running)/40 bg-(--rc-running)/[0.08] text-(--rc-running)'
+                : task.roleConfig.guardian?.enabled
+                  ? task.guardian?.lastDecision === 'escalate_human' || task.guardian?.lastDecision === 'error'
+                    ? 'border-(--rc-waiting)/45 bg-(--rc-waiting)/[0.08] text-(--rc-waiting)'
+                    : 'border-(--rc-done)/35 text-(--rc-done) hover:bg-(--rc-done)/[0.06]'
+                  : 'border-border text-muted-foreground hover:bg-muted/60 hover:text-foreground',
+            )}
+            title="打开流程守护者监督与审计面板"
+          >
+            {task.guardian?.active ? (
+              <Loader2Icon className="size-3 animate-spin" />
+            ) : task.roleConfig.guardian?.enabled ? (
+              <ShieldCheckIcon className="size-3" />
+            ) : (
+              <ShieldIcon className="size-3" />
+            )}
+            <span>
+              {task.guardian?.active
+                ? '守护巡检中'
+                : task.roleConfig.guardian?.enabled
+                  ? task.guardian?.interventionsUsed
+                    ? `守护 · ${task.guardian.interventionsUsed}次`
+                    : '守护中'
+                  : '守护未开'}
+            </span>
+          </button>
+        )}
+
         {!archived && !isTerminal && !isMerging && (
           <Button
             size="sm"
@@ -473,7 +510,7 @@ export function WorkflowView({ id, initialUnit }: { id: string; initialUnit?: st
         <div className="flex shrink-0 items-center gap-1 border-b bg-muted/30 px-2.5 py-1.5">
           {(
             [
-              ['chat', channel === 'pm' ? '对话 · PM' : channel === 'architect' ? '对话 · 架构' : `对话 · ${channel}`],
+              ['chat', channel === 'pm' ? '对话 · PM' : channel === 'architect' ? '对话 · 架构' : channel === 'guardian' ? '流程守护' : `对话 · ${channel}`],
               ['board', `执行进度 (${task.units.filter((u) => u.status === 'done').length}/${task.units.length})`],
               ['waiting', `待我处理${waitingTotal > 0 ? ` (${waitingTotal})` : ''}`],
             ] as const
@@ -614,6 +651,8 @@ function LeftInspectorPane({
   const [sending, setSending] = useState(false)
   const [busyAction, setBusyAction] = useState(false)
   const [onlyKeyUpdates, setOnlyKeyUpdates] = useState(false)
+  const [focusArtifactId, setFocusArtifactId] = useState<string>('')
+  const clearFocusArtifact = useCallback(() => setFocusArtifactId(''), [])
   const [inFlightMode, setInFlightMode] = useState<'interrupt' | 'queue'>(() =>
     channel === 'architect' && task.status === 'planning' ? 'interrupt' : 'queue',
   )
@@ -621,6 +660,11 @@ function LeftInspectorPane({
   const feedRef = useRef<HTMLDivElement>(null)
   const stickBottom = useRef(true)
   const view = useView()
+
+  // 切换任务时清空一次性产物定位目标，避免跨任务串扰
+  useEffect(() => {
+    setFocusArtifactId('')
+  }, [task.id])
 
   // 切换任务、频道或任务状态变化时重置破坏性发送模式，避免模式粘连误触发打断或重规划
   useEffect(() => {
@@ -796,13 +840,22 @@ function LeftInspectorPane({
   const diffHead = selectedUnit ? selectedUnit.candidateSha || selectedUnit.checkpointSha : task.integrationSha
   const diffCwd = selectedUnit?.worktreePath || task.integrationWorkDir
 
-  const tabs: { key: InspectorTab; label: string; show: boolean }[] = [
-    { key: 'chat', label: '对话', show: true },
-    { key: 'diff', label: '代码 Diff', show: Boolean(selectedUnit || task.integrationSha) },
-    { key: 'review', label: '审查与子代理', show: Boolean(selectedUnit) },
-    { key: 'test', label: '测试日志', show: Boolean(selectedUnit) },
-    { key: 'artifacts', label: `产物 (${task.artifacts.length})`, show: true },
-  ]
+  const isGuardianChannel = channel === 'guardian'
+  const guardianEnabled = Boolean(task.roleConfig.guardian?.enabled)
+  const guardianActive = Boolean(task.guardian?.active)
+  const guardianAlert = task.guardian?.lastDecision === 'escalate_human' || task.guardian?.lastDecision === 'error'
+  const tabs: { key: InspectorTab; label: string; show: boolean }[] = isGuardianChannel
+    ? [
+        { key: 'chat', label: '监督与审计', show: true },
+        { key: 'artifacts', label: `产物 (${task.artifacts.length})`, show: true },
+      ]
+    : [
+        { key: 'chat', label: '对话', show: true },
+        { key: 'diff', label: '代码 Diff', show: Boolean(selectedUnit || task.integrationSha) },
+        { key: 'review', label: '审查与子代理', show: Boolean(selectedUnit) },
+        { key: 'test', label: '测试日志', show: Boolean(selectedUnit) },
+        { key: 'artifacts', label: `产物 (${task.artifacts.length})`, show: true },
+      ]
 
   const activeTabs = tabs.filter((t) => t.show)
   const safeTab: InspectorTab = activeTabs.some((t) => t.key === tab) ? tab : 'chat'
@@ -885,10 +938,38 @@ function LeftInspectorPane({
               {isUnitActive(pinnedUnit.status) && <span className="size-1.5 shrink-0 rounded-full bg-(--rc-running) animate-pulse" />}
             </button>
           )}
+
+          <button
+            type="button"
+            onClick={() => onSelectChannel('guardian', 'chat')}
+            className={cn(
+              'inline-flex shrink-0 items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition-colors',
+              isGuardianChannel
+                ? 'bg-background text-foreground shadow-xs ring-1 ring-border'
+                : guardianActive
+                  ? 'bg-(--rc-running)/[0.08] text-foreground hover:bg-(--rc-running)/15'
+                  : 'text-muted-foreground hover:bg-muted/60 hover:text-foreground',
+            )}
+            title="查看流程守护者状态、策略与巡检审计日志"
+          >
+            {guardianActive ? (
+              <Loader2Icon className="size-3.5 animate-spin text-(--rc-running)" />
+            ) : guardianEnabled ? (
+              <ShieldCheckIcon className={cn('size-3.5', guardianAlert ? 'text-(--rc-waiting)' : 'text-(--rc-done)')} />
+            ) : (
+              <ShieldIcon className="size-3.5 opacity-70" />
+            )}
+            <span>守护</span>
+            {guardianActive ? (
+              <span className="size-1.5 rounded-full bg-(--rc-running) animate-pulse" />
+            ) : guardianEnabled && (task.guardian?.interventionsUsed ?? 0) > 0 ? (
+              <span className="font-mono text-[10px] opacity-75 tabular-nums">{task.guardian?.interventionsUsed}</span>
+            ) : null}
+          </button>
         </div>
 
         <div className="flex shrink-0 items-center gap-1.5">
-          {!selectedUnit && focusRoleModel && (
+          {!selectedUnit && !isGuardianChannel && focusRoleModel && (
             <span className="hidden max-w-36 truncate font-mono text-[11px] text-muted-foreground sm:inline" title={focusRoleModel}>
               {focusRoleModel}
             </span>
@@ -963,7 +1044,7 @@ function LeftInspectorPane({
           ))}
         </div>
 
-        {safeTab === 'chat' && toolCount > 0 && (
+        {safeTab === 'chat' && !isGuardianChannel && toolCount > 0 && (
           <button
             type="button"
             onClick={() => setOnlyKeyUpdates((v) => !v)}
@@ -981,9 +1062,21 @@ function LeftInspectorPane({
         )}
       </div>
 
-      {/* 内容区 */}
-      {safeTab === 'chat' && (
-        <div className="flex min-h-0 flex-1 flex-col">
+      {/* 内容区：切到守护者视图时保留对话与门禁条挂载（hidden 隐藏），避免丢失尚未提交的规格编辑或计划勾选草稿 */}
+      {safeTab === 'chat' && isGuardianChannel && (
+        <WorkflowGuardianPanel
+          task={task}
+          onTaskChange={onTaskChange}
+          onRefresh={onRefresh}
+          onJumpTarget={(target) => onSelectChannel(target, 'chat')}
+          onOpenArtifact={(artId) => {
+            setFocusArtifactId(artId)
+            onTabChange('artifacts')
+          }}
+        />
+      )}
+
+      <div className={cn('min-h-0 flex-1 flex-col', safeTab === 'chat' && !isGuardianChannel ? 'flex' : 'hidden')}>
           {/* 派生子代理状态条（PM / 架构师 / 单元均可实时展示） */}
           {channelSubs.length > 0 && <ChannelSubagentsStrip subs={channelSubs} />}
 
@@ -1209,7 +1302,6 @@ function LeftInspectorPane({
             )}
           </div>
         </div>
-      )}
 
       {safeTab === 'diff' && (
         <WorkflowCommitDiff project={task.project} base={diffBase} head={diffHead} cwd={diffCwd} />
@@ -1221,7 +1313,14 @@ function LeftInspectorPane({
 
       {safeTab === 'test' && selectedUnit && <UnitTestLogInspector taskId={task.id} unit={selectedUnit} />}
 
-      {safeTab === 'artifacts' && <ArtifactInspector taskId={task.id} artifacts={task.artifacts} />}
+      {safeTab === 'artifacts' && (
+        <ArtifactInspector
+          taskId={task.id}
+          artifacts={task.artifacts}
+          focusArtifactId={focusArtifactId}
+          onFocusConsumed={clearFocusArtifact}
+        />
+      )}
     </>
   )
 }
@@ -2279,10 +2378,28 @@ function UnitTestLogInspector({ taskId, unit }: { taskId: string; unit: Workflow
   )
 }
 
-function ArtifactInspector({ taskId, artifacts }: { taskId: string; artifacts: WorkflowArtifact[] }) {
-  const [selectedId, setSelectedId] = useState<string>(artifacts[0]?.id ?? '')
+function ArtifactInspector({
+  taskId,
+  artifacts,
+  focusArtifactId,
+  onFocusConsumed,
+}: {
+  taskId: string
+  artifacts: WorkflowArtifact[]
+  focusArtifactId?: string
+  onFocusConsumed?: () => void
+}) {
+  const [selectedId, setSelectedId] = useState<string>(focusArtifactId || artifacts[0]?.id || '')
   const [content, setContent] = useState('')
   const [loading, setLoading] = useState(false)
+
+  useEffect(() => {
+    if (!focusArtifactId) return
+    if (artifacts.some((a) => a.id === focusArtifactId)) {
+      setSelectedId(focusArtifactId)
+      onFocusConsumed?.()
+    }
+  }, [focusArtifactId, artifacts, onFocusConsumed])
 
   useEffect(() => {
     if (!selectedId && artifacts[0]) setSelectedId(artifacts[0].id)
@@ -2320,7 +2437,10 @@ function ArtifactInspector({ taskId, artifacts }: { taskId: string; artifacts: W
           <button
             key={a.id}
             type="button"
-            onClick={() => setSelectedId(a.id)}
+            onClick={() => {
+              setSelectedId(a.id)
+              if (focusArtifactId) onFocusConsumed?.()
+            }}
             className={cn(
               'shrink-0 rounded-lg border px-2.5 py-1 font-mono transition-colors',
               current?.id === a.id ? 'border-primary bg-primary/10 text-foreground' : 'text-muted-foreground hover:bg-muted',

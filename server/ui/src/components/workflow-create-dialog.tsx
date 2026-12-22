@@ -1,17 +1,27 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { LayersIcon, PlayIcon, Settings2Icon } from 'lucide-react'
+import { ChevronDownIcon, LayersIcon, PlayIcon, Settings2Icon, ShieldCheckIcon } from 'lucide-react'
 import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
+import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
 import { AgentBadge } from '@/components/agent-badge'
 import { useData } from '@/hooks/use-data'
 import { projectLabel } from '@/lib/api'
 import { href, navigate } from '@/lib/route'
-import { workflowApi, type WorkflowPresetConfig } from '@/lib/workflow'
+import { cn } from '@/lib/utils'
+import {
+  defaultGuardianConfig,
+  guardianSummaryText,
+  workflowApi,
+  type GuardianConfig,
+  type GuardianMode,
+  type WorkflowPresetConfig,
+} from '@/lib/workflow'
 
 type Props = {
   open: boolean
@@ -34,14 +44,40 @@ export function WorkflowCreateDialog({ open, onOpenChange, defaultProject }: Pro
   const [prompt, setPrompt] = useState('')
   const [tier, setTier] = useState('auto')
   const [preset, setPreset] = useState<WorkflowPresetConfig | null>(null)
+  const [presetProject, setPresetProject] = useState('')
+  const [guardian, setGuardian] = useState<GuardianConfig>(() => defaultGuardianConfig())
+  const [guardianTouched, setGuardianTouched] = useState(false)
+  const guardianTouchedRef = useRef(false)
+  const [idleInput, setIdleInput] = useState('6')
+  const [showGuardianOpts, setShowGuardianOpts] = useState(false)
   const [submitting, setSubmitting] = useState(false)
   const wasOpen = useRef(false)
+
+  const markGuardianTouched = () => {
+    guardianTouchedRef.current = true
+    setGuardianTouched(true)
+  }
+
+  const handleProjectChange = (nextProject: string) => {
+    setProject(nextProject)
+    guardianTouchedRef.current = false
+    setGuardianTouched(false)
+    setShowGuardianOpts(false)
+    setPreset(null)
+    setPresetProject('')
+    const defG = defaultGuardianConfig()
+    setGuardian(defG)
+    setIdleInput(String(defG.idleTimeoutMinutes ?? 6))
+  }
 
   useEffect(() => {
     const justOpened = open && !wasOpen.current
     wasOpen.current = open
     if (!open) return
     if (justOpened) {
+      guardianTouchedRef.current = false
+      setGuardianTouched(false)
+      setShowGuardianOpts(false)
       if (defaultProject) {
         setProject(defaultProject)
       } else if (!project && visibleProjects[0]) {
@@ -55,18 +91,36 @@ export function WorkflowCreateDialog({ open, onOpenChange, defaultProject }: Pro
   useEffect(() => {
     if (!open || !project) return
     let cancelled = false
+    const reqProject = project
     workflowApi
-      .getPreset(project)
+      .getPreset(reqProject)
       .then((res) => {
-        if (!cancelled) setPreset(res.preset)
+        if (cancelled) return
+        setPreset(res.preset)
+        setPresetProject(reqProject)
+        if (!guardianTouchedRef.current) {
+          const nextG = defaultGuardianConfig(res.preset.guardian)
+          setGuardian(nextG)
+          setIdleInput(String(nextG.idleTimeoutMinutes ?? 6))
+        }
       })
       .catch(() => {
-        if (!cancelled) setPreset(null)
+        if (cancelled) return
+        setPreset(null)
+        setPresetProject('')
       })
     return () => {
       cancelled = true
     }
   }, [open, project])
+
+  const clampIdleMinutes = (raw: string): number => {
+    const n = Number(raw)
+    if (!Number.isFinite(n) || n <= 0) return 6
+    return Math.min(60, Math.max(2, Math.round(n)))
+  }
+
+  const guardianTriggerInvalid = guardian.enabled && !guardian.hookWakeup && (guardian.intervalMinutes ?? 0) <= 0
 
   async function submit() {
     if (!project) {
@@ -77,13 +131,22 @@ export function WorkflowCreateDialog({ open, onOpenChange, defaultProject }: Pro
       toast.error('请描述你的需求')
       return
     }
+    if (guardianTriggerInvalid) {
+      toast.error('启用守护者时，事件 Hook 唤醒与定时巡检至少开启一项')
+      return
+    }
     setSubmitting(true)
     try {
+      const normalizedGuardian: GuardianConfig | undefined =
+        guardianTouched || presetProject === project
+          ? { ...guardian, idleTimeoutMinutes: clampIdleMinutes(idleInput) }
+          : undefined
       const task = await workflowApi.create({
         project,
         title: title.trim() || undefined,
         prompt: prompt.trim(),
         tier,
+        guardian: normalizedGuardian,
       })
       toast.success('已启动产品经理分析需求')
       setTitle('')
@@ -114,7 +177,7 @@ export function WorkflowCreateDialog({ open, onOpenChange, defaultProject }: Pro
           <div className="grid gap-3 sm:grid-cols-2">
             <div className="space-y-1.5">
               <Label htmlFor="wf-create-project">所属项目</Label>
-              <Select value={project} onValueChange={setProject}>
+              <Select value={project} onValueChange={handleProjectChange}>
                 <SelectTrigger id="wf-create-project" className="w-full">
                   <SelectValue placeholder="选择 git 项目" />
                 </SelectTrigger>
@@ -167,6 +230,132 @@ export function WorkflowCreateDialog({ open, onOpenChange, defaultProject }: Pro
             />
           </div>
 
+          <Collapsible open={showGuardianOpts} onOpenChange={setShowGuardianOpts} className="rounded-xl border bg-card px-3.5 py-2.5 text-xs">
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex min-w-0 items-center gap-2">
+                <ShieldCheckIcon className={cn('size-4 shrink-0', guardian.enabled ? 'text-(--rc-done)' : 'text-muted-foreground')} />
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="font-medium text-foreground">流程守护者（可选）</span>
+                    {guardian.enabled && (
+                      <span className="truncate text-[11px] text-muted-foreground">{guardianSummaryText(guardian)}</span>
+                    )}
+                  </div>
+                  {!guardian.enabled && (
+                    <p className="truncate text-[11px] text-muted-foreground">监督异常阻塞与静默卡顿，支持事件 Hook 与定时巡检</p>
+                  )}
+                </div>
+              </div>
+              <div className="flex shrink-0 items-center gap-2">
+                {guardian.enabled && (
+                  <CollapsibleTrigger asChild>
+                    <button
+                      type="button"
+                      className="inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-[11px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                    >
+                      <span>调整策略</span>
+                      <ChevronDownIcon className={cn('size-3 transition-transform', showGuardianOpts && 'rotate-180')} />
+                    </button>
+                  </CollapsibleTrigger>
+                )}
+                <Switch
+                  checked={guardian.enabled}
+                  onCheckedChange={(checked) => {
+                    markGuardianTouched()
+                    setGuardian((cur) => ({
+                      ...cur,
+                      enabled: checked,
+                      hookWakeup: checked && !cur.hookWakeup && (cur.intervalMinutes ?? 0) <= 0 ? true : cur.hookWakeup,
+                    }))
+                    if (!checked) setShowGuardianOpts(false)
+                  }}
+                  aria-label="启用流程守护者"
+                />
+              </div>
+            </div>
+
+            <CollapsibleContent className="mt-3 space-y-2.5 border-t pt-3">
+              <div className="grid gap-2.5 sm:grid-cols-3">
+                <div className="space-y-1">
+                  <Label className="text-[11px] text-muted-foreground">介入策略</Label>
+                  <Select
+                    value={guardian.mode || 'auto_recover'}
+                    onValueChange={(v) => {
+                      markGuardianTouched()
+                      setGuardian((cur) => ({ ...cur, mode: v as GuardianMode }))
+                    }}
+                  >
+                    <SelectTrigger className="h-8 text-xs">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="auto_recover">安全自动恢复</SelectItem>
+                      <SelectItem value="diagnose">仅诊断通知</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+
+                <div className="space-y-1">
+                  <Label className="text-[11px] text-muted-foreground">定时巡检周期</Label>
+                  <Select
+                    value={String(guardian.intervalMinutes ?? 5)}
+                    onValueChange={(v) => {
+                      markGuardianTouched()
+                      setGuardian((cur) => ({ ...cur, intervalMinutes: Number(v) }))
+                    }}
+                  >
+                    <SelectTrigger className="h-8 text-xs">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="0">关闭（仅 Hook）</SelectItem>
+                      <SelectItem value="3">每 3 分钟</SelectItem>
+                      <SelectItem value="5">每 5 分钟</SelectItem>
+                      <SelectItem value="10">每 10 分钟</SelectItem>
+                      <SelectItem value="15">每 15 分钟</SelectItem>
+                      <SelectItem value="30">每 30 分钟</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+
+                <div className="space-y-1">
+                  <Label className="text-[11px] text-muted-foreground">静默阈值（分钟）</Label>
+                  <Input
+                    type="number"
+                    min={2}
+                    max={60}
+                    value={idleInput}
+                    onChange={(e) => {
+                      markGuardianTouched()
+                      setIdleInput(e.target.value)
+                    }}
+                    onBlur={() => {
+                      const clamped = clampIdleMinutes(idleInput)
+                      setIdleInput(String(clamped))
+                      setGuardian((cur) => ({ ...cur, idleTimeoutMinutes: clamped }))
+                    }}
+                    className="h-8 text-xs tabular-nums"
+                  />
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between gap-3 rounded-lg bg-muted/40 px-2.5 py-2">
+                <span className="text-[11px] text-foreground">事件 Hook 实时唤醒（阻塞 / 异常暂停 / 静默超时立即触发）</span>
+                <Switch
+                  checked={guardian.hookWakeup ?? true}
+                  onCheckedChange={(checked) => {
+                    markGuardianTouched()
+                    setGuardian((cur) => ({ ...cur, hookWakeup: checked }))
+                  }}
+                />
+              </div>
+
+              {guardianTriggerInvalid && (
+                <p className="text-[11px] text-(--rc-error)">启用守护者时，事件 Hook 唤醒与定时巡检至少开启一项。</p>
+              )}
+            </CollapsibleContent>
+          </Collapsible>
+
           {preset && (
             <div className="rounded-xl border bg-muted/35 px-3.5 py-2.5 text-xs">
               <div className="flex items-center justify-between gap-2">
@@ -202,6 +391,14 @@ export function WorkflowCreateDialog({ open, onOpenChange, defaultProject }: Pro
                     {enabledReviewers.length > 0 ? enabledReviewers.map((r) => r.name).join(' · ') : '未启用审查员'}
                   </span>
                 </div>
+                {guardian.enabled && (
+                  <div className="flex items-center gap-1.5 text-muted-foreground sm:col-span-2">
+                    <span className="w-12 shrink-0">守护</span>
+                    <AgentBadge agent={guardian.role.agent} />
+                    <span className="truncate font-mono">{guardian.role.model || '默认'}</span>
+                    <span className="truncate text-foreground">· {guardianSummaryText(guardian)}</span>
+                  </div>
+                )}
               </div>
             </div>
           )}
@@ -211,7 +408,7 @@ export function WorkflowCreateDialog({ open, onOpenChange, defaultProject }: Pro
           <Button variant="outline" onClick={() => onOpenChange(false)} disabled={submitting}>
             取消
           </Button>
-          <Button variant="cta" onClick={() => void submit()} disabled={submitting || !project || !prompt.trim()}>
+          <Button variant="cta" onClick={() => void submit()} disabled={submitting || !project || !prompt.trim() || guardianTriggerInvalid}>
             <PlayIcon className="size-3.5" />
             {submitting ? '正在启动 PM…' : '创建并开始沟通'}
           </Button>

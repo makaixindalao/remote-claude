@@ -88,6 +88,10 @@ func cloneWorkflowTask(t *WorkflowTask) *WorkflowTask {
 }
 
 func (st *workflowStore) writeStateFileLocked(t *WorkflowTask) error {
+	return st.writeStateFileLockedOpt(t, true)
+}
+
+func (st *workflowStore) writeStateFileLockedOpt(t *WorkflowTask, touchUpdatedAt bool) error {
 	if !wfSafeIDRe.MatchString(t.ID) {
 		return fmt.Errorf("不合法的任务 ID: %q", t.ID)
 	}
@@ -95,7 +99,9 @@ func (st *workflowStore) writeStateFileLocked(t *WorkflowTask) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	t.UpdatedAt = time.Now().UnixMilli()
+	if touchUpdatedAt || t.UpdatedAt == 0 {
+		t.UpdatedAt = time.Now().UnixMilli()
+	}
 	data, err := json.MarshalIndent(t, "", "  ")
 	if err != nil {
 		return err
@@ -114,6 +120,7 @@ func (st *workflowStore) writeStateFileLocked(t *WorkflowTask) error {
 
 func (st *workflowStore) saveLocked(t *WorkflowTask) error {
 	t.Version++
+	t.MetaVersion++
 	if err := st.writeStateFileLocked(t); err != nil {
 		return err
 	}
@@ -135,6 +142,27 @@ func (st *workflowStore) updateMessages(taskID string, flushNow bool, fn func(*W
 		return st.writeStateFileLocked(cur)
 	}
 	return nil
+}
+
+// updateMetaNoVersion 在不递增业务控制版本号 t.Version、也不刷新业务 UpdatedAt 的前提下更新守护者运行态，
+// 同时递增单调 MetaVersion 防止旧 HTTP 快照覆盖已完成的 WS 状态，且避免 0-Token 健康探针伪造活跃心跳或反复置顶任务列表。
+func (st *workflowStore) updateMetaNoVersion(taskID string, fn func(*WorkflowTask) bool) (*WorkflowTask, error) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	cur, ok := st.tasks[taskID]
+	if !ok {
+		return nil, os.ErrNotExist
+	}
+	next := cloneWorkflowTask(cur)
+	if !fn(next) {
+		return cloneWorkflowTask(cur), nil
+	}
+	next.MetaVersion++
+	if err := st.writeStateFileLockedOpt(next, false); err != nil {
+		return nil, err
+	}
+	st.tasks[taskID] = cloneWorkflowTask(next)
+	return cloneWorkflowTask(next), nil
 }
 
 func (st *workflowStore) flush(taskID string) {

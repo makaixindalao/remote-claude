@@ -22,11 +22,57 @@ export type CommandStep = {
   timeoutSeconds?: number
 }
 
+export type GuardianMode = 'diagnose' | 'auto_recover'
+
+export type GuardianConfig = {
+  enabled: boolean
+  role: RoleEndpoint
+  mode?: GuardianMode
+  hookWakeup?: boolean
+  intervalMinutes?: number
+  idleTimeoutMinutes?: number
+  maxInterventions?: number
+  cooldownSeconds?: number
+}
+
+export type WorkflowGuardianEvent = {
+  id: string
+  at: number
+  trigger: string
+  signal: string
+  decision: 'noop_wait' | 'nudge_channel' | 'retry_unit' | 'resume_task' | 'escalate_human' | 'error' | 'skipped' | string
+  target?: string
+  diagnosis: string
+  actionNote?: string
+  recommendedStep?: string
+  applied?: boolean
+  artifactId?: string
+}
+
+export type WorkflowGuardianState = {
+  active?: boolean
+  activity?: string
+  lastCheckAt?: number
+  lastWakeAt?: number
+  lastTrigger?: string
+  interventionsUsed: number
+  checksCount: number
+  lastSummary?: string
+  lastDecision?: string
+  lastTarget?: string
+  lastRecommended?: string
+  lastError?: string
+  nextCheckAt?: number
+  mutedUntil?: number
+  logs?: WorkflowGuardianEvent[]
+}
+
 export type WorkflowPresetConfig = {
   pm: RoleEndpoint
   architect: RoleEndpoint
   developer: RoleEndpoint
   reviewers: ReviewerSlot[]
+  guardian?: GuardianConfig
   maxConcurrentAgents: number
   maxFixRounds: number
   maxRollbacks: number
@@ -241,6 +287,7 @@ export type WorkflowTask = {
   id: string
   shortId: string
   version: number
+  metaVersion?: number
   project: string
   projectPath: string
   title: string
@@ -248,6 +295,8 @@ export type WorkflowTask = {
   tier: string
   status: string
   pausedFromStatus?: string
+  manualPaused?: boolean
+  pauseKind?: 'manual' | 'hold' | 'abnormal' | ''
   baseBranch: string
   baseSha: string
   currentBaseSha?: string
@@ -281,6 +330,7 @@ export type WorkflowTask = {
   channelSubagents?: Record<string, WorkflowSubagent[]>
   permissions?: WorkflowPermissionReq[]
   tempAgyAllowCommands?: string[]
+  guardian?: WorkflowGuardianState
   createdAt: number
   updatedAt: number
   archivedAt?: number
@@ -318,6 +368,7 @@ export type WorkflowTaskSummary = {
   id: string
   shortId: string
   version: number
+  metaVersion?: number
   project: string
   title: string
   tier: string
@@ -341,6 +392,10 @@ export type WorkflowTaskSummary = {
   lastActivityAt?: number
   activeToolCount?: number
   activeSubagents?: number
+  guardianEnabled?: boolean
+  guardianActive?: boolean
+  guardianInterventions?: number
+  guardianLastDecision?: string
   features?: WorkflowFeature[]
   units?: WorkflowUnitDigest[]
   createdAt: number
@@ -505,9 +560,60 @@ export function channelStartedAtOf(task: WorkflowTask, ch: string): number {
   return 0
 }
 
+export const GUARDIAN_DECISION_LABEL: Record<string, string> = {
+  noop_wait: '正常等待',
+  nudge_channel: '纠偏催促',
+  retry_unit: '自动重试',
+  resume_task: '自动恢复',
+  escalate_human: '转人工处理',
+  error: '巡检异常',
+  skipped: '已跳过',
+}
+
+export const GUARDIAN_TRIGGER_LABEL: Record<string, string> = {
+  'hook:unit_blocked': 'Hook · 单元阻塞',
+  'hook:task_paused': 'Hook · 异常暂停',
+  'hook:idle_stall': 'Hook · 静默卡顿',
+  'hook:tool_loop': 'Hook · 工具循环',
+  'hook:restart_interrupted': 'Hook · 重启中断',
+  'hook:followup': 'Hook · 复查',
+  timer: '定时巡检',
+  manual: '手动巡检',
+}
+
+export function defaultGuardianConfig(base?: GuardianConfig): GuardianConfig {
+  return {
+    enabled: base?.enabled ?? false,
+    role: {
+      agent: base?.role?.agent ?? 'claude',
+      model: base?.role?.model ?? '',
+      effort: base?.role?.effort ?? 'medium',
+      permissionMode:
+        base?.role?.agent === 'codex' ? 'read-only' : base?.role?.agent === 'agy' ? 'plan' : 'dontAsk',
+    },
+    mode: base?.mode === 'diagnose' ? 'diagnose' : 'auto_recover',
+    hookWakeup: base?.hookWakeup ?? true,
+    intervalMinutes: base?.intervalMinutes ?? 5,
+    idleTimeoutMinutes: base?.idleTimeoutMinutes ?? 6,
+    maxInterventions: base?.maxInterventions ?? 6,
+    cooldownSeconds: base?.cooldownSeconds ?? 90,
+  }
+}
+
+export function guardianSummaryText(cfg?: GuardianConfig): string {
+  const g = defaultGuardianConfig(cfg)
+  if (!g.enabled) return '未启用'
+  const triggers: string[] = []
+  if (g.hookWakeup) triggers.push('Hook')
+  if ((g.intervalMinutes ?? 0) > 0) triggers.push(`每 ${g.intervalMinutes}m`)
+  const modeText = g.mode === 'diagnose' ? '仅诊断通知' : '安全自动恢复'
+  return `${triggers.join(' + ') || '未设触发'} · ${modeText}`
+}
+
 export function channelRoleShortLabel(ch?: string): string {
   if (!ch || ch === 'pm') return 'PM'
   if (ch === 'architect') return '架构师'
+  if (ch === 'guardian') return '守护者'
   return ch
 }
 
@@ -628,8 +734,14 @@ export const workflowApi = {
     const qs = params.toString()
     return api<{ tasks: WorkflowTaskSummary[] }>(`/api/workflows${qs ? `?${qs}` : ''}`)
   },
-  create: (body: { project: string; title?: string; prompt: string; tier?: string; roleConfig?: WorkflowPresetConfig }) =>
-    api<WorkflowTask>('/api/workflows', { method: 'POST', body }),
+  create: (body: {
+    project: string
+    title?: string
+    prompt: string
+    tier?: string
+    roleConfig?: WorkflowPresetConfig
+    guardian?: GuardianConfig
+  }) => api<WorkflowTask>('/api/workflows', { method: 'POST', body }),
   get: (id: string) => api<WorkflowTask>(`/api/workflows/${encodeURIComponent(id)}`),
   archive: (id: string, archived: boolean) =>
     api<WorkflowTask>(`/api/workflows/${encodeURIComponent(id)}/archive`, { method: 'POST', body: { archived } }),
@@ -676,6 +788,15 @@ export const workflowApi = {
     api<{ ok: boolean }>(`/api/workflows/${encodeURIComponent(id)}/permission`, {
       method: 'POST',
       body: { permId, allow, permanent, note },
+    }),
+  updateGuardian: (id: string, cfg: GuardianConfig, expectedVersion?: number) =>
+    api<WorkflowTask>(`/api/workflows/${encodeURIComponent(id)}/guardian`, {
+      method: 'PUT',
+      body: expectedVersion && expectedVersion > 0 ? { ...cfg, expectedVersion } : cfg,
+    }),
+  checkGuardian: (id: string) =>
+    api<WorkflowTask>(`/api/workflows/${encodeURIComponent(id)}/guardian/check`, {
+      method: 'POST',
     }),
   artifactText: async (id: string, artifactId: string): Promise<string> => {
     const { hostPath } = await import('@/lib/host')

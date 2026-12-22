@@ -160,13 +160,16 @@ export function useWorkflowTask(taskId: string) {
   const taskIdRef = useRef(taskId)
   taskIdRef.current = taskId
 
-  // 版本单调与跨任务隔离保护：拒绝旧任务异步响应或旧版本快照覆盖当前状态
+  // 版本单调（含业务控制 version 与运行态 metaVersion）与跨任务隔离保护：拒绝旧任务或旧快照覆盖当前状态
   const setTask = useCallback((next: WorkflowTask | null | ((prev: WorkflowTask | null) => WorkflowTask | null)) => {
     setTaskState((prev) => {
       const resolved = typeof next === 'function' ? next(prev) : next
       if (!resolved) return resolved
       if (resolved.id !== taskIdRef.current) return prev
-      if (prev && resolved.id === prev.id && resolved.version < prev.version) return prev
+      if (prev && resolved.id === prev.id) {
+        if (resolved.version < prev.version) return prev
+        if (resolved.version === prev.version && (resolved.metaVersion ?? 0) < (prev.metaVersion ?? 0)) return prev
+      }
       return resolved
     })
   }, [])

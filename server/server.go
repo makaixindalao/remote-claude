@@ -217,6 +217,8 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /api/workflows/{id}/control", a.require(s.handleWorkflowControl))
 	mux.HandleFunc("POST /api/workflows/{id}/merge-main", a.require(s.handleWorkflowMergeMain))
 	mux.HandleFunc("POST /api/workflows/{id}/permission", a.require(s.handleWorkflowPermission))
+	mux.HandleFunc("PUT /api/workflows/{id}/guardian", a.require(s.handleWorkflowGuardianConfig))
+	mux.HandleFunc("POST /api/workflows/{id}/guardian/check", a.require(s.handleWorkflowGuardianCheck))
 	mux.HandleFunc("POST /api/workflows/{id}/units/{unitId}/action", a.require(s.handleWorkflowUnitAction))
 	mux.HandleFunc("GET /api/workflows/{id}/artifacts/{artifactId}", a.require(s.handleWorkflowArtifact))
 	mux.HandleFunc("GET /ws/workflows", a.require(s.handleWorkflowWS))

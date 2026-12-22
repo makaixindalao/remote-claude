@@ -13,6 +13,7 @@ var (
 	wfReservedPlanIDs = map[string]bool{
 		"pm":           true,
 		"architect":    true,
+		"guardian":     true,
 		"_integration": true,
 		"snapshots":    true,
 		"system":       true,
@@ -93,6 +94,19 @@ const (
 	wfRoleArchitect = "architect"
 	wfRoleDeveloper = "developer"
 	wfRoleReviewer  = "reviewer"
+	wfRoleGuardian  = "guardian"
+)
+
+const (
+	wfGuardianModeDiagnose    = "diagnose"
+	wfGuardianModeAutoRecover = "auto_recover"
+)
+
+// 任务暂停来源分类（单值真值源：仅 abnormal 允许守护者自动恢复；"" 兼容历史旧任务保守视为需人工恢复）
+const (
+	wfPauseManual   = "manual"
+	wfPauseHold     = "hold"
+	wfPauseAbnormal = "abnormal"
 )
 
 const (
@@ -196,12 +210,158 @@ type CommandStep struct {
 	TimeoutSeconds int      `json:"timeoutSeconds,omitempty"`
 }
 
-// WorkflowPresetConfig 全局或项目级 4 角色默认配置
+// GuardianConfig 可选流程守护者配置（严格只读诊断 + 白名单低风险恢复；默认关闭，启动任务时可选）
+type GuardianConfig struct {
+	Enabled            bool         `json:"enabled"`
+	Role               RoleEndpoint `json:"role"`
+	Mode               string       `json:"mode,omitempty"`               // diagnose | auto_recover
+	HookWakeup         *bool        `json:"hookWakeup,omitempty"`         // 状态阻塞/异常暂停/静默事件 Hook 实时唤醒（默认 true）
+	IntervalMinutes    *int         `json:"intervalMinutes,omitempty"`    // 定时健康巡检周期（分钟）；0 = 关闭定时；默认 5，范围 0 或 1..60
+	IdleTimeoutMinutes int          `json:"idleTimeoutMinutes,omitempty"` // 活跃通道连续无新事件判定静默卡顿阈值（分钟，默认 6，范围 2..60）
+	MaxInterventions   int          `json:"maxInterventions,omitempty"`   // 单任务自动恢复介入上限（默认 6，范围 1..30）
+	CooldownSeconds    int          `json:"cooldownSeconds,omitempty"`    // 同一目标最小自动介入冷却（秒，默认 90，范围 10..3600）
+}
+
+func (g GuardianConfig) clone() GuardianConfig {
+	out := g
+	if g.HookWakeup != nil {
+		v := *g.HookWakeup
+		out.HookWakeup = &v
+	}
+	if g.IntervalMinutes != nil {
+		v := *g.IntervalMinutes
+		out.IntervalMinutes = &v
+	}
+	return out
+}
+
+func (g GuardianConfig) hookWakeupEnabled() bool {
+	return g.HookWakeup == nil || *g.HookWakeup
+}
+
+func (g GuardianConfig) intervalMinutesValue() int {
+	if g.IntervalMinutes == nil {
+		return wfDefaultGuardianIntervalMin
+	}
+	return *g.IntervalMinutes
+}
+
+const (
+	wfDefaultGuardianIntervalMin = 5
+	wfDefaultGuardianIdleMin     = 6
+	wfDefaultGuardianMaxInterv   = 6
+	wfDefaultGuardianCooldownSec = 90
+)
+
+func defaultGuardianConfig() GuardianConfig {
+	hookOn := true
+	interval := wfDefaultGuardianIntervalMin
+	return GuardianConfig{
+		Enabled: false,
+		Role: RoleEndpoint{
+			Agent:          agentClaude,
+			Model:          "",
+			Effort:         "medium",
+			PermissionMode: "dontAsk",
+		},
+		Mode:               wfGuardianModeAutoRecover,
+		HookWakeup:         &hookOn,
+		IntervalMinutes:    &interval,
+		IdleTimeoutMinutes: wfDefaultGuardianIdleMin,
+		MaxInterventions:   wfDefaultGuardianMaxInterv,
+		CooldownSeconds:    wfDefaultGuardianCooldownSec,
+	}
+}
+
+func (g *GuardianConfig) normalize() error {
+	def := defaultGuardianConfig()
+	if g.Role.Agent == "" {
+		g.Role.Agent = def.Role.Agent
+	}
+	if !chatAgent(g.Role.Agent) {
+		return fmt.Errorf("守护者角色不支持 CLI %q（仅支持 claude / codex / agy）", g.Role.Agent)
+	}
+	if g.Role.Model != "" && !modelRe.MatchString(g.Role.Model) {
+		return fmt.Errorf("守护者模型名 %q 不合法", g.Role.Model)
+	}
+	// 空 effort 表示「跟随 CLI 默认」，不再强制覆盖为 medium（与核心角色一致）
+	if g.Role.Effort != "" && !validEffort(g.Role.Agent, g.Role.Effort) {
+		return fmt.Errorf("守护者 effort %q 不合法", g.Role.Effort)
+	}
+	if g.Role.Agent == agentCodex && g.Role.Effort == "max" {
+		return errors.New("Codex 守护者不支持 effort=max，请改用 high 或 xhigh")
+	}
+	// 守护者强制严格只读，绝不提升为写权限
+	switch normAgent(g.Role.Agent) {
+	case agentCodex:
+		g.Role.PermissionMode = "read-only"
+	case agentAgy:
+		g.Role.PermissionMode = "plan"
+	default:
+		g.Role.PermissionMode = "dontAsk"
+	}
+	switch strings.TrimSpace(g.Mode) {
+	case "", wfGuardianModeAutoRecover:
+		g.Mode = wfGuardianModeAutoRecover
+	case wfGuardianModeDiagnose:
+		g.Mode = wfGuardianModeDiagnose
+	default:
+		return fmt.Errorf("不支持的守护者模式 %q（仅支持 diagnose / auto_recover）", g.Mode)
+	}
+	if g.HookWakeup == nil {
+		v := true
+		g.HookWakeup = &v
+	}
+	if g.IntervalMinutes == nil {
+		v := wfDefaultGuardianIntervalMin
+		g.IntervalMinutes = &v
+	} else {
+		v := *g.IntervalMinutes
+		if v < 0 {
+			v = 0
+		}
+		if v > 60 {
+			v = 60
+		}
+		g.IntervalMinutes = &v
+	}
+	if g.IdleTimeoutMinutes <= 0 {
+		g.IdleTimeoutMinutes = wfDefaultGuardianIdleMin
+	}
+	if g.IdleTimeoutMinutes < 2 {
+		g.IdleTimeoutMinutes = 2
+	}
+	if g.IdleTimeoutMinutes > 60 {
+		g.IdleTimeoutMinutes = 60
+	}
+	if g.MaxInterventions <= 0 {
+		g.MaxInterventions = wfDefaultGuardianMaxInterv
+	}
+	if g.MaxInterventions > 30 {
+		g.MaxInterventions = 30
+	}
+	if g.CooldownSeconds <= 0 {
+		g.CooldownSeconds = wfDefaultGuardianCooldownSec
+	}
+	if g.CooldownSeconds < 10 {
+		g.CooldownSeconds = 10
+	}
+	if g.CooldownSeconds > 3600 {
+		g.CooldownSeconds = 3600
+	}
+	if g.Enabled && !g.hookWakeupEnabled() && g.intervalMinutesValue() <= 0 {
+		return errors.New("启用守护者时，事件 Hook 唤醒与定时巡检至少开启一项")
+	}
+	return nil
+}
+
+// WorkflowPresetConfig 全局或项目级 4 角色 + 可选守护者默认配置
 type WorkflowPresetConfig struct {
 	PM                  RoleEndpoint   `json:"pm"`
 	Architect           RoleEndpoint   `json:"architect"`
 	Developer           RoleEndpoint   `json:"developer"`
 	Reviewers           []ReviewerSlot `json:"reviewers"`
+	Guardian            *GuardianConfig `json:"guardian,omitempty"`
 	MaxConcurrentAgents int            `json:"maxConcurrentAgents"` // 活跃 CLI 进程节流上限，不限制任务规模
 	MaxFixRounds        int            `json:"maxFixRounds"`
 	MaxRollbacks        int            `json:"maxRollbacks"`
@@ -220,6 +380,10 @@ func (c WorkflowPresetConfig) clone() WorkflowPresetConfig {
 	if c.Reviewers != nil {
 		out.Reviewers = make([]ReviewerSlot, len(c.Reviewers))
 		copy(out.Reviewers, c.Reviewers)
+	}
+	if c.Guardian != nil {
+		g := c.Guardian.clone()
+		out.Guardian = &g
 	}
 	if c.SetupSteps != nil {
 		out.SetupSteps = make([]CommandStep, len(c.SetupSteps))
@@ -240,6 +404,15 @@ func (c WorkflowPresetConfig) clone() WorkflowPresetConfig {
 		out.MaxArchInterventions = &n
 	}
 	return out
+}
+
+func (c WorkflowPresetConfig) guardianConfig() GuardianConfig {
+	if c.Guardian == nil {
+		return defaultGuardianConfig()
+	}
+	g := c.Guardian.clone()
+	_ = g.normalize()
+	return g
 }
 
 const (
@@ -310,6 +483,7 @@ func defaultWorkflowPreset() WorkflowPresetConfig {
 				},
 			},
 		},
+		Guardian:            func() *GuardianConfig { g := defaultGuardianConfig(); return &g }(),
 		MaxConcurrentAgents: 4,
 		MaxFixRounds:        3,
 		MaxRollbacks:        1,
@@ -401,6 +575,13 @@ func (c *WorkflowPresetConfig) normalize() error {
 	}
 	archLimit := c.archInterventionLimit()
 	c.MaxArchInterventions = &archLimit
+	if c.Guardian == nil {
+		g := defaultGuardianConfig()
+		c.Guardian = &g
+	}
+	if err := c.Guardian.normalize(); err != nil {
+		return err
+	}
 	for i := range c.SetupSteps {
 		if err := validateCommandStep(&c.SetupSteps[i]); err != nil {
 			return fmt.Errorf("环境准备命令 #%d 无效: %w", i+1, err)
@@ -444,7 +625,8 @@ func (c WorkflowPresetConfig) enabledReviewers() []ReviewerSlot {
 type WorkflowTask struct {
 	ID                 string               `json:"id"`
 	ShortID            string               `json:"shortId"`
-	Version            int64                `json:"version"` // 乐观并发版本，所有写操作校验 expectedVersion
+	Version            int64                `json:"version"`               // 乐观并发业务控制版本，所有写操作校验 expectedVersion
+	MetaVersion        int64                `json:"metaVersion,omitempty"` // 非门禁元信息（守护者运行态）单调递增版本，防旧 HTTP 快照覆盖新 WS 状态
 	Project            string               `json:"project"`
 	ProjectPath        string               `json:"projectPath"`
 	Title              string               `json:"title"`
@@ -452,6 +634,8 @@ type WorkflowTask struct {
 	Tier               string               `json:"tier"`   // auto | fast | standard | parallel
 	Status             string               `json:"status"` // wfTask*
 	PausedFromStatus   string               `json:"pausedFromStatus,omitempty"`
+	ManualPaused       bool                 `json:"manualPaused,omitempty"` // 用户手动暂停或归档暂停；守护者绝不自动恢复手动暂停任务
+	PauseKind          string               `json:"pauseKind,omitempty"`    // manual | hold | abnormal；空串（升级前旧任务）保守视为非异常暂停，禁止守护者自动恢复
 	BaseBranch         string               `json:"baseBranch"`
 	BaseSHA            string               `json:"baseSha"`
 	CurrentBaseSHA     string               `json:"currentBaseSha,omitempty"`     // 主线实时 HEAD（供合入门禁检查主线是否前进）
@@ -488,10 +672,45 @@ type WorkflowTask struct {
 	ChannelSubagents     map[string][]WorkflowSubagent `json:"channelSubagents,omitempty"`     // key = channel ("pm" | "architect")；非单元角色派生的原生子代理
 	Permissions          []*WorkflowPermissionReq      `json:"permissions,omitempty"`          // 待处理的结构化权限审批请求
 	TempAgyAllowCommands []string                      `json:"tempAgyAllowCommands,omitempty"` // 仅本次任务有效的 AGY 临时放行命令前缀
+	Guardian             *WorkflowGuardianState        `json:"guardian,omitempty"`             // 可选流程守护者运行态与审计日志
 
 	CreatedAt int64 `json:"createdAt"`
 	UpdatedAt int64 `json:"updatedAt"`
 	ArchivedAt int64 `json:"archivedAt,omitempty"`
+}
+
+// WorkflowGuardianState 任务级流程守护者运行态与审计记录
+type WorkflowGuardianState struct {
+	Active            bool                    `json:"active,omitempty"`
+	Activity          string                  `json:"activity,omitempty"`
+	LastCheckAt       int64                   `json:"lastCheckAt,omitempty"`
+	LastWakeAt        int64                   `json:"lastWakeAt,omitempty"`
+	LastTrigger       string                  `json:"lastTrigger,omitempty"`
+	InterventionsUsed int                     `json:"interventionsUsed"`
+	ChecksCount       int                     `json:"checksCount"`
+	LastSummary       string                  `json:"lastSummary,omitempty"`
+	LastDecision      string                  `json:"lastDecision,omitempty"`
+	LastTarget        string                  `json:"lastTarget,omitempty"`
+	LastRecommended   string                  `json:"lastRecommended,omitempty"`
+	LastError         string                  `json:"lastError,omitempty"`
+	NextCheckAt       int64                   `json:"nextCheckAt,omitempty"`
+	MutedUntil        int64                   `json:"mutedUntil,omitempty"`
+	Logs              []WorkflowGuardianEvent `json:"logs,omitempty"`
+}
+
+// WorkflowGuardianEvent 单次守护者巡检或自动介入审计记录
+type WorkflowGuardianEvent struct {
+	ID              string `json:"id"`
+	At              int64  `json:"at"`
+	Trigger         string `json:"trigger"`                  // hook:unit_blocked | hook:task_paused | hook:idle_stall | hook:tool_loop | hook:restart_interrupted | timer | manual
+	Signal          string `json:"signal"`                   // 捕获到的阻塞/停滞信号摘要
+	Decision        string `json:"decision"`                 // noop_wait | nudge_channel | retry_unit | resume_task | escalate_human | error | skipped
+	Target          string `json:"target,omitempty"`         // unitID | architect | pm | task
+	Diagnosis       string `json:"diagnosis"`
+	ActionNote      string `json:"actionNote,omitempty"`
+	RecommendedStep string `json:"recommendedStep,omitempty"`
+	Applied         bool   `json:"applied,omitempty"`
+	ArtifactID      string `json:"artifactId,omitempty"`
 }
 
 // WorkflowFeature 逻辑特性分组（不设数量上限）
@@ -530,9 +749,10 @@ type WorkflowUnit struct {
 	ExtraFixBudget    int                 `json:"extraFixBudget,omitempty"` // 人工点击重试后授予的额外修复轮次预算
 	RollbackCount     int                 `json:"rollbackCount"`
 	ArchInterventions int                 `json:"archInterventions,omitempty"` // 已使用的架构师兜底介入次数（单元级，跨 attempt 累计）
-	SetupDone         bool                `json:"setupDone,omitempty"`
-	BaselineDone      bool                `json:"baselineDone,omitempty"`
-	FailedPhase       string              `json:"failedPhase,omitempty"`     // setup | coding | testing | reviewing | merging
+	SetupDone          bool                `json:"setupDone,omitempty"`
+	BaselineDone       bool                `json:"baselineDone,omitempty"`
+	NeedsHumanDecision bool                `json:"needsHumanDecision,omitempty"` // 预算/防震荡/架构师兜底耗尽等明确需人工裁决的止损标记，守护者严禁自动重试续发预算
+	FailedPhase        string              `json:"failedPhase,omitempty"`        // setup | coding | testing | reviewing | merging
 	PendingFeedback   string              `json:"pendingFeedback,omitempty"` // 持久化待投递给下一轮程序员的指导/重设方案/冲突提示
 	BaseSHA           string              `json:"baseSha,omitempty"`          // 本单元起点 SHA
 	CheckpointSHA     string              `json:"checkpointSha,omitempty"`    // 本 attempt 回滚基线 SHA
@@ -720,6 +940,7 @@ type WorkflowTaskSummary struct {
 	ID                 string               `json:"id"`
 	ShortID            string               `json:"shortId"`
 	Version            int64                `json:"version"`
+	MetaVersion        int64                `json:"metaVersion,omitempty"`
 	Project            string               `json:"project"`
 	Title              string               `json:"title"`
 	Tier               string               `json:"tier"`
@@ -741,9 +962,13 @@ type WorkflowTaskSummary struct {
 	LiveNote           string               `json:"liveNote,omitempty"`
 	ActiveStartedAt    int64                `json:"activeStartedAt,omitempty"`
 	LastActivityAt     int64                `json:"lastActivityAt,omitempty"`
-	ActiveToolCount    int                  `json:"activeToolCount,omitempty"`
-	ActiveSubagents    int                  `json:"activeSubagents,omitempty"`
-	Features           []*WorkflowFeature   `json:"features,omitempty"`
+	ActiveToolCount       int                  `json:"activeToolCount,omitempty"`
+	ActiveSubagents       int                  `json:"activeSubagents,omitempty"`
+	GuardianEnabled       bool                 `json:"guardianEnabled,omitempty"`
+	GuardianActive        bool                 `json:"guardianActive,omitempty"`
+	GuardianInterventions int                  `json:"guardianInterventions,omitempty"`
+	GuardianLastDecision  string               `json:"guardianLastDecision,omitempty"`
+	Features              []*WorkflowFeature   `json:"features,omitempty"`
 	Units              []WorkflowUnitDigest `json:"units,omitempty"`
 	CreatedAt          int64                `json:"createdAt"`
 	UpdatedAt          int64                `json:"updatedAt"`
@@ -784,6 +1009,7 @@ func (t *WorkflowTask) summary() WorkflowTaskSummary {
 		ID:                 t.ID,
 		ShortID:            t.ShortID,
 		Version:            t.Version,
+		MetaVersion:        t.MetaVersion,
 		Project:            t.Project,
 		Title:              t.Title,
 		Tier:               t.Tier,
@@ -795,8 +1021,22 @@ func (t *WorkflowTask) summary() WorkflowTaskSummary {
 		WaitingReason:      t.WaitingReason,
 		TotalUnits:         len(t.Units),
 		FeatureCount:       len(t.Features),
-		PendingPermissions: len(t.Permissions),
-		Features:           t.Features,
+		PendingPermissions:    len(t.Permissions),
+		GuardianEnabled:       t.RoleConfig.Guardian != nil && t.RoleConfig.Guardian.Enabled,
+		GuardianActive:        t.Guardian != nil && t.Guardian.Active,
+		GuardianInterventions: func() int {
+			if t.Guardian == nil {
+				return 0
+			}
+			return t.Guardian.InterventionsUsed
+		}(),
+		GuardianLastDecision: func() string {
+			if t.Guardian == nil {
+				return ""
+			}
+			return t.Guardian.LastDecision
+		}(),
+		Features:              t.Features,
 		CreatedAt:          t.CreatedAt,
 		UpdatedAt:          t.UpdatedAt,
 		ArchivedAt:         t.ArchivedAt,
