@@ -1124,4 +1124,61 @@ drainLoop:
 	}
 	launchNext("noop-cleanup", func(ctx context.Context, gen uint64) bool { return false })
 	_ = s.workflows.cancelAcceptancePipeline(task.ID)
+
+	// 12. R5-P1：全部单元 done 时若 scheduleUnits 恰撞上并发 taskOp（如 guardian_config / guardian_resume），
+	// endTaskOp 释放后必须自动补触发 scheduleUnits 进入 integrating，且看门狗 hasOrphanReadyUnit 也覆盖全 done 兜底
+	allDoneUpdated, err := s.workflows.store.update(task.ID, 0, func(t *WorkflowTask) error {
+		t.Status = wfTaskExecuting
+		t.PauseKind = ""
+		t.PausedFromStatus = ""
+		t.ManualPaused = false
+		for _, u := range t.Units {
+			u.Status = wfUnitDone
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.workflows.hasOrphanReadyUnit(allDoneUpdated, allDoneUpdated.UpdatedAt+1000) {
+		t.Fatal("expected hasOrphanReadyUnit=false within 5s debounce window")
+	}
+	if !s.workflows.hasOrphanReadyUnit(allDoneUpdated, allDoneUpdated.UpdatedAt+6000) {
+		t.Fatal("expected hasOrphanReadyUnit=true for stale all-done executing task without active acceptance pipeline")
+	}
+	if err := s.workflows.beginTaskOp(task.ID, "guardian_config"); err != nil {
+		t.Fatal(err)
+	}
+	if s.workflows.hasOrphanReadyUnit(allDoneUpdated, allDoneUpdated.UpdatedAt+6000) {
+		s.workflows.endTaskOp(task.ID)
+		t.Fatal("expected hasOrphanReadyUnit=false while taskOp active")
+	}
+	blockAccept := make(chan struct{})
+	origFactory2 := s.workflows.factory
+	s.workflows.factory = &mockRunnerFactory{
+		onHeadless: func(ctx context.Context, opts HeadlessReviewOpts) (HeadlessReviewOutput, error) {
+			select {
+			case <-blockAccept:
+			case <-ctx.Done():
+			}
+			return HeadlessReviewOutput{}, context.Canceled
+		},
+	}
+	// 持 taskOp 期间调用 scheduleUnits 必须被拒绝且记下 schedulePending
+	s.workflows.scheduleUnits(task.ID)
+	if mid, ok := s.workflows.store.get(task.ID); !ok || mid.Status != wfTaskExecuting {
+		s.workflows.endTaskOp(task.ID)
+		close(blockAccept)
+		s.workflows.factory = origFactory2
+		t.Fatalf("expected task to stay executing while taskOp active, got %v", mid)
+	}
+	// 释放 taskOp 后必须自动补触发 scheduleUnits，脱离 executing 进入 integrating/final_review
+	s.workflows.endTaskOp(task.ID)
+	waitUntil(t, 5*time.Second, func() bool {
+		cur, ok := s.workflows.store.get(task.ID)
+		return ok && cur.Status != wfTaskExecuting
+	})
+	close(blockAccept)
+	_ = s.workflows.cancelAcceptancePipeline(task.ID)
+	s.workflows.factory = origFactory2
 }

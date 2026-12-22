@@ -89,6 +89,7 @@ type workflowHub struct {
 	taskWgs          map[string]*sync.WaitGroup             // taskID -> active goroutines
 	taskOps          map[string]string                      // taskID -> task-level exclusive op (delete | merge | pause | resume | cancel)
 	taskCancelling   map[string]bool                        // taskID -> 已完成停终端并正式提交取消/删除阶段（仅此时才阻断兄弟单元会话启动）
+	schedulePending  map[string]bool                        // taskID -> scheduleUnits 在 taskOp 持锁期间被拦截，endTaskOp 释放后自动补调度
 	unitOps          map[string]string                      // taskID:unitID -> unit-level exclusive op (takeover | release_takeover | retry | redesign | force_approve | resume_terminal | send_msg)
 	channelGen       map[string]uint64                      // taskID:channel -> 单调递增令牌计数（防旧 turn 退出时误清或覆写新 turn 活动提示）
 	channelTok       map[string]uint64                      // taskID:channel -> 当前活跃 turn 令牌；不存在/0 表示空闲
@@ -132,6 +133,7 @@ func newWorkflowHub(s *Server) *workflowHub {
 		taskWgs:          map[string]*sync.WaitGroup{},
 		taskOps:          map[string]string{},
 		taskCancelling:   map[string]bool{},
+		schedulePending:  map[string]bool{},
 		unitOps:          map[string]string{},
 		channelGen:       map[string]uint64{},
 		channelTok:       map[string]uint64{},
@@ -351,10 +353,18 @@ func (h *workflowHub) prepareAcceptancePipeline(taskID string, underTaskOp bool)
 	doneCh := make(chan struct{})
 
 	h.mu.Lock()
-	if h.shuttingDown || h.taskCancelling[taskID] || (!underTaskOp && h.taskOps[taskID] != "") || h.acceptActive[taskID] != nil {
+	if h.shuttingDown || h.taskCancelling[taskID] || h.acceptActive[taskID] != nil {
 		h.mu.Unlock()
 		return nil, nil, false
 	}
+	if !underTaskOp && h.taskOps[taskID] != "" {
+		// 并发 taskOp（如 guardian_config / guardian_resume 等）持锁期间拦截了 allDone 调度；
+		// 标记待补调度，确保 endTaskOp 释放锁后自动唤醒 scheduleUnits，杜绝全 done 停滞。
+		h.schedulePending[taskID] = true
+		h.mu.Unlock()
+		return nil, nil, false
+	}
+	delete(h.schedulePending, taskID)
 	root := h.taskRoots[taskID]
 	if root == nil || root.ctx.Err() != nil {
 		rctx, rcancel := context.WithCancel(context.Background())
@@ -592,14 +602,23 @@ func (h *workflowHub) beginTaskOp(taskID, kind string) error {
 func (h *workflowHub) markTaskCancelling(taskID string) {
 	h.mu.Lock()
 	h.taskCancelling[taskID] = true
+	delete(h.schedulePending, taskID)
 	h.mu.Unlock()
 }
 
 func (h *workflowHub) endTaskOp(taskID string) {
 	h.mu.Lock()
 	delete(h.taskOps, taskID)
+	wasCancelling := h.taskCancelling[taskID]
 	delete(h.taskCancelling, taskID)
+	needReschedule := !wasCancelling && !h.shuttingDown && h.schedulePending[taskID]
+	delete(h.schedulePending, taskID)
 	h.mu.Unlock()
+	if needReschedule {
+		h.spawnTaskGoroutine(taskID, "", "reschedule-after-taskop", func() {
+			h.scheduleUnits(taskID)
+		})
+	}
 }
 
 // beginUnitOp 原子认领单元级独占操作，覆盖全部单元写动作并计入 taskWgs/bgWg 在途计数。
@@ -881,6 +900,7 @@ func (h *workflowHub) deleteTask(ctx context.Context, taskID string, cleanup boo
 	// 删除落盘成功后才广播删除事件并清理内存态缓存
 	h.mu.Lock()
 	delete(h.guardianEscSig, taskID)
+	delete(h.schedulePending, taskID)
 	prefix := taskID + ":"
 	for k := range h.guardianCooldown {
 		if strings.HasPrefix(k, prefix) {
@@ -948,7 +968,7 @@ func (h *workflowHub) taskWG(taskID string) *sync.WaitGroup {
 
 func (h *workflowHub) spawnTaskGoroutine(taskID, unitID, label string, fn func()) bool {
 	h.mu.Lock()
-	if h.taskCancelling[taskID] {
+	if h.shuttingDown || h.taskCancelling[taskID] {
 		h.mu.Unlock()
 		return false
 	}
@@ -3257,6 +3277,9 @@ func (h *workflowHub) scheduleUnits(taskID string) {
 		key := taskID + ":" + unitID
 		h.mu.Lock()
 		if h.taskOps[taskID] != "" || h.unitOps[key] != "" {
+			if h.taskOps[taskID] != "" && !h.taskCancelling[taskID] && !h.shuttingDown {
+				h.schedulePending[taskID] = true
+			}
 			h.mu.Unlock()
 			continue
 		}
@@ -7058,7 +7081,7 @@ func (h *workflowHub) controlTask(taskID, action string) (*WorkflowTask, error) 
 
 	case "resume":
 		// 在 taskOps="resume" 独占保护下：先校验快照确处于暂停态，再排干旧验收/增量规划协程及全部未完成单元句柄，
-		// 彻底消除「快照非暂停跳过等待 → 事务读到刚落盘的 paused → startAcceptancePipeline 撞旧句柄丢执行器」竞态。
+		// 彻底消除「快照非暂停跳过等待 → 事务读到刚落盘的 paused → prepareAcceptancePipeline 撞旧句柄丢执行器」竞态。
 		stoppedTerms := map[string]bool{}
 		snap, ok := h.store.get(taskID)
 		if !ok {

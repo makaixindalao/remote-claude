@@ -691,7 +691,7 @@ func (h *workflowHub) runWatchdogSweep(ctx context.Context) {
 		// 1. L1 活跃频道静默检测（不消耗 Token；命中后若开启 Hook 则唤醒守护者）
 		hookScheduled := h.checkIdleChannelsForTask(task, cfg, now, idleLimit)
 
-		// 2. L1 孤儿就绪队列自愈：executing 且存在就绪 queued 单元无活跃执行器时补触发 scheduleUnits
+		// 2. L1 孤儿就绪队列自愈：executing 且存在就绪 queued 单元无活跃执行器（或全部单元已 done 却无在途集成）时补触发 scheduleUnits
 		if task.Status == wfTaskExecuting && h.hasOrphanReadyUnit(task, nowMs) {
 			tid := task.ID
 			h.spawnTaskGoroutine(tid, "", "watchdog-reschedule", func() {
@@ -837,8 +837,11 @@ func (h *workflowHub) hasOrphanReadyUnit(task *WorkflowTask, nowMs int64) bool {
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.taskOps[task.ID] != "" {
+	if h.taskOps[task.ID] != "" || h.taskCancelling[task.ID] {
 		return false
+	}
+	if len(task.Units) > 0 && len(doneSet) == len(task.Units) {
+		return h.acceptActive[task.ID] == nil && nowMs-task.UpdatedAt >= 5000
 	}
 	for _, u := range task.Units {
 		if u.Status != wfUnitQueued || u.HumanTakeover || u.TerminalChatID != "" {
