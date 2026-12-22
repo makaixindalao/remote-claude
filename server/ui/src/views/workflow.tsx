@@ -2105,6 +2105,12 @@ function UnitReviewInspector({
                   )}
                   {rd.p2Count > 0 && <Badge variant="secondary">{rd.p2Count} P2</Badge>}
                   {rd.verdict && <Badge variant="outline">{rd.verdict}</Badge>}
+                  {rd.archGuidance && (
+                    <Badge variant="outline" className="gap-1 border-primary/40 text-primary">
+                      <BotIcon className="size-3" />
+                      架构师介入
+                    </Badge>
+                  )}
                 </div>
               </div>
 
@@ -2174,6 +2180,12 @@ function UnitReviewInspector({
                       )}
                     </div>
                   ))}
+                </div>
+              )}
+
+              {rd.archGuidance && (
+                <div className="rounded-lg border border-primary/25 bg-primary/[0.04] p-2.5">
+                  <Markdown text={rd.archGuidance} className="text-xs leading-relaxed" />
                 </div>
               )}
             </div>

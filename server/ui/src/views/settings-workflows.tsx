@@ -367,7 +367,7 @@ export function WorkflowSettings() {
           </Section>
 
           <Section title="并发调度与收敛护栏" desc="特性数与执行单元数无硬上限；最大并发数仅控制同时活跃的 CLI 进程数以保护服务器内存与速率限制。">
-            <div className="grid gap-4 rounded-xl border bg-card p-4 sm:grid-cols-3">
+            <div className="grid gap-4 rounded-xl border bg-card p-4 sm:grid-cols-2 lg:grid-cols-4">
               <div className="space-y-1.5">
                 <Label htmlFor="wf-max-conc" className="text-xs">
                   最大同时活跃 CLI 数
@@ -410,6 +410,25 @@ export function WorkflowSettings() {
                   className="h-8 tabular-nums"
                 />
               </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="wf-max-arch" className="text-xs">
+                  超限架构师兜底次数
+                </Label>
+                <Input
+                  id="wf-max-arch"
+                  type="number"
+                  min={0}
+                  max={10}
+                  value={preset.maxArchInterventions ?? 3}
+                  onChange={(e) =>
+                    setPreset({ ...preset, maxArchInterventions: Math.min(10, Math.max(0, Number(e.target.value) || 0)) })
+                  }
+                  className="h-8 tabular-nums"
+                />
+              </div>
+              <p className="text-xs text-muted-foreground sm:col-span-2 lg:col-span-4">
+                修复轮次或测试失败次数用尽、连续两轮不收敛、或重设次数用完时，先由架构师只读诊断并给出修复指导（必要时重设方案），然后自动继续修复。兜底次数按单元累计，用完才转人工；填 0 关闭。
+              </p>
             </div>
 
             <div className="mt-3 space-y-2.5 rounded-xl border bg-card p-4">

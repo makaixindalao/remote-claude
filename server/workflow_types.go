@@ -205,6 +205,9 @@ type WorkflowPresetConfig struct {
 	MaxConcurrentAgents int            `json:"maxConcurrentAgents"` // 活跃 CLI 进程节流上限，不限制任务规模
 	MaxFixRounds        int            `json:"maxFixRounds"`
 	MaxRollbacks        int            `json:"maxRollbacks"`
+	// MaxArchInterventions 超出修复轮次/测试失败预算或触发防发散止损时，由架构师兜底诊断指导并自动续修的次数上限（单元级，跨 attempt 累计）。
+	// 指针区分「未配置」（旧预设与旧任务，按默认值启用）与显式 0（关闭兜底，超限直接转人工）。
+	MaxArchInterventions *int         `json:"maxArchInterventions,omitempty"`
 	RequirePlanApproval bool           `json:"requirePlanApproval"`
 	RunBaselineTests    bool           `json:"runBaselineTests"`
 	SetupSteps          []CommandStep  `json:"setupSteps,omitempty"`
@@ -232,7 +235,24 @@ func (c WorkflowPresetConfig) clone() WorkflowPresetConfig {
 			out.TestSteps[i] = st
 		}
 	}
+	if c.MaxArchInterventions != nil {
+		n := *c.MaxArchInterventions
+		out.MaxArchInterventions = &n
+	}
 	return out
+}
+
+const (
+	wfDefaultArchInterventions = 3
+	wfMaxArchInterventions     = 10
+)
+
+// archInterventionLimit 返回单元可用的架构师兜底介入次数；未配置时按默认值启用，0 表示关闭。
+func (c WorkflowPresetConfig) archInterventionLimit() int {
+	if c.MaxArchInterventions == nil {
+		return wfDefaultArchInterventions
+	}
+	return min(max(*c.MaxArchInterventions, 0), wfMaxArchInterventions)
 }
 
 func defaultWorkflowPreset() WorkflowPresetConfig {
@@ -293,6 +313,7 @@ func defaultWorkflowPreset() WorkflowPresetConfig {
 		MaxConcurrentAgents: 4,
 		MaxFixRounds:        3,
 		MaxRollbacks:        1,
+		MaxArchInterventions: func() *int { n := wfDefaultArchInterventions; return &n }(),
 		RequirePlanApproval: true,
 		RunBaselineTests:    false,
 	}
@@ -378,6 +399,8 @@ func (c *WorkflowPresetConfig) normalize() error {
 	if c.MaxRollbacks > 5 {
 		c.MaxRollbacks = 5
 	}
+	archLimit := c.archInterventionLimit()
+	c.MaxArchInterventions = &archLimit
 	for i := range c.SetupSteps {
 		if err := validateCommandStep(&c.SetupSteps[i]); err != nil {
 			return fmt.Errorf("环境准备命令 #%d 无效: %w", i+1, err)
@@ -506,6 +529,7 @@ type WorkflowUnit struct {
 	FixCount          int                 `json:"fixCount"`
 	ExtraFixBudget    int                 `json:"extraFixBudget,omitempty"` // 人工点击重试后授予的额外修复轮次预算
 	RollbackCount     int                 `json:"rollbackCount"`
+	ArchInterventions int                 `json:"archInterventions,omitempty"` // 已使用的架构师兜底介入次数（单元级，跨 attempt 累计）
 	SetupDone         bool                `json:"setupDone,omitempty"`
 	BaselineDone      bool                `json:"baselineDone,omitempty"`
 	FailedPhase       string              `json:"failedPhase,omitempty"`     // setup | coding | testing | reviewing | merging
@@ -569,6 +593,7 @@ type WorkflowRound struct {
 	P2Count        int               `json:"p2Count"`
 	SummaryArtID   string            `json:"summaryArtifactId,omitempty"`
 	RedesignPlan   string            `json:"redesignPlan,omitempty"`
+	ArchGuidance   string            `json:"archGuidance,omitempty"` // 本轮超限后架构师兜底介入的诊断与修复指导（Markdown）；防震荡检测以此为分段起点
 	CreatedAt      int64             `json:"createdAt"`
 	FinishedAt     int64             `json:"finishedAt,omitempty"`
 }
@@ -642,7 +667,7 @@ type WorkflowRun struct {
 // WorkflowArtifact 登记在任务中的结构化或文本产物（按 ID 访问，禁止原始路径拼接）
 type WorkflowArtifact struct {
 	ID        string `json:"id"`
-	Kind      string `json:"kind"` // spec | arch | plan | test_log | review_raw | review_summary | acceptance | diff
+	Kind      string `json:"kind"` // spec | arch | plan | test_log | review_raw | review_summary | arch_guidance | acceptance | diff
 	Name      string `json:"name"`
 	UnitID    string `json:"unitId,omitempty"`
 	Round     int    `json:"round,omitempty"`

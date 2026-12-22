@@ -3261,8 +3261,28 @@ func (h *workflowHub) runUnitLifecycle(ctx context.Context, taskID, unitID strin
 					}
 					maxRounds := t.RoleConfig.MaxFixRounds + u.ExtraFixBudget
 					if u.FixCount >= maxRounds {
-						h.markUnitBlocked(taskID, unitID, gen, wfUnitWaitingHuman, "testing", fmt.Sprintf("前置测试连续失败已达最大修复轮次 (%d)，请人工检查测试日志", maxRounds))
-						return
+						// 超出测试失败预算：先由架构师兜底诊断指导并重置预算继续修复，兜底次数用完才转人工
+						trigger := fmt.Sprintf("前置测试已失败 %d 次，达到最大修复轮次 (%d)", u.FixCount, maxRounds)
+						res, aerr := h.escalateToArchitect(ctx, taskID, unitID, gen, trigger, testFeedback, archText, func(cu *WorkflowUnit) {
+							cu.FixCount = 0
+						})
+						if ctx.Err() != nil {
+							return
+						}
+						switch {
+						case errors.Is(aerr, errArchBudgetExhausted):
+							h.markUnitBlocked(taskID, unitID, gen, wfUnitWaitingHuman, "testing", fmt.Sprintf("前置测试连续失败已达最大修复轮次 (%d)%s，请人工检查测试日志", maxRounds, archExhaustedNote(t.RoleConfig)))
+							return
+						case errors.Is(aerr, errStaleGeneration):
+							return
+						case aerr != nil:
+							h.markUnitBlocked(taskID, unitID, gen, wfUnitRunnerError, "testing", fmt.Sprintf("前置测试已达最大修复轮次 (%d)，架构师兜底介入失败: %s", maxRounds, aerr.Error()))
+							return
+						case res.Decision == "redesign":
+							if !h.redesignUnit(ctx, taskID, unitID, gen, res.RedesignPlan) {
+								return
+							}
+						}
 					}
 					continue
 				}
@@ -3307,19 +3327,7 @@ func (h *workflowHub) runUnitLifecycle(ctx context.Context, taskID, unitID strin
 				}
 				continue
 			case "redesign":
-				// 无损重设：关闭旧程序员会话 → 保留旧分支/worktree → 写入 PendingFeedback 并进入 attempt+1（循环顶部自动 prepare）
-				h.closeSession(taskID, unitID)
-				nextPlan := "上一轮方向偏离，已无损保留失败分支并从基线重开新工作区。请严格按以下重新设计方案实现：\n\n" + redesignPlan
-				if err := h.supersedeAndCreateNextAttempt(ctx, taskID, unitID, gen, nextPlan); err != nil {
-					if ctx.Err() == nil {
-						_, _ = h.store.update(taskID, 0, func(t *WorkflowTask) error {
-							if cu := t.findUnit(unitID); cu != nil && cu.Generation == gen {
-								cu.PendingFeedback = nextPlan
-							}
-							return nil
-						})
-						h.markUnitBlocked(taskID, unitID, gen, wfUnitWaitingHuman, "review_changes", err.Error())
-					}
+				if !h.redesignUnit(ctx, taskID, unitID, gen, redesignPlan) {
 					return
 				}
 				continue
@@ -3555,6 +3563,26 @@ func (h *workflowHub) prepareUnitWorktree(ctx context.Context, taskID, unitID st
 		}
 	}
 	return nil
+}
+
+// redesignUnit 无损重设：关闭旧程序员会话 → 保留旧分支/worktree → 写入 PendingFeedback 并进入 attempt+1（循环顶部自动 prepare）。
+// 返回 false 表示已转人工或任务已取消，调用方应结束本单元循环。
+func (h *workflowHub) redesignUnit(ctx context.Context, taskID, unitID string, gen int, redesignPlan string) bool {
+	h.closeSession(taskID, unitID)
+	nextPlan := "上一轮方向偏离，已无损保留失败分支并从基线重开新工作区。请严格按以下重新设计方案实现：\n\n" + redesignPlan
+	if err := h.supersedeAndCreateNextAttempt(ctx, taskID, unitID, gen, nextPlan); err != nil {
+		if ctx.Err() == nil {
+			_, _ = h.store.update(taskID, 0, func(t *WorkflowTask) error {
+				if cu := t.findUnit(unitID); cu != nil && cu.Generation == gen {
+					cu.PendingFeedback = nextPlan
+				}
+				return nil
+			})
+			h.markUnitBlocked(taskID, unitID, gen, wfUnitWaitingHuman, "review_changes", err.Error())
+		}
+		return false
+	}
+	return true
 }
 
 // supersedeAndCreateNextAttempt 无损保全旧 attempt 分支与 worktree，将重设方案写入 PendingFeedback 并推进至 attempt+1；
@@ -3924,6 +3952,7 @@ func (h *workflowHub) runReviewAndConverge(ctx context.Context, task *WorkflowTa
 			return "block", "", "", wfUnitRunnerError, "架构师重设仲裁失败（未判通过，点击「重试」将对原候选重跑审查）: " + arbErr.Error()
 		}
 		if decision == "confirm_redesign" {
+			rollbacksLeft := taskNow.RoleConfig.MaxRollbacks - uNow.RollbackCount
 			t, err := h.store.update(task.ID, 0, func(t *WorkflowTask) error {
 				cu := t.findUnit(unitID)
 				if cu == nil || cu.Generation != gen {
@@ -3950,6 +3979,14 @@ func (h *workflowHub) runReviewAndConverge(ctx context.Context, task *WorkflowTa
 				return "cancelled", "", "", "", ""
 			}
 			h.broadcastTask(t)
+			if rollbacksLeft <= 0 {
+				// 重设次数已用完：交给架构师兜底，在当前分支上按重设方向给出指导继续修复；兜底也用完才沿用原逻辑转人工
+				trigger := fmt.Sprintf("架构师仲裁确认需重设，但已达最大无损重设次数 (%d)", taskNow.RoleConfig.MaxRollbacks)
+				findings := summaryMD + "\n\n## 仲裁给出的重设方案（重设次数已用完，需在当前分支上落地）\n" + rPlan
+				if out, ok := h.continueWithArchGuidance(ctx, task.ID, unitID, gen, reviewRoundNum, trigger, findings, archText); ok {
+					return out.outcome, out.feedback, out.redesignPlan, out.blockStatus, out.blockReason
+				}
+			}
 			return "redesign", "", rPlan, "", ""
 		}
 		// 架构师否决重设后若确实无 P0/P1，则正常批准通过
@@ -3992,23 +4029,24 @@ func (h *workflowHub) runReviewAndConverge(ctx context.Context, task *WorkflowTa
 		return "cancelled", "", "", "", ""
 	}
 	maxRounds := t.RoleConfig.MaxFixRounds + uAfter.ExtraFixBudget
-	if reviewRoundNum >= maxRounds {
+	overBudget := reviewRoundNum >= maxRounds
+	if overBudget || isOscillating(uAfter.Rounds, uAfter.Attempt) {
 		_, _ = h.store.update(task.ID, 0, func(t *WorkflowTask) error {
 			if cu := t.findUnit(unitID); cu != nil && cu.Generation == gen {
 				cu.PendingFeedback = summaryMD
 			}
 			return nil
 		})
-		return "block", "", "", wfUnitWaitingHuman, fmt.Sprintf("已达最大修复轮次 (%d)，仍剩余 %d P0 / %d P1，请人工查看三方审查报告决定继续或调整方案", maxRounds, p0, p1)
-	}
-	if isOscillating(uAfter.Rounds, uAfter.Attempt) {
-		_, _ = h.store.update(task.ID, 0, func(t *WorkflowTask) error {
-			if cu := t.findUnit(unitID); cu != nil && cu.Generation == gen {
-				cu.PendingFeedback = summaryMD
-			}
-			return nil
-		})
-		return "block", "", "", wfUnitWaitingHuman, fmt.Sprintf("检测到连续两轮未关闭 P0/P1 集合未缩小（当前 %d P0 / %d P1），已触发防发散止损，请决定重设方案或人工介入", p0, p1)
+		trigger := fmt.Sprintf("已达最大修复轮次 (%d)，仍剩余 %d P0 / %d P1", maxRounds, p0, p1)
+		humanReason := fmt.Sprintf("已达最大修复轮次 (%d)，仍剩余 %d P0 / %d P1%s，请人工查看三方审查报告决定继续或调整方案", maxRounds, p0, p1, archExhaustedNote(t.RoleConfig))
+		if !overBudget {
+			trigger = fmt.Sprintf("连续两轮未关闭 P0/P1 未减少（当前 %d P0 / %d P1），触发防发散止损", p0, p1)
+			humanReason = fmt.Sprintf("检测到连续两轮未关闭 P0/P1 集合未缩小（当前 %d P0 / %d P1），已触发防发散止损%s，请决定重设方案或人工介入", p0, p1, archExhaustedNote(t.RoleConfig))
+		}
+		if out, ok := h.continueWithArchGuidance(ctx, task.ID, unitID, gen, reviewRoundNum, trigger, summaryMD, archText); ok {
+			return out.outcome, out.feedback, out.redesignPlan, out.blockStatus, out.blockReason
+		}
+		return "block", "", "", wfUnitWaitingHuman, humanReason
 	}
 	return "fix", summaryMD, "", "", ""
 }
@@ -4034,6 +4072,259 @@ func (h *workflowHub) updateSingleReview(taskID, unitID string, gen, codingRound
 	})
 	if err == nil && t != nil {
 		h.broadcastTask(t)
+	}
+}
+
+var (
+	errArchBudgetExhausted = errors.New("架构师兜底介入次数已用完")
+	errStaleGeneration     = errors.New("stale generation")
+)
+
+// archExhaustedNote 转人工提示里补充架构师兜底已用完的说明（兜底关闭时为空）。
+func archExhaustedNote(cfg WorkflowPresetConfig) string {
+	if n := cfg.archInterventionLimit(); n > 0 {
+		return fmt.Sprintf("，架构师兜底介入 %d 次后仍未收敛", n)
+	}
+	return ""
+}
+
+type archGuidanceDoc struct {
+	Decision     string `json:"decision"`
+	Diagnosis    string `json:"diagnosis"`
+	Guidance     string `json:"guidance"`
+	RedesignPlan string `json:"redesign_plan"`
+}
+
+type archGuidanceResult struct {
+	Decision     string // continue_fix | redesign
+	Feedback     string // continue_fix：投递给下一轮程序员的完整反馈（问题清单 + 架构师指导）
+	RedesignPlan string // redesign：交给 redesignUnit 的新方案
+}
+
+// escalateToArchitect 在修复轮次/测试失败预算用尽、触发防发散止损或重设次数用尽时，由架构师只读诊断并给出继续修复指导或重设方案，
+// 代替直接转人工。onContinue 在 continue_fix 时于同一次落盘中执行（用于重置轮次预算）。
+// 返回 errArchBudgetExhausted 表示兜底次数已用完或已关闭，调用方应沿用原逻辑转人工；errStaleGeneration 表示单元已被并发变更。
+func (h *workflowHub) escalateToArchitect(ctx context.Context, taskID, unitID string, gen int, trigger, findings, archText string, onContinue func(cu *WorkflowUnit)) (*archGuidanceResult, error) {
+	task, ok := h.store.get(taskID)
+	if !ok {
+		return nil, errStaleGeneration
+	}
+	u := task.findUnit(unitID)
+	if u == nil || u.Generation != gen {
+		return nil, errStaleGeneration
+	}
+	limit := task.RoleConfig.archInterventionLimit()
+	if u.ArchInterventions >= limit {
+		return nil, errArchBudgetExhausted
+	}
+	no := u.ArchInterventions + 1
+
+	t, err := h.store.update(taskID, 0, func(t *WorkflowTask) error {
+		cu := t.findUnit(unitID)
+		if cu == nil || cu.Generation != gen {
+			return errStaleGeneration
+		}
+		cu.Status = wfUnitAggregating
+		cu.ActiveActor = "architect"
+		cu.Activity = fmt.Sprintf("架构师兜底介入（%d/%d）：诊断未收敛原因", no, limit)
+		recomputeFeatureStatuses(t)
+		return nil
+	})
+	if err != nil || t == nil {
+		return nil, errStaleGeneration
+	}
+	h.broadcastTask(t)
+	u = t.findUnit(unitID)
+	if u == nil {
+		return nil, errStaleGeneration
+	}
+
+	// 架构师在锁定提交的只读快照中查看代码，并拿到本 attempt 的累计 diff
+	workDir := ""
+	if u.CandidateSHA != "" {
+		snapParent := filepath.Join(h.store.taskDir(taskID), "snapshots")
+		snapDir := filepath.Join(snapParent, fmt.Sprintf("%s-a%d-arch%d-%s", u.ID, u.Attempt, no, randHexStr(4)))
+		if serr := h.git.exportFrozenSnapshot(ctx, t.ProjectPath, u.CandidateSHA, snapParent, snapDir); serr != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, fmt.Errorf("导出架构师只读快照失败: %w", serr)
+		}
+		defer os.RemoveAll(snapDir)
+		workDir = snapDir
+	}
+	diffStat, diffPatch := "（无）", ""
+	if u.BaseSHA != "" && u.CandidateSHA != "" {
+		ds, dp, derr := h.git.diffRangeText(ctx, t.ProjectPath, u.BaseSHA, u.CandidateSHA, 120<<10)
+		if derr != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			diffStat = "（计算 diff 失败: " + derr.Error() + "）"
+		} else {
+			diffStat, diffPatch = ds, dp
+		}
+	}
+	remaining := max(t.RoleConfig.MaxRollbacks-u.RollbackCount, 0)
+	prompt := buildArchitectGuidancePrompt(t, u, archGuidanceRequest{
+		Trigger:            trigger,
+		Findings:           findings,
+		ArchText:           archText,
+		DiffStat:           diffStat,
+		DiffPatch:          diffPatch,
+		InterventionNo:     no,
+		InterventionLimit:  limit,
+		RemainingRollbacks: remaining,
+	})
+
+	// 兜底是转人工前的最后一道防线：瞬时失败自动重试一次
+	var doc archGuidanceDoc
+	var lastErr error
+	for try := 1; try <= 2; try++ {
+		doc, lastErr = h.runArchGuidance(ctx, t, workDir, prompt)
+		if lastErr == nil || ctx.Err() != nil {
+			break
+		}
+		log.Printf("workflow 架构师兜底介入第 %d 次调用失败: %v", try, lastErr)
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if lastErr != nil {
+		return nil, lastErr
+	}
+
+	decision := doc.Decision
+	diagnosis := strings.TrimSpace(doc.Diagnosis)
+	guidance := strings.TrimSpace(doc.Guidance)
+	plan := strings.TrimSpace(doc.RedesignPlan)
+	if decision == "redesign" && (plan == "" || remaining <= 0) {
+		// 无方案或重设次数已用完：降级为在当前分支上按方案继续修复
+		if plan != "" {
+			guidance = strings.TrimSpace(guidance + "\n\n重设次数已用完，请在当前分支上按以下方案调整实现：\n" + plan)
+		}
+		decision = "continue_fix"
+	}
+	if decision == "continue_fix" && guidance == "" {
+		return nil, errors.New("架构师未给出修复指导")
+	}
+
+	md := formatArchGuidanceMarkdown(no, limit, trigger, decision, diagnosis, guidance, plan)
+	art, _ := h.store.writeArtifact(taskID, "arch_guidance", fmt.Sprintf("%s-a%d-arch%d.md", u.ID, u.Attempt, no), unitID, u.CurrentRound, "text/markdown; charset=utf-8", []byte(md))
+	res := &archGuidanceResult{Decision: decision}
+	if decision == "continue_fix" {
+		res.Feedback = strings.TrimSpace(findings) + "\n\n" + md + "\n\n请以上述架构师指导为准逐项处理阻断项；架构师判定不成立或超出本单元范围的问题无需修改。"
+	} else {
+		res.RedesignPlan = plan
+		if diagnosis != "" {
+			res.RedesignPlan += "\n\n（架构师诊断：" + diagnosis + "）"
+		}
+	}
+	t, err = h.store.update(taskID, 0, func(t *WorkflowTask) error {
+		cu := t.findUnit(unitID)
+		if cu == nil || cu.Generation != gen {
+			return errStaleGeneration
+		}
+		cu.ArchInterventions++
+		if art != nil {
+			t.Artifacts = append(t.Artifacts, art)
+		}
+		if rd := currentRoundPtr(cu); rd != nil {
+			rd.ArchGuidance = md
+		}
+		if decision == "continue_fix" {
+			cu.PendingFeedback = res.Feedback
+			if onContinue != nil {
+				onContinue(cu)
+			}
+			cu.Activity = fmt.Sprintf("架构师已给出指导（%d/%d），继续修复", no, limit)
+		} else {
+			cu.Activity = fmt.Sprintf("架构师判定需要重设方案（%d/%d）", no, limit)
+		}
+		return nil
+	})
+	if err != nil || t == nil {
+		return nil, errStaleGeneration
+	}
+	h.broadcastTask(t)
+	return res, nil
+}
+
+func (h *workflowHub) runArchGuidance(ctx context.Context, task *WorkflowTask, workDir, prompt string) (archGuidanceDoc, error) {
+	var doc archGuidanceDoc
+	if err := h.slots.acquire(ctx, task.RoleConfig.MaxConcurrentAgents); err != nil {
+		return doc, fmt.Errorf("获取架构师槽位失败: %w", err)
+	}
+	defer h.slots.release()
+	if workDir == "" || !isDir(workDir) {
+		if tmpDir, err := os.MkdirTemp("", "rcweb-archguide-*"); err == nil {
+			defer os.RemoveAll(tmpDir)
+			workDir = tmpDir
+		}
+	}
+	out, err := h.factory.RunHeadlessJSON(ctx, HeadlessReviewOpts{
+		WorkDir:       workDir,
+		Endpoint:      task.RoleConfig.Architect,
+		Prompt:        prompt,
+		Schema:        wfArchGuidanceSchemaJSON,
+		Timeout:       10 * time.Minute,
+		AgyExtraAllow: h.effectiveAgyExtraAllow(task.ID, task),
+	})
+	if err != nil {
+		return doc, err
+	}
+	if uerr := json.Unmarshal(out.StructuredOutput, &doc); uerr != nil {
+		return doc, fmt.Errorf("解析架构师兜底指导 JSON 失败: %w", uerr)
+	}
+	if doc.Decision != "continue_fix" && doc.Decision != "redesign" {
+		return doc, fmt.Errorf("架构师兜底指导返回非法 decision: %q", doc.Decision)
+	}
+	return doc, nil
+}
+
+func formatArchGuidanceMarkdown(no, limit int, trigger, decision, diagnosis, guidance, plan string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "## 架构师兜底介入（第 %d/%d 次）\n\n", no, limit)
+	fmt.Fprintf(&b, "- 触发原因：%s\n", trigger)
+	if decision == "redesign" {
+		b.WriteString("- 裁定：方向性错误，保留当前分支并按新方案重设\n")
+	} else {
+		b.WriteString("- 裁定：在当前分支上按指导继续修复\n")
+	}
+	if diagnosis != "" {
+		b.WriteString("\n### 诊断\n" + diagnosis + "\n")
+	}
+	if guidance != "" {
+		b.WriteString("\n### 修复指导\n" + guidance + "\n")
+	}
+	if decision == "redesign" && plan != "" {
+		b.WriteString("\n### 重设方案\n" + plan + "\n")
+	}
+	return b.String()
+}
+
+type reviewOutcome struct {
+	outcome, feedback, redesignPlan, blockStatus, blockReason string
+}
+
+// continueWithArchGuidance 审查阶段超限时调用架构师兜底；ok=false 表示兜底次数已用完，调用方应转人工。
+func (h *workflowHub) continueWithArchGuidance(ctx context.Context, taskID, unitID string, gen, reviewRoundNum int, trigger, findings, archText string) (reviewOutcome, bool) {
+	res, err := h.escalateToArchitect(ctx, taskID, unitID, gen, trigger, findings, archText, func(cu *WorkflowUnit) {
+		// 从本轮起重新给一份完整的审查轮次预算
+		cu.ExtraFixBudget = max(cu.ExtraFixBudget, reviewRoundNum)
+		cu.PrevReviewedSHA = cu.CandidateSHA
+	})
+	switch {
+	case errors.Is(err, errArchBudgetExhausted):
+		return reviewOutcome{}, false
+	case ctx.Err() != nil || errors.Is(err, errStaleGeneration):
+		return reviewOutcome{outcome: "cancelled"}, true
+	case err != nil:
+		return reviewOutcome{outcome: "block", blockStatus: wfUnitRunnerError, blockReason: trigger + "；架构师兜底介入失败（点击「重试」将对原候选重跑审查）: " + err.Error()}, true
+	case res.Decision == "redesign":
+		return reviewOutcome{outcome: "redesign", redesignPlan: res.RedesignPlan}, true
+	default:
+		return reviewOutcome{outcome: "fix", feedback: res.Feedback}, true
 	}
 }
 
@@ -4285,7 +4576,15 @@ func findMatchingIssue(byID map[string]*WorkflowIssue, order []string, file stri
 func isOscillating(rounds []*WorkflowRound, attempt int) bool {
 	var totals []int
 	for _, rd := range rounds {
-		if rd.Attempt == attempt && rd.Verdict != "" {
+		if rd.Attempt != attempt {
+			continue
+		}
+		// 架构师兜底介入后重新计数：介入当轮及之前的轮次不参与新一段的震荡判定
+		if strings.TrimSpace(rd.ArchGuidance) != "" {
+			totals = totals[:0]
+			continue
+		}
+		if rd.Verdict != "" {
 			totals = append(totals, rd.P0Count+rd.P1Count)
 		}
 	}

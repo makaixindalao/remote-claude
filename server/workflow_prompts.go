@@ -11,6 +11,10 @@ const (
 	wfMaxDevArchBytes         = 64 << 10
 	wfMaxReviewerArchBytes    = 64 << 10
 	wfMaxReviewerTestLogBytes = 16 << 10
+	wfMaxGuidanceArchBytes    = 32 << 10
+	wfMaxGuidanceFindingBytes = 32 << 10
+	wfMaxGuidancePrevBytes    = 8 << 10
+	wfMaxReviewerGuideBytes   = 8 << 10
 )
 
 func truncateHeadUTF8(s string, maxBytes int) (string, bool) {
@@ -93,6 +97,22 @@ const wfArbitrationSchemaJSON = `{
     "redesign_plan": { "type": "string" }
   },
   "required": ["decision", "reason", "redesign_plan"]
+}`
+
+// wfArchGuidanceSchemaJSON 超限兜底：架构师只读诊断后给出继续修复指导或重设方案
+const wfArchGuidanceSchemaJSON = `{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "decision": {
+      "type": "string",
+      "enum": ["continue_fix", "redesign"]
+    },
+    "diagnosis": { "type": "string" },
+    "guidance": { "type": "string" },
+    "redesign_plan": { "type": "string" }
+  },
+  "required": ["decision", "diagnosis", "guidance", "redesign_plan"]
 }`
 
 const wfPlanSchemaJSON = `{
@@ -288,6 +308,16 @@ func buildReviewerPrompt(task *WorkflowTask, u *WorkflowUnit, round int, archTex
 		b.WriteString("\n")
 	}
 
+	if guide := latestArchGuidance(u); guide != "" {
+		b.WriteString("## 架构师兜底介入裁定（本单元此前未收敛，架构师已只读诊断）\n")
+		b.WriteString("请把下列裁定作为审查依据：若架构师明确判定某条问题不成立或超出本单元范围，而你没有新的、更有力的反证，不要再以该问题阻断，在 issue_resolutions 中标为 fixed 并在 note 注明“按架构师裁定”。\n\n")
+		if clipped, truncated := truncateHeadUTF8(guide, wfMaxReviewerGuideBytes); truncated {
+			b.WriteString(clipped + "\n...(已截断)...\n\n")
+		} else {
+			b.WriteString(guide + "\n\n")
+		}
+	}
+
 	fmt.Fprintf(&b, "## 单元目标与验收标准\n%s\n", u.Brief)
 	for _, a := range u.Acceptance {
 		b.WriteString("- " + a + "\n")
@@ -330,6 +360,108 @@ func buildArchitectArbitrationPrompt(task *WorkflowTask, u *WorkflowUnit, round 
 		fmt.Fprintf(&b, "### 审查员：%s (%s)\n```json\n%s\n```\n", rv.SlotName, rv.Agent, string(raw))
 	}
 	b.WriteString("\n请严格按 JSON Schema 输出裁决。")
+	return b.String()
+}
+
+// latestArchGuidance 返回当前 attempt 最近一次架构师兜底介入的指导，无则返回空串。
+func latestArchGuidance(u *WorkflowUnit) string {
+	for i := len(u.Rounds) - 1; i >= 0; i-- {
+		rd := u.Rounds[i]
+		if rd.Attempt == u.Attempt && strings.TrimSpace(rd.ArchGuidance) != "" {
+			return rd.ArchGuidance
+		}
+	}
+	return ""
+}
+
+// archGuidanceRequest 架构师兜底介入的上下文
+type archGuidanceRequest struct {
+	Trigger            string // 触发原因（人类可读）
+	Findings           string // 本次触发时的审查汇总或测试失败反馈
+	ArchText           string
+	DiffStat           string
+	DiffPatch          string
+	InterventionNo     int
+	InterventionLimit  int
+	RemainingRollbacks int
+}
+
+func buildArchitectGuidancePrompt(task *WorkflowTask, u *WorkflowUnit, req archGuidanceRequest) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, `你是项目 "%s" 的架构师。执行单元 [%s] %s（Attempt %d，锁定提交 %s）触发了自动止损：%s。
+按编排设置此时不转人工，由你兜底介入（第 %d/%d 次）：只读检查当前代码与审查/测试结论，诊断无法收敛的根因，给程序员下达可直接执行的修复指导，让流程自动继续。
+
+硬约束：
+1. **绝对只读**：严禁修改任何文件或执行 git 写操作；当前工作目录是锁定提交的只读快照，可用只读工具查看代码。
+2. **先核实问题本身**：逐条判断阻断项（P0/P1）是否成立、是否属于本单元范围。对误报或越界问题要明确裁定“不成立/超出范围”并说明依据——你的指导会同时提供给下一轮审查员，审查员会据此不再以该问题阻断。
+3. **指导要具体**：按优先级列出要改的文件、函数与修改步骤，指出程序员之前反复失败的原因与应避开的错误方向；不要泛泛而谈，也不要要求无关重构。
+4. **decision**：
+   - "continue_fix"：在当前分支上按你的指导继续修复（默认选择），guidance 必填。
+   - "redesign"：仅当实现方向根本性错误、局部修补无法收敛时选择，需在 redesign_plan 写出完整可执行的新方案；系统会无损保留当前分支并从 checkpoint 重开。本单元剩余可用重设次数：%d%s。
+
+`, task.Project, u.ID, u.Title, u.Attempt, shortSHA(u.CandidateSHA), req.Trigger, req.InterventionNo, req.InterventionLimit, req.RemainingRollbacks, func() string {
+		if req.RemainingRollbacks <= 0 {
+			return "（已用完，只能选 continue_fix）"
+		}
+		return ""
+	}())
+
+	fmt.Fprintf(&b, "## 单元目标与验收标准\n%s\n", u.Brief)
+	for _, a := range u.Acceptance {
+		b.WriteString("- " + a + "\n")
+	}
+	if len(u.HintPaths) > 0 {
+		b.WriteString("\n参考路径：" + strings.Join(u.HintPaths, ", ") + "\n")
+	}
+	if req.ArchText != "" {
+		b.WriteString("\n## 架构设计摘要\n")
+		if clipped, truncated := truncateHeadUTF8(req.ArchText, wfMaxGuidanceArchBytes); truncated {
+			b.WriteString(clipped + "\n...(已截断)...\n")
+		} else {
+			b.WriteString(req.ArchText + "\n")
+		}
+	}
+
+	b.WriteString("\n## 本 attempt 各轮收敛情况\n")
+	b.WriteString("| 轮次 | 测试 | 审查结论 | P0 | P1 | 架构师已介入 |\n|---|---|---|---|---|---|\n")
+	for _, rd := range u.Rounds {
+		if rd.Attempt != u.Attempt {
+			continue
+		}
+		verdict := rd.Verdict
+		if verdict == "" {
+			verdict = "-"
+		}
+		guided := ""
+		if strings.TrimSpace(rd.ArchGuidance) != "" {
+			guided = "是"
+		}
+		fmt.Fprintf(&b, "| %d | %s | %s | %d | %d | %s |\n", rd.Round, rd.TestStatus, verdict, rd.P0Count, rd.P1Count, guided)
+	}
+
+	if prev := latestArchGuidance(u); prev != "" {
+		b.WriteString("\n## 上一次架构师指导（程序员按此修复后仍未收敛，请反思指导本身是否有误）\n")
+		if clipped, truncated := truncateHeadUTF8(prev, wfMaxGuidancePrevBytes); truncated {
+			b.WriteString(clipped + "\n...(已截断)...\n")
+		} else {
+			b.WriteString(prev + "\n")
+		}
+	}
+
+	b.WriteString("\n## 本次触发时的问题清单\n")
+	findings := strings.TrimSpace(req.Findings)
+	if findings == "" {
+		findings = "（无）"
+	}
+	if clipped, truncated := truncateHeadUTF8(findings, wfMaxGuidanceFindingBytes); truncated {
+		b.WriteString(clipped + "\n...(已截断)...\n")
+	} else {
+		b.WriteString(findings + "\n")
+	}
+
+	b.WriteString("\n## 本 attempt 累计改动（git diff --stat）\n" + req.DiffStat + "\n")
+	b.WriteString("\n## 本 attempt 累计 Diff\n```diff\n" + req.DiffPatch + "\n```\n")
+	b.WriteString("\n请严格按照提供的 JSON Schema 返回结论。")
 	return b.String()
 }
 

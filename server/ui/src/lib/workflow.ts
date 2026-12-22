@@ -30,6 +30,8 @@ export type WorkflowPresetConfig = {
   maxConcurrentAgents: number
   maxFixRounds: number
   maxRollbacks: number
+  /** 超限后架构师兜底介入次数上限（单元级），0 表示关闭、超限直接转人工 */
+  maxArchInterventions?: number
   requirePlanApproval: boolean
   runBaselineTests: boolean
   setupSteps?: CommandStep[]
@@ -111,6 +113,8 @@ export type WorkflowRound = {
   p2Count: number
   summaryArtifactId?: string
   redesignPlan?: string
+  /** 本轮超限后架构师兜底介入的诊断与修复指导（Markdown） */
+  archGuidance?: string
   createdAt: number
   finishedAt?: number
 }
@@ -148,6 +152,7 @@ export type WorkflowUnit = {
   reviewRound?: number
   fixCount: number
   rollbackCount: number
+  archInterventions?: number
   setupDone?: boolean
   baselineDone?: boolean
   failedPhase?: string
