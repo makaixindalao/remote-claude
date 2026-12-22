@@ -168,7 +168,7 @@ func (s *Server) handleProjectClone(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "git 地址要像 https://github.com/you/repo.git 或 git@github.com:you/repo.git")
 		return
 	}
-	name, err := cleanProjectName(cmp.Or(strings.Trim(strings.TrimSpace(body.Name), "/"), repoName(raw)))
+	name, err := cleanProjectName(cmp.Or(strings.TrimSpace(body.Name), repoName(raw)))
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return

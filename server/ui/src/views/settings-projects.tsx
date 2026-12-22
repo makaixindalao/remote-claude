@@ -213,10 +213,20 @@ function CreateProject({ root, here, onClose }: { root: string; here: string; on
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState('')
   const id = useId()
-  const typed = name.trim().replace(/^\/+|\/+$/g, '')
+  const trimmed = name.trim()
+  const typed = trimmed.replace(/\/+$/, '')
+  const base = root.replace(/\/+$/, '')
+  const relHint = base && typed.startsWith(`${base}/`) ? typed.slice(base.length + 1).replace(/^\/+/, '') : ''
+  const absErr = trimmed.startsWith('/')
+    ? relHint
+      ? `项目名不能以 / 开头；要添加已有目录，请直接填 ${relHint}`
+      : '项目名不能以 / 开头，请填相对根目录的路径'
+    : ''
+  const shownErr = err || absErr
 
   async function submit(e: FormEvent) {
     e.preventDefault()
+    if (!typed || absErr) return
     setBusy(true)
     setErr('')
     try {
@@ -258,17 +268,17 @@ function CreateProject({ root, here, onClose }: { root: string; here: string; on
             autoComplete="off"
             autoCapitalize="off"
             spellCheck={false}
-            aria-invalid={!!err || undefined}
+            aria-invalid={!!shownErr || undefined}
             aria-describedby={`${id}-note`}
             className="font-mono sm:flex-1"
           />
-          <Button type="submit" disabled={busy || !typed}>
+          <Button type="submit" disabled={busy || !typed || !!absErr}>
             {busy && <Loader2Icon className="animate-spin" />}
             新建
           </Button>
         </div>
-        <p id={`${id}-note`} role={err ? 'alert' : undefined} className={cn('text-xs break-words', err ? 'text-(--rc-error)' : 'text-muted-foreground')}>
-          {err || (
+        <p id={`${id}-note`} role={shownErr ? 'alert' : undefined} className={cn('text-xs break-words', shownErr ? 'text-(--rc-error)' : 'text-muted-foreground')}>
+          {shownErr || (
             <>
               会在 {here} 上建好目录{' '}
               <span className="font-mono break-all">

@@ -102,6 +102,17 @@ func TestCreateProject(t *testing.T) {
 			t.Errorf("%q: %d", bad, code)
 		}
 	}
+	// 绝对路径不能剥掉开头 / 后拼到 Root 下面建出嵌套空目录
+	absExisting := filepath.Join(r.s.cfg.Root, "old")
+	for _, abs := range []string{"/abs/path", "/abs/path/", absExisting} {
+		code, v := r.create(abs)
+		if code != 400 || !strings.Contains(v["error"].(string), "不能以 / 开头") {
+			t.Errorf("绝对路径 %q: %d %v", abs, code, v)
+		}
+		if isDir(r.dir(strings.Trim(abs, "/"))) {
+			t.Errorf("绝对路径 %q 在 Root 下建出了嵌套目录", abs)
+		}
+	}
 	if isDir(filepath.Join(filepath.Dir(r.s.cfg.Root), "out")) {
 		t.Error("建到根目录外面去了")
 	}

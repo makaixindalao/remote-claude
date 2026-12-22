@@ -77,6 +77,15 @@ func TestProjectGit(t *testing.T) {
 			t.Errorf("%s: %d", body, code)
 		}
 	}
+	for _, body := range []string{`{"url":"https://h/a.git","name":"/abs/path"}`, `{"url":"https://h/a.git","name":"/"}`} {
+		code, v := post("/api/projects/clone", body)
+		if code != http.StatusBadRequest || !strings.Contains(v["error"].(string), "不能以 / 开头") {
+			t.Errorf("%s: %d %v", body, code, v)
+		}
+	}
+	if isDir(filepath.Join(root, "abs")) {
+		t.Error("绝对路径在 Root 下建出了嵌套目录")
+	}
 
 	// 远端：一个裸仓库，带一个提交
 	work := t.TempDir()

@@ -37,9 +37,13 @@ func internalDir(name string) bool {
 	return first == projectTrashDir || first == workflowTreesDir
 }
 
-// cleanProjectName 校验页面上填的项目名（相对 Root，可以用 / 分层）
+// cleanProjectName 校验页面上填的项目名（相对 Root，可以用 / 分层，不收绝对路径）
 func cleanProjectName(raw string) (string, error) {
-	name := strings.Trim(strings.TrimSpace(raw), "/")
+	trimmed := strings.TrimSpace(raw)
+	if strings.HasPrefix(trimmed, "/") {
+		return "", errors.New("项目名不能以 / 开头，请填相对项目根目录的路径: " + trimmed)
+	}
+	name := strings.TrimRight(trimmed, "/")
 	if name == "" {
 		return "", errors.New("要填项目名")
 	}
