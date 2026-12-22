@@ -3404,7 +3404,8 @@ func runClaudeHeadlessJSON(ctx context.Context, bin string, opts HeadlessReviewO
 func agyHeadlessDeniedContinuePrompt() string {
 	return "[系统提示] 刚才的命令被无头权限检查自动拒绝了（当前为只读无头审查，无法弹窗申请权限），该命令没有执行。" +
 		"不要重试刚才的命令，也不要执行 node / npm / go / python 等白名单外的命令（包括 --version / -v 版本探测）。" +
-		"请改用内置只读文件工具（如 read_file / grep_search / find_by_name）结合已提供的 diff 与前置测试日志继续完成审查，" +
+		"请改用内置只读文件工具（如 read_file / grep_search / find_by_name）结合已提供的 diff 与前置测试日志继续完成审查；" +
+		"确需 shell 时每次只执行一条简单命令（不要用 &&、||、;、管道、循环、子 shell、重定向或多行脚本拼接，git 后也不要加 --no-optional-locks 等全局参数），" +
 		"并严格按照提供的 JSON Schema 返回最终 JSON 结论。"
 }
 

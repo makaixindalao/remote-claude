@@ -4178,150 +4178,184 @@ func (h *workflowHub) runReviewAndConverge(ctx context.Context, task *WorkflowTa
 	}
 	h.broadcastTask(t)
 
-	// 并行拉起 K 个独立无头只读审查员（受并发槽位池节流）
-	var wg sync.WaitGroup
+	// 并行拉起 K 个独立无头只读审查员（受并发槽位池节流）；rerun=true 表示审查员异常后的自动重跑
 	results := make([]*WorkflowReview, len(enabled))
-	for i, slot := range enabled {
-		wg.Add(1)
-		go func(idx int, sl ReviewerSlot, baseRev *WorkflowReview) {
-			defer wg.Done()
-			rv := *baseRev
-			defer func() {
-				if r := recover(); r != nil {
-					log.Printf("workflow reviewer panic recovered [task=%s unit=%s slot=%s]: %v", task.ID, unitID, sl.ID, r)
-					rv.Status = "error"
-					rv.Error = fmt.Sprintf("审查执行器内部异常已恢复: %v", r)
-					rv.FinishedAt = time.Now().UnixMilli()
-					results[idx] = &rv
-					h.updateSingleReview(task.ID, unitID, gen, codingRoundNum, &rv)
-				}
-			}()
-			if err := h.slots.acquire(ctx, task.RoleConfig.MaxConcurrentAgents); err != nil {
+	runSlot := func(idx int, sl ReviewerSlot, baseRev *WorkflowReview, rerun bool) {
+		rv := *baseRev
+		defer func() {
+			if r := recover(); r != nil {
+				log.Printf("workflow reviewer panic recovered [task=%s unit=%s slot=%s]: %v", task.ID, unitID, sl.ID, r)
 				rv.Status = "error"
-				rv.Error = err.Error()
+				rv.Error = fmt.Sprintf("审查执行器内部异常已恢复: %v", r)
+				rv.FinishedAt = time.Now().UnixMilli()
 				results[idx] = &rv
-				return
+				h.updateSingleReview(task.ID, unitID, gen, codingRoundNum, &rv)
 			}
-			defer h.slots.release()
-
-			rv.Status = "running"
-			rv.StartedAt = time.Now().UnixMilli()
-			h.updateSingleReview(task.ID, unitID, gen, codingRoundNum, &rv)
-
-			var out HeadlessReviewOutput
-			var runErr error
-			for revTry := 1; revTry <= 2; revTry++ {
-				out, runErr = h.factory.RunHeadlessJSON(ctx, HeadlessReviewOpts{
-					WorkDir:       snapDir,
-					Endpoint:      sl.Role,
-					Prompt:        prompt,
-					Schema:        wfReviewSchemaJSON,
-					Timeout:       15 * time.Minute,
-					AgyExtraAllow: h.effectiveAgyExtraAllow(task.ID, task),
-				})
-				if runErr == nil || ctx.Err() != nil {
-					break
-				}
-				if _, okRetry := workflowTransientRetryable(sl.Role.Agent, runErr.Error()); !okRetry || revTry >= 2 {
-					break
-				}
-				if serr := workflowSleepCtx(ctx, h.retryBackoff(revTry)); serr != nil {
-					runErr = serr
-					break
-				}
-			}
-			rv.FinishedAt = time.Now().UnixMilli()
-			if out.RawLog != "" {
-				if art, aerr := h.store.writeArtifact(task.ID, "review_raw", fmt.Sprintf("%s-a%d-r%d-%s.log", u.ID, u.Attempt, reviewRoundNum, sl.ID), unitID, codingRoundNum, "text/plain; charset=utf-8", []byte(out.RawLog)); aerr == nil && art != nil {
-					rv.LogArtifactID = art.ID
-					_, _ = h.store.update(task.ID, 0, func(t *WorkflowTask) error {
-						t.Artifacts = append(t.Artifacts, art)
-						return nil
-					})
-				}
-			}
-			if runErr != nil {
-				rv.Status = "error"
-				rv.Error = runErr.Error()
-			} else {
-				reqOpenSet := map[string]bool{}
-				for _, reqID := range requiredOpenIDs {
-					reqOpenSet[reqID] = true
-				}
-				var parsed ReviewResultDoc
-				if err := json.Unmarshal(out.StructuredOutput, &parsed); err != nil {
-					rv.Status = "error"
-					rv.Error = "审查 JSON 格式不合法: " + err.Error()
-				} else if verr := validateReviewResultDocWithOpen(&parsed, reqOpenSet); verr != nil {
-					rv.Status = "error"
-					rv.Error = "审查结果校验失败: " + verr.Error()
-				} else {
-					// R>=2 复核覆盖率校验：每方审查员必须逐项评估上轮所有未关闭 P0/P1，禁止漏报混过
-					var missing []string
-					if len(requiredOpenIDs) > 0 {
-						seenRes := map[string]bool{}
-						for _, r := range parsed.IssueResolutions {
-							if r.Status == "fixed" || r.Status == "not_fixed" {
-								seenRes[r.IssueID] = true
-							}
-						}
-						for _, reqID := range requiredOpenIDs {
-							if !seenRes[reqID] {
-								missing = append(missing, reqID)
-							}
-						}
-					}
-					if len(missing) > 0 {
-						rv.Status = "error"
-						rv.Error = "第 2+ 轮复审漏报待核验问题: " + strings.Join(missing, ", ")
-					} else {
-						rv.Status = "done"
-						rv.Verdict = parsed.Verdict
-						rv.ScopeNote = parsed.ScopeNote
-						rv.RedesignPlan = parsed.RedesignPlan
-						rv.IssueResolutions = parsed.IssueResolutions
-						for j, iss := range parsed.Issues {
-							rv.Issues = append(rv.Issues, WorkflowIssue{
-								ID:       fmt.Sprintf("%s-r%d-%d", sl.ID, reviewRoundNum, j+1),
-								Severity: strings.ToUpper(strings.TrimSpace(iss.Severity)),
-								File:     iss.File,
-								Line:     iss.Line,
-								Title:    iss.Title,
-								Evidence: iss.Evidence,
-								FixHint:  iss.FixHint,
-								Sources:  []string{sl.Name},
-							})
-						}
-					}
-				}
-			}
+		}()
+		if err := h.slots.acquire(ctx, task.RoleConfig.MaxConcurrentAgents); err != nil {
+			rv.Status = "error"
+			rv.Error = err.Error()
 			results[idx] = &rv
-			h.updateSingleReview(task.ID, unitID, gen, codingRoundNum, &rv)
-		}(i, slot, initRevs[i])
+			return
+		}
+		defer h.slots.release()
+
+		rv.Status = "running"
+		rv.StartedAt = time.Now().UnixMilli()
+		h.updateSingleReview(task.ID, unitID, gen, codingRoundNum, &rv)
+
+		var out HeadlessReviewOutput
+		var runErr error
+		for revTry := 1; revTry <= 2; revTry++ {
+			out, runErr = h.factory.RunHeadlessJSON(ctx, HeadlessReviewOpts{
+				WorkDir:       snapDir,
+				Endpoint:      sl.Role,
+				Prompt:        prompt,
+				Schema:        wfReviewSchemaJSON,
+				Timeout:       15 * time.Minute,
+				AgyExtraAllow: h.effectiveAgyExtraAllow(task.ID, task),
+			})
+			if runErr == nil || ctx.Err() != nil {
+				break
+			}
+			if _, okRetry := workflowTransientRetryable(sl.Role.Agent, runErr.Error()); !okRetry || revTry >= 2 {
+				break
+			}
+			if serr := workflowSleepCtx(ctx, h.retryBackoff(revTry)); serr != nil {
+				runErr = serr
+				break
+			}
+		}
+		rv.FinishedAt = time.Now().UnixMilli()
+		if out.RawLog != "" {
+			logName := fmt.Sprintf("%s-a%d-r%d-%s.log", u.ID, u.Attempt, reviewRoundNum, sl.ID)
+			if rerun {
+				logName = fmt.Sprintf("%s-a%d-r%d-%s-rerun.log", u.ID, u.Attempt, reviewRoundNum, sl.ID)
+			}
+			if art, aerr := h.store.writeArtifact(task.ID, "review_raw", logName, unitID, codingRoundNum, "text/plain; charset=utf-8", []byte(out.RawLog)); aerr == nil && art != nil {
+				rv.LogArtifactID = art.ID
+				_, _ = h.store.update(task.ID, 0, func(t *WorkflowTask) error {
+					t.Artifacts = append(t.Artifacts, art)
+					return nil
+				})
+			}
+		}
+		if runErr != nil {
+			rv.Status = "error"
+			rv.Error = runErr.Error()
+			if rerun {
+				rv.Error = "自动重跑 1 次仍失败: " + rv.Error
+			}
+		} else {
+			reqOpenSet := map[string]bool{}
+			for _, reqID := range requiredOpenIDs {
+				reqOpenSet[reqID] = true
+			}
+			var parsed ReviewResultDoc
+			if err := json.Unmarshal(out.StructuredOutput, &parsed); err != nil {
+				rv.Status = "error"
+				rv.Error = "审查 JSON 格式不合法: " + err.Error()
+			} else if verr := validateReviewResultDocWithOpen(&parsed, reqOpenSet); verr != nil {
+				rv.Status = "error"
+				rv.Error = "审查结果校验失败: " + verr.Error()
+			} else {
+				// R>=2 复核覆盖率校验：每方审查员必须逐项评估上轮所有未关闭 P0/P1，禁止漏报混过
+				var missing []string
+				if len(requiredOpenIDs) > 0 {
+					seenRes := map[string]bool{}
+					for _, r := range parsed.IssueResolutions {
+						if r.Status == "fixed" || r.Status == "not_fixed" {
+							seenRes[r.IssueID] = true
+						}
+					}
+					for _, reqID := range requiredOpenIDs {
+						if !seenRes[reqID] {
+							missing = append(missing, reqID)
+						}
+					}
+				}
+				if len(missing) > 0 {
+					rv.Status = "error"
+					rv.Error = "第 2+ 轮复审漏报待核验问题: " + strings.Join(missing, ", ")
+				} else {
+					rv.Status = "done"
+					rv.Verdict = parsed.Verdict
+					rv.ScopeNote = parsed.ScopeNote
+					rv.RedesignPlan = parsed.RedesignPlan
+					rv.IssueResolutions = parsed.IssueResolutions
+					for j, iss := range parsed.Issues {
+						rv.Issues = append(rv.Issues, WorkflowIssue{
+							ID:       fmt.Sprintf("%s-r%d-%d", sl.ID, reviewRoundNum, j+1),
+							Severity: strings.ToUpper(strings.TrimSpace(iss.Severity)),
+							File:     iss.File,
+							Line:     iss.Line,
+							Title:    iss.Title,
+							Evidence: iss.Evidence,
+							FixHint:  iss.FixHint,
+							Sources:  []string{sl.Name},
+						})
+					}
+				}
+			}
+		}
+		results[idx] = &rv
+		h.updateSingleReview(task.ID, unitID, gen, codingRoundNum, &rv)
 	}
-	wg.Wait()
+	runSlots := func(idxs []int, rerun bool) {
+		var wg sync.WaitGroup
+		for _, i := range idxs {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				runSlot(idx, enabled[idx], initRevs[idx], rerun)
+			}(i)
+		}
+		wg.Wait()
+	}
+	allIdx := make([]int, len(enabled))
+	for i := range allIdx {
+		allIdx[i] = i
+	}
+	runSlots(allIdx, false)
 	if ctx.Err() != nil {
 		return "cancelled", "", "", "", ""
 	}
 
 	// ---------- Phase C2: 确定性汇聚与收敛裁决 ----------
-	// 1. 完整性校验：任意审查员失败/超时/结构非法/漏报复核 → runner_error，绝不误判通过也不打回程序员
+	// 1. 完整性校验：审查员失败/超时/结构非法/漏报复核时绝不误判通过。
+	//    已完成的审查员已明确发现阻断项 → 这一轮怎么都过不了，直接按已有意见转修复，失败的审查员下一轮照常重审；
+	//    已完成的都没发现阻断项 → 缺了失败那位就没法判通过，先只重跑失败的审查员一次，仍失败才转 runner_error。
+	for i := range results {
+		if results[i] == nil {
+			rv := *initRevs[i]
+			rv.Status = "error"
+			rv.Error = "审查员未返回结果"
+			results[i] = &rv
+		}
+	}
+	if failedIdx := failedReviewIdx(results); len(failedIdx) > 0 && completedReviewBlockers(results, u.OpenIssues) == 0 {
+		log.Printf("workflow 单元 %s 第 %d 轮审查有 %d 位审查员异常且其余未发现阻断项，自动重跑异常审查员一次", unitID, reviewRoundNum, len(failedIdx))
+		runSlots(failedIdx, true)
+		if ctx.Err() != nil {
+			return "cancelled", "", "", "", ""
+		}
+	}
 	var failedSlots []string
 	var redesignRevs []*WorkflowReview
 	for _, rv := range results {
-		if rv == nil || rv.Status != "done" {
-			name := "unknown"
-			if rv != nil {
-				name = fmt.Sprintf("%s(%s)", rv.SlotName, oneLine(rv.Error, 80))
-			}
-			failedSlots = append(failedSlots, name)
+		if rv.Status != "done" {
+			failedSlots = append(failedSlots, fmt.Sprintf("%s(%s)", rv.SlotName, oneLine(rv.Error, 80)))
 			continue
 		}
 		if rv.Verdict == "rollback_and_redesign" {
 			redesignRevs = append(redesignRevs, rv)
 		}
 	}
-	if len(failedSlots) > 0 {
+	partialReviewNote := ""
+	if len(failedSlots) > 0 && completedReviewBlockers(results, u.OpenIssues) > 0 {
+		log.Printf("workflow 单元 %s 第 %d 轮审查有审查员异常，但已完成审查员已发现阻断项，按已有意见继续修复: %s", unitID, reviewRoundNum, strings.Join(failedSlots, "; "))
+		partialReviewNote = formatPartialReviewNote(failedSlots)
+	} else if len(failedSlots) > 0 {
 		partialNote := ""
 		if taskNow, ok := h.store.get(task.ID); ok {
 			if uNow := taskNow.findUnit(unitID); uNow != nil && uNow.Generation == gen {
@@ -4350,10 +4384,14 @@ func (h *workflowHub) runReviewAndConverge(ctx context.Context, task *WorkflowTa
 	}
 	mergedIssues, p0, p1, p2 := aggregateRoundIssues(uNow.OpenIssues, results, reviewRoundNum)
 
-	summaryMD := formatReviewSummaryMarkdown(uNow, reviewRoundNum, results, mergedIssues, p0, p1, p2)
+	summaryMD := formatReviewSummaryMarkdown(uNow, reviewRoundNum, results, mergedIssues, p0, p1, p2) + partialReviewNote
 	sumArt, _ := h.store.writeArtifact(task.ID, "review_summary", fmt.Sprintf("%s-a%d-r%d-summary.md", uNow.ID, uNow.Attempt, reviewRoundNum), unitID, codingRoundNum, "text/markdown; charset=utf-8", []byte(summaryMD))
 
 	approveAndPersist := func() (string, string, string, string, string) {
+		if len(failedSlots) > 0 {
+			// 兜底：有审查员没给出结论时绝不判通过
+			return "block", "", "", wfUnitRunnerError, "部分审查员执行异常（未判通过，点击「重试」将直接对原候选提交重跑审查）: " + strings.Join(failedSlots, "; ")
+		}
 		t, err := h.store.update(task.ID, 0, func(t *WorkflowTask) error {
 			cu := t.findUnit(unitID)
 			if cu == nil || cu.Generation != gen {
@@ -5094,6 +5132,10 @@ func formatReviewSummaryMarkdown(u *WorkflowUnit, round int, reviews []*Workflow
 	fmt.Fprintf(&b, "- 阻断统计：**%d P0 / %d P1**（P2 共 %d 项，第 2 轮起自动冻结不阻断）\n\n", p0, p1, p2)
 	b.WriteString("## 各审查员结论\n")
 	for _, rv := range reviews {
+		if rv.Status != "" && rv.Status != "done" {
+			fmt.Fprintf(&b, "- **%s** (`%s`): `异常(%s)` — %s\n", rv.SlotName, rv.Agent, rv.Status, oneLine(rv.Error, 160))
+			continue
+		}
 		fmt.Fprintf(&b, "- **%s** (`%s`): `%s` — %s\n", rv.SlotName, rv.Agent, rv.Verdict, oneLine(rv.ScopeNote, 160))
 	}
 	b.WriteString("\n## 需修复的阻断项（P0 / P1）\n")
@@ -5112,6 +5154,57 @@ func formatReviewSummaryMarkdown(u *WorkflowUnit, round int, reviews []*Workflow
 	}
 	if openCount == 0 {
 		b.WriteString("（无阻断项，已通过本轮审查）\n")
+	}
+	return b.String()
+}
+
+// failedReviewIdx 返回本轮未给出有效结论的审查员下标。
+func failedReviewIdx(reviews []*WorkflowReview) []int {
+	var out []int
+	for i, rv := range reviews {
+		if rv == nil || rv.Status != "done" {
+			out = append(out, i)
+		}
+	}
+	return out
+}
+
+// completedReviewBlockers 统计已完成审查员本轮明确给出的阻断信号：新报的 P0/P1，
+// 以及把上一轮仍未关闭的 P0/P1 判为 not_fixed 的复核结论。大于 0 说明这一轮无论缺席的审查员怎么判都不可能通过。
+func completedReviewBlockers(reviews []*WorkflowReview, open []WorkflowIssue) int {
+	openBlocking := map[string]bool{}
+	for _, iss := range open {
+		if iss.Status == "open" && (iss.Severity == "P0" || iss.Severity == "P1") {
+			openBlocking[iss.ID] = true
+		}
+	}
+	n := 0
+	for _, rv := range reviews {
+		if rv == nil || rv.Status != "done" {
+			continue
+		}
+		for _, iss := range rv.Issues {
+			if sev := strings.ToUpper(strings.TrimSpace(iss.Severity)); sev == "P0" || sev == "P1" {
+				n++
+			}
+		}
+		for _, res := range rv.IssueResolutions {
+			if res.Status == "not_fixed" && openBlocking[res.IssueID] {
+				n++
+			}
+		}
+	}
+	return n
+}
+
+// formatPartialReviewNote 本轮有审查员异常但仍按已完成审查员的意见转修复时，附在审查汇总末尾的说明。
+func formatPartialReviewNote(failedSlots []string) string {
+	var b strings.Builder
+	b.WriteString("\n## 本轮未完成的审查员\n")
+	b.WriteString("以下审查员本轮执行异常、没有给出结论。其余审查员已发现阻断问题，本轮按上面的意见先修复；")
+	b.WriteString("异常的审查员会在下一轮照常重新审查，它此前提出且仍未关闭的问题保持未关闭。\n")
+	for _, s := range failedSlots {
+		fmt.Fprintf(&b, "- %s\n", s)
 	}
 	return b.String()
 }

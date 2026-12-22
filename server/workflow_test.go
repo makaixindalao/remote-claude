@@ -3099,13 +3099,17 @@ func TestWorkflowPromptsArchNotTruncatedAndUTF8Safe(t *testing.T) {
 	}
 }
 
-func TestWorkflowPartialReviewerErrorPreservesFeedbackOnTakeoverRelease(t *testing.T) {
+// 一位审查员异常、其余审查员已发现 P0：本轮怎么都不可能通过，直接按已有意见转修复，不再卡在 runner_error 等人点重试；
+// 异常的审查员不自动重跑（省掉一次 15 分钟超时），下一轮照常重审。
+func TestWorkflowPartialReviewerErrorWithBlockersProceedsToFix(t *testing.T) {
 	rcRoot, _ := initTempWorkflowRepo(t)
 	ctx := context.Background()
 
 	var devRound atomic.Int32
 	var devRound2Prompt atomic.Value
+	var agyCalls atomic.Int32
 	var agyShouldFail atomic.Bool
+	var sawRunnerError atomic.Bool
 	agyShouldFail.Store(true)
 
 	factory := &mockRunnerFactory{
@@ -3124,6 +3128,7 @@ func TestWorkflowPartialReviewerErrorPreservesFeedbackOnTakeoverRelease(t *testi
 						n := devRound.Add(1)
 						if n == 2 {
 							devRound2Prompt.Store(text)
+							agyShouldFail.Store(false)
 						}
 						if err := os.WriteFile(filepath.Join(opts.WorkDir, "store.ts"), []byte(fmt.Sprintf("export const v = %d\n", n)), 0o644); err != nil {
 							return StreamTurnResult{IsError: true, Error: err.Error()}, err
@@ -3139,10 +3144,13 @@ func TestWorkflowPartialReviewerErrorPreservesFeedbackOnTakeoverRelease(t *testi
 			if opts.Schema == wfPMReviewSchemaJSON || strings.Contains(opts.Prompt, "终验合入") {
 				return mockApproveHeadlessJSON(opts), nil
 			}
-			// 第 1 轮审查：AGY 异常，Codex 报出 P0（未导出 BoardPersist）
+			if opts.Endpoint.Agent == agentAgy {
+				agyCalls.Add(1)
+			}
+			// 第 1 轮审查：AGY 超时，Codex / Claude 报出 P0（未导出 BoardPersist）
 			if agyShouldFail.Load() {
 				if opts.Endpoint.Agent == agentAgy {
-					return HeadlessReviewOutput{}, errors.New("agy 审查中途有命令被自动拒绝")
+					return HeadlessReviewOutput{}, errors.New("agy 审查超时：15 分钟内未完成已终止 (signal: killed)")
 				}
 				return HeadlessReviewOutput{StructuredOutput: json.RawMessage(`{
 					"verdict":"request_changes",
@@ -3152,7 +3160,7 @@ func TestWorkflowPartialReviewerErrorPreservesFeedbackOnTakeoverRelease(t *testi
 					"issues":[{"severity":"P0","file":"store.ts","line":1,"title":"缺少 BoardPersist 导出","evidence":"架构 C5 要求导出 BoardPersist","fix_hint":"导出 BoardPersist 并使用 v: 1"}]
 				}`)}, nil
 			}
-			return HeadlessReviewOutput{StructuredOutput: json.RawMessage(`{"verdict":"approve","scope_note":"已修复","redesign_plan":"","issue_resolutions":[],"issues":[]}`)}, nil
+			return HeadlessReviewOutput{StructuredOutput: json.RawMessage(`{"verdict":"approve","scope_note":"已修复","redesign_plan":"","issue_resolutions":[{"issueId":"ISS-001","status":"fixed","note":"ok"}],"issues":[]}`)}, nil
 		},
 	}
 
@@ -3176,35 +3184,26 @@ func TestWorkflowPartialReviewerErrorPreservesFeedbackOnTakeoverRelease(t *testi
 		t.Fatal(err)
 	}
 
-	// 1. 等待 u1 因 AGY 异常进入 runner_error，验证 PendingFeedback 已保留 Codex 的 P0，且未污染 ReviewRound/OpenIssues
-	waitUntil(t, 8*time.Second, func() bool {
-		c, _ := s.workflows.store.get(task.ID)
-		u := c.findUnit("u1")
-		return u != nil && u.Status == wfUnitRunnerError
-	})
-	cur, _ = s.workflows.store.get(task.ID)
-	u1 := cur.findUnit("u1")
-	if u1.ReviewRound != 0 || len(u1.OpenIssues) != 0 {
-		t.Fatalf("incomplete review must not advance ReviewRound/OpenIssues: round=%d open=%d", u1.ReviewRound, len(u1.OpenIssues))
-	}
-	if !strings.Contains(u1.PendingFeedback, "缺少 BoardPersist 导出") {
-		t.Fatalf("expected PendingFeedback to preserve completed reviewer P0, got %q", u1.PendingFeedback)
-	}
-
-	// 2. 模拟人工接管 → 交回自动：新一轮编码必须收到上一轮已完成审查员的 P0 修复清单
-	if _, _, err := s.workflows.unitAction(ctx, task.ID, "u1", UnitActionReq{Action: "takeover"}); err != nil {
-		t.Fatal(err)
-	}
-	agyShouldFail.Store(false)
-	if _, _, err := s.workflows.unitAction(ctx, task.ID, "u1", UnitActionReq{Action: "release_takeover"}); err != nil {
-		t.Fatal(err)
-	}
 	waitUntil(t, 10*time.Second, func() bool {
 		c, _ := s.workflows.store.get(task.ID)
+		if u := c.findUnit("u1"); u != nil && u.Status == wfUnitRunnerError {
+			sawRunnerError.Store(true)
+		}
 		return c.Status == wfTaskAwaitingMerge
 	})
+	if sawRunnerError.Load() {
+		t.Fatal("reviewer failure with blockers from the others must go straight to fixing, not runner_error")
+	}
+	if n := agyCalls.Load(); n != 2 {
+		t.Fatalf("failed reviewer must not be re-run when others already found blockers: agy calls=%d want 2 (round 1 + round 2)", n)
+	}
 	p2, _ := devRound2Prompt.Load().(string)
-	if !strings.Contains(p2, "缺少 BoardPersist 导出") {
-		t.Fatalf("expected round 2 developer prompt to contain preserved P0 feedback, got:\n%s", p2)
+	if !strings.Contains(p2, "缺少 BoardPersist 导出") || !strings.Contains(p2, "本轮未完成的审查员") {
+		t.Fatalf("round 2 developer prompt must carry the completed reviewers' P0 and the partial-review note, got:\n%s", p2)
+	}
+	cur, _ = s.workflows.store.get(task.ID)
+	u1 := cur.findUnit("u1")
+	if len(u1.Rounds) < 1 || u1.Rounds[0].Verdict != "request_changes" {
+		t.Fatalf("round 1 must be recorded as request_changes: %+v", u1.Rounds)
 	}
 }
