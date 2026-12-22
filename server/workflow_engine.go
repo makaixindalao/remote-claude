@@ -69,6 +69,7 @@ type workflowHub struct {
 
 	// L1/L2 可注入时间参数（零值走生产默认，单测可缩短到毫秒级加速）
 	turnTimeoutDur           time.Duration
+	turnHardCapDur           time.Duration
 	clockTickDur             time.Duration
 	watchdogTickDur          time.Duration
 	guardianDebounceDur      time.Duration
@@ -1987,12 +1988,12 @@ func (h *workflowHub) sendTurnManagedWithPromptFn(ctx context.Context, task *Wor
 		}
 		h.setChannelActivityIfActive(task.ID, channel, "正在思考与分析…")
 		h.beginChannelLive(task.ID, channel, role, unitID)
-		turnCtx, cancel, timedOut := h.withActiveTurnTimeout(ctx, task.ID, channel, h.turnTimeout())
+		turnCtx, cancel, timedOut := h.withActiveTurnTimeout(ctx, task.ID, channel, h.turnTimeout(), h.turnHardCap())
 		defer cancel()
 		defer h.endChannelLive(task.ID, channel)
 		res, err := sess.SendTurn(turnCtx, prompt)
 		if timedOut.Load() && ctx.Err() == nil {
-			err = fmt.Errorf("本轮执行超时（活跃时间超过 %s 未完成）", formatCompactDuration(h.turnTimeout()))
+			err = fmt.Errorf("本轮执行超时（%s）", timedOut.Reason())
 			res.IsError = true
 			res.Error = err.Error()
 		}

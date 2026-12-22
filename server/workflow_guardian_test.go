@@ -174,7 +174,7 @@ func TestWorkflowL1PermissionAwareTimeout(t *testing.T) {
 	h.perms["p1"] = wfPermEntry{taskID: taskID, channel: ch}
 	h.mu.Unlock()
 
-	tCtx, cancel, timedOut := h.withActiveTurnTimeout(context.Background(), taskID, ch, 80*time.Millisecond)
+	tCtx, cancel, timedOut := h.withActiveTurnTimeout(context.Background(), taskID, ch, 80*time.Millisecond, 0)
 	time.Sleep(180 * time.Millisecond)
 	if timedOut.Load() || tCtx.Err() != nil {
 		cancel()

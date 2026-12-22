@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -28,7 +29,8 @@ import (
 //     4. 绝不替人批权限、绝不 force_approve、绝不合入主线、绝不增加修复预算、绝不干预手动暂停/终验 hold/人工接管。
 
 const (
-	wfDefaultTurnTimeout      = 30 * time.Minute
+	wfDefaultTurnTimeout      = 30 * time.Minute // 单轮静默上限：连续这么久没有任何输出/工具/活动事件才判超时
+	wfDefaultTurnHardCap      = 3 * time.Hour    // 单轮活跃时长硬上限：持续有事件但迟迟不结束的失控 turn 兜底
 	wfDefaultWatchdogTick     = 15 * time.Second
 	wfDefaultGuardianDebounce = 3 * time.Second
 	wfDefaultGuardianTimeout  = 5 * time.Minute
@@ -176,6 +178,13 @@ func (h *workflowHub) turnTimeout() time.Duration {
 		return h.turnTimeoutDur
 	}
 	return wfDefaultTurnTimeout
+}
+
+func (h *workflowHub) turnHardCap() time.Duration {
+	if h.turnHardCapDur > 0 {
+		return h.turnHardCapDur
+	}
+	return wfDefaultTurnHardCap
 }
 
 func (h *workflowHub) clockTick() time.Duration {
@@ -369,26 +378,59 @@ func hasConsecutiveToolLoop(tools []string, threshold int) bool {
 	return hasConsecutiveToolLoopRecords(recs, threshold)
 }
 
-// withActiveTurnTimeout 创建“权限等待期间暂停计时”的单轮超时上下文：
-// 避免用户超过 30 分钟未审批权限弹窗时，把仍在正常等待授权的 CLI 进程直接误杀。
-func (h *workflowHub) withActiveTurnTimeout(parent context.Context, taskID, channel string, limit time.Duration) (context.Context, context.CancelFunc, *atomic.Bool) {
+// wfTurnTimeout 单轮超时状态：Load 判断是否已因超时取消，Reason 给出可读原因。
+type wfTurnTimeout struct {
+	fired  atomic.Bool
+	mu     sync.Mutex
+	reason string
+}
+
+func (t *wfTurnTimeout) Load() bool { return t.fired.Load() }
+
+func (t *wfTurnTimeout) Reason() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.reason
+}
+
+func (t *wfTurnTimeout) fire(reason string) {
+	t.mu.Lock()
+	t.reason = reason
+	t.mu.Unlock()
+	t.fired.Store(true)
+}
+
+// withActiveTurnTimeout 创建“权限等待期间暂停计时”的单轮超时上下文，两道闸：
+//   - idleLimit：频道连续 idleLimit 没有任何输出、工具或活动事件才判超时。跑长测试、分批等后台任务的
+//     正常 turn 只要还在陆续产出事件就不会被误杀（此前按累计活跃 30 分钟一刀切，十几轮 -race 测试必超时）；
+//   - hardCap：累计活跃时长（不含等权限）超过 hardCap 无论是否有事件都终止，兜住持续输出却永不结束的失控 turn。
+//
+// 等待人工批权限期间两道闸都暂停计时，避免用户迟迟未审批弹窗时把正常等待授权的 CLI 进程直接误杀。
+func (h *workflowHub) withActiveTurnTimeout(parent context.Context, taskID, channel string, idleLimit, hardCap time.Duration) (context.Context, context.CancelFunc, *wfTurnTimeout) {
 	ctx, cancel := context.WithCancel(parent)
-	timedOut := &atomic.Bool{}
-	if limit <= 0 {
-		return ctx, cancel, timedOut
+	state := &wfTurnTimeout{}
+	if idleLimit <= 0 && hardCap <= 0 {
+		return ctx, cancel, state
+	}
+	minLimit := idleLimit
+	if minLimit <= 0 || (hardCap > 0 && hardCap < minLimit) {
+		minLimit = hardCap
 	}
 	tickDur := h.clockTick()
-	if tickDur > limit/2 && limit >= 10*time.Millisecond {
-		tickDur = limit / 4
+	if tickDur > minLimit/2 && minLimit >= 10*time.Millisecond {
+		tickDur = minLimit / 4
 		if tickDur < 5*time.Millisecond {
 			tickDur = 5 * time.Millisecond
 		}
 	}
+	key := taskID + ":" + channel
 	go func() {
 		ticker := time.NewTicker(tickDur)
 		defer ticker.Stop()
 		var activeElapsed time.Duration
 		lastTick := time.Now()
+		// idleBase：静默计时起点的下限（turn 开始或最近一次权限等待结束），与频道最近事件时间取较晚者
+		idleBase := lastTick
 		for {
 			select {
 			case <-ctx.Done():
@@ -398,20 +440,36 @@ func (h *workflowHub) withActiveTurnTimeout(parent context.Context, taskID, chan
 				lastTick = now
 				h.mu.Lock()
 				waitingPerm := h.pendingPermCountLocked(taskID, channel) > 0
+				var lastEvent time.Time
+				if lv := h.channelLive[key]; lv != nil {
+					lastEvent = lv.lastEventAt
+				}
 				h.mu.Unlock()
 				if waitingPerm {
+					idleBase = now
 					continue
 				}
 				activeElapsed += dt
-				if activeElapsed >= limit {
-					timedOut.Store(true)
+				if hardCap > 0 && activeElapsed >= hardCap {
+					state.fire(fmt.Sprintf("活跃时间超过 %s 上限仍未完成", formatCompactDuration(hardCap)))
 					cancel()
 					return
+				}
+				if idleLimit > 0 {
+					since := idleBase
+					if lastEvent.After(since) {
+						since = lastEvent
+					}
+					if silent := now.Sub(since); silent >= idleLimit {
+						state.fire(fmt.Sprintf("连续 %s 没有任何输出或工具事件", formatCompactDuration(idleLimit)))
+						cancel()
+						return
+					}
 				}
 			}
 		}
 	}()
-	return ctx, cancel, timedOut
+	return ctx, cancel, state
 }
 
 // ============================================================================
