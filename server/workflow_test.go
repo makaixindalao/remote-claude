@@ -685,6 +685,7 @@ func TestWorkflowRecoverOnStart_InterruptedRunsBecomeResumable(t *testing.T) {
 		Units: []*WorkflowUnit{
 			{ID: "u1", FeatureID: "f1", Seq: 1, Title: "U1", Status: wfUnitCoding, ActiveActor: wfRoleDeveloper, ActiveRunID: "run-dead"},
 			{ID: "u2", FeatureID: "f1", Seq: 2, Title: "U2", Status: wfUnitDone},
+			{ID: "u3", FeatureID: "f1", Seq: 3, Title: "U3", Status: wfUnitReviewing, ActiveActor: "reviewer", CandidateSHA: "abc123"},
 		},
 		Runs: []*WorkflowRun{
 			{ID: "run-dead", TaskID: "wf-recover-1", UnitID: "u1", Role: wfRoleDeveloper, State: wfRunRunning},
@@ -707,6 +708,13 @@ func TestWorkflowRecoverOnStart_InterruptedRunsBecomeResumable(t *testing.T) {
 	}
 	if got.Runs[0].State != wfRunInterrupted {
 		t.Fatalf("expected orphaned run marked interrupted, got %s", got.Runs[0].State)
+	}
+	if u1.FailedPhase != "" {
+		t.Fatalf("interrupted coding unit must not be marked as review failure, got %q", u1.FailedPhase)
+	}
+	// 审查中被打断：重试应直接重跑审查（retryReviewOnly 依赖 FailedPhase=reviewing）
+	if u3 := got.findUnit("u3"); u3 == nil || u3.Status != wfUnitWaitingHuman || u3.FailedPhase != "reviewing" {
+		t.Fatalf("expected interrupted reviewing unit to recover with FailedPhase=reviewing, got %+v", u3)
 	}
 }
 

@@ -1149,7 +1149,9 @@ function LeftInspectorPane({
                           : channel === 'pm'
                             ? '补充需求细节或回答产品经理的问题…（Enter 发送，Shift+Enter 换行）'
                             : channel === 'architect'
-                              ? '向架构师补充技术约束或提问…'
+                              ? task.status === 'paused' && task.pausedFromStatus === 'planning' && !task.integrationBranch
+                                ? '规划已暂停：发送消息将恢复架构规划，并把你的话作为补充指令…'
+                                : '向架构师补充技术约束或提问…'
                               : `向 ${selectedUnit?.id} 开发代理发送接管指令…`
                     }
                     className="max-h-36 min-h-10 resize-none overflow-y-auto text-sm"

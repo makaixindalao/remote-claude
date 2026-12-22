@@ -862,10 +862,15 @@ func (h *workflowHub) recoverOnStart() {
 		for _, u := range t.Units {
 			switch u.Status {
 			case wfUnitPreparing, wfUnitCoding, wfUnitTesting, wfUnitReviewing, wfUnitAggregating, wfUnitMerging:
+				u.WaitingReason = "rcweb 重启中断了上一个执行阶段，点击「重试」可安全续跑"
+				if u.Status == wfUnitReviewing && u.CandidateSHA != "" {
+					// 审查阶段被打断时候选提交已锁定：标记为审查失败，重试直接对原候选重跑审查，不让程序员白白重编码一轮
+					u.FailedPhase = "reviewing"
+					u.WaitingReason = "rcweb 重启中断了审查阶段，点击「重试」将直接对原候选提交重跑审查"
+				}
 				u.Status = wfUnitWaitingHuman
 				u.ActiveActor = "human"
 				u.ActiveRunID = ""
-				u.WaitingReason = "rcweb 重启中断了上一个执行阶段，点击「重试」可安全续跑"
 				changed = true
 			}
 		}
@@ -1851,6 +1856,24 @@ func (h *workflowHub) sendChannelMessage(taskID, channel, text string) (*Workflo
 }
 
 // sendChannelMessageWithMode 支持 mode: ""|"queue"（默认排队）、"interrupt"（打断当前轮并续接同一会话）、"replan"（让架构师按新要求重新产出 <wf-plan>）。
+// isPausedPlanning 任务是否在架构规划阶段被暂停（尚未建立集成分支）
+func isPausedPlanning(t *WorkflowTask) bool {
+	return t != nil && t.Status == wfTaskPaused && t.PausedFromStatus == wfTaskPlanning && strings.TrimSpace(t.IntegrationBranch) == ""
+}
+
+// hasArchitectSession 是否存在可 --resume 续接的架构师原生会话
+func hasArchitectSession(t *WorkflowTask) bool {
+	if t.ArchitectSessionID != "" {
+		return true
+	}
+	for i := len(t.Runs) - 1; i >= 0; i-- {
+		if t.Runs[i].Role == wfRoleArchitect && t.Runs[i].NativeSessionID != "" {
+			return true
+		}
+	}
+	return false
+}
+
 func (h *workflowHub) sendChannelMessageWithMode(taskID, channel, text, mode string) (*WorkflowTask, error) {
 	if h.isDeleting(taskID) {
 		return nil, errors.New("任务正在删除中，无法发送消息")
@@ -1986,9 +2009,13 @@ func (h *workflowHub) sendChannelMessageWithMode(taskID, channel, text, mode str
 		return nil, fmt.Errorf("当前阶段（%s）不可重新规划", peek.Status)
 	}
 
+	// 规划阶段被暂停（手动暂停 / rcweb 重启中断）后直接给架构师发消息：视为「恢复规划 + 补充指令」。
+	// 否则消息只走普通对话，架构师即使给出完整 <wf-plan> 也不会被解析采用，任务会一直停在暂停。
+	resumePlan := channel == "architect" && (mode == "" || mode == "queue") && isPausedPlanning(peek)
+
 	// 全局锁序：taskOp -> steerMu -> store.mu -> h.mu
-	// 所有架构师 interrupt / replan 均在产生取消副作用前认领任务级互斥锁，与 approvePlan / pause / resume / cancel / archive 严格互斥
-	needPlanOp := channel == "architect" && (mode == "replan" || mode == "interrupt")
+	// 所有架构师 interrupt / replan / 恢复规划均在产生取消副作用前认领任务级互斥锁，与 approvePlan / pause / resume / cancel / archive 严格互斥
+	needPlanOp := channel == "architect" && (mode == "replan" || mode == "interrupt" || resumePlan)
 	if needPlanOp {
 		if err := h.beginTaskOp(taskID, "replan"); err != nil {
 			return nil, err
@@ -2022,8 +2049,12 @@ func (h *workflowHub) sendChannelMessageWithMode(taskID, channel, text, mode str
 	if mode == "replan" && !canReplanTask(task) {
 		return nil, fmt.Errorf("当前阶段（%s）不可重新规划", task.Status)
 	}
+	if resumePlan && !isPausedPlanning(task) {
+		// 认领锁期间已被「恢复」等操作推进，按普通排队消息处理
+		resumePlan = false
+	}
 
-	if mode == "interrupt" || mode == "replan" {
+	if mode == "interrupt" || mode == "replan" || resumePlan {
 		if err := h.interruptChannelTurn(taskID, channel); err != nil {
 			return nil, err
 		}
@@ -2040,7 +2071,7 @@ func (h *workflowHub) sendChannelMessageWithMode(taskID, channel, text, mode str
 		}
 	}
 
-	shouldPlan := channel == "architect" && (mode == "replan" || (mode == "interrupt" && task.Status == wfTaskPlanning))
+	shouldPlan := channel == "architect" && (mode == "replan" || (mode == "interrupt" && task.Status == wfTaskPlanning) || resumePlan)
 	if shouldPlan && !needPlanOp {
 		return nil, errors.New("任务已进入架构规划，请重试发送")
 	}
@@ -2063,6 +2094,10 @@ func (h *workflowHub) sendChannelMessageWithMode(taskID, channel, text, mode str
 			if mode == "replan" {
 				if !canReplanTask(t) {
 					return fmt.Errorf("当前阶段（%s）不可重新规划", t.Status)
+				}
+			} else if resumePlan {
+				if !isPausedPlanning(t) {
+					return fmt.Errorf("当前阶段（%s）不可恢复规划", t.Status)
 				}
 			} else {
 				if t.Status != wfTaskPlanning || strings.TrimSpace(t.IntegrationBranch) != "" {
@@ -2112,13 +2147,20 @@ func (h *workflowHub) sendChannelMessageWithMode(taskID, channel, text, mode str
 			if mode == "replan" {
 				label = "正在按反馈重新规划…"
 			}
+			steering := text
+			if resumePlan {
+				label = "正在恢复规划…"
+				if hasArchitectSession(task) {
+					steering = "上一轮架构设计因中断或暂停停下，请直接基于你刚才已经完成的仓库调研继续，不要从头重复扫描。\n\n" + text
+				}
+			}
 			actTok := h.beginChannelActivity(taskID, "architect", label)
 			pGen := h.bumpPlanGen(taskID)
 			archCtx, archTurn, finishArch := h.registerChannelTurn(taskID, "architect", "architect-plan", actTok, rootCtx)
 			if !h.spawnTaskGoroutine(taskID, "", "arch-steer-plan", func() {
 				defer finishArch()
 				defer h.clearChannelActivity(taskID, "architect", actTok)
-				h.runArchitectPlanningRegistered(archCtx, archTurn, taskID, specForPlan, text, pGen, restoreOnFail)
+				h.runArchitectPlanningRegistered(archCtx, archTurn, taskID, specForPlan, steering, pGen, restoreOnFail)
 			}) {
 				h.clearChannelActivity(taskID, "architect", actTok)
 				finishArch()
@@ -5285,16 +5327,7 @@ func (h *workflowHub) controlTask(taskID, action string) (*WorkflowTask, error) 
 				specForPlan = t.RawPrompt
 			}
 			resumeSteering := ""
-			hasArchSession := t.ArchitectSessionID != ""
-			if !hasArchSession {
-				for i := len(t.Runs) - 1; i >= 0; i-- {
-					if t.Runs[i].Role == wfRoleArchitect && t.Runs[i].NativeSessionID != "" {
-						hasArchSession = true
-						break
-					}
-				}
-			}
-			if hasArchSession {
+			if hasArchitectSession(t) {
 				resumeSteering = "上一轮架构设计因中断或超时暂停，请直接基于你刚才已经完成的仓库调研继续，不要从头重复扫描，尽快收束并按要求输出完整架构设计与 <wf-plan> 规划块。"
 			}
 			archTok := h.beginChannelActivity(taskID, "architect", "正在恢复架构师…")

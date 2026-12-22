@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -180,6 +181,8 @@ func startClaudeStreamSession(ctx context.Context, bin string, opts StreamStartO
 		"--input-format", "stream-json",
 		"--output-format", "stream-json",
 		"--verbose",
+		// 边写边推文本增量：架构师输出几十 KB 规划块要好几分钟，没有增量时界面一直停在「思考中」像卡死
+		"--include-partial-messages",
 	}
 	if opts.Endpoint.Model != "" && opts.Endpoint.Model != "default" {
 		args = append(args, "--model", opts.Endpoint.Model)
@@ -417,6 +420,8 @@ func (c *claudeStreamSession) SendTurn(ctx context.Context, text string) (Stream
 	}
 
 	var lastText strings.Builder
+	ts := newClaudeTextStream(c.opts.CB)
+	defer ts.finish()
 	for {
 		select {
 		case <-ctx.Done():
@@ -443,15 +448,17 @@ func (c *claudeStreamSession) SendTurn(ctx context.Context, text string) (Stream
 				continue
 			}
 			var ev struct {
-				Type      string          `json:"type"`
-				Subtype   string          `json:"subtype"`
-				RequestID string          `json:"request_id"`
-				Request   json.RawMessage `json:"request"`
-				SessionID string          `json:"session_id"`
-				Model     string          `json:"model"`
-				IsError   bool            `json:"is_error"`
-				Result    string          `json:"result"`
-				Message   json.RawMessage `json:"message"`
+				Type            string          `json:"type"`
+				Subtype         string          `json:"subtype"`
+				RequestID       string          `json:"request_id"`
+				Request         json.RawMessage `json:"request"`
+				SessionID       string          `json:"session_id"`
+				Model           string          `json:"model"`
+				IsError         bool            `json:"is_error"`
+				Result          string          `json:"result"`
+				Message         json.RawMessage `json:"message"`
+				Event           json.RawMessage `json:"event"`
+				ParentToolUseID string          `json:"parent_tool_use_id"`
 			}
 			if json.Unmarshal([]byte(line), &ev) != nil {
 				continue
@@ -477,8 +484,17 @@ func (c *claudeStreamSession) SendTurn(ctx context.Context, text string) (Stream
 				if ev.Subtype == "thinking_tokens" && c.opts.CB.OnActivity != nil {
 					c.opts.CB.OnActivity("深度思考中")
 				}
+			case "stream_event":
+				// 只流式展示主线程；子代理（parent_tool_use_id 非空）仍按完整消息展示
+				if ev.ParentToolUseID == "" {
+					ts.handleEvent(ev.Event)
+				}
 			case "assistant":
-				c.handleAssistantMessage(ev.Message, &lastText)
+				if ev.ParentToolUseID == "" {
+					c.handleAssistantMessage(ev.Message, &lastText, ts)
+				} else {
+					c.handleAssistantMessage(ev.Message, &lastText, nil)
+				}
 			case "user":
 				c.handleToolResults(ev.Message)
 			case "result":
@@ -507,7 +523,7 @@ func (c *claudeStreamSession) SendTurn(ctx context.Context, text string) (Stream
 	}
 }
 
-func (c *claudeStreamSession) handleAssistantMessage(raw json.RawMessage, lastText *strings.Builder) {
+func (c *claudeStreamSession) handleAssistantMessage(raw json.RawMessage, lastText *strings.Builder, ts *claudeTextStream) {
 	var msg struct {
 		Model   string `json:"model"`
 		Content []struct {
@@ -538,6 +554,10 @@ func (c *claudeStreamSession) handleAssistantMessage(raw json.RawMessage, lastTe
 				lastText.WriteString("\n")
 			}
 			lastText.WriteString(b.Text)
+			// 已经通过 stream_event 增量推送过的文本块：只收尾，不再重复追加一条完整消息
+			if ts != nil && ts.complete(b.Text) {
+				continue
+			}
 			if c.opts.CB.OnMsg != nil {
 				c.opts.CB.OnMsg(WorkflowMsg{
 					ID:    "m-" + randHexStr(8),
@@ -583,6 +603,159 @@ func (c *claudeStreamSession) handleAssistantMessage(raw json.RawMessage, lastTe
 			}
 		}
 	}
+}
+
+// claudeTextStream 把 --include-partial-messages 产生的文本增量实时推到对话里，
+// 并与随后到达的完整 assistant 消息去重（实测 claude 先发完整 assistant 再发 content_block_stop）。
+type claudeTextStream struct {
+	cb        StreamCallbacks
+	enabled   bool
+	cur       *claudeStreamBlock   // 正在接收增量的文本块
+	pending   []*claudeStreamBlock // 已结束但还没等到完整 assistant 消息的文本块（兼容另一种到达顺序）
+	lastFlush time.Time
+}
+
+type claudeStreamBlock struct {
+	id   string // 空表示尚未在对话里创建消息（只收到空白时不创建）
+	text strings.Builder
+	sent int // 已推送给对话的字节数
+}
+
+// claudeDeltaFlushInterval 增量合并推送间隔：避免逐 token 广播与反复拼接长字符串
+const claudeDeltaFlushInterval = 250 * time.Millisecond
+
+func newClaudeTextStream(cb StreamCallbacks) *claudeTextStream {
+	return &claudeTextStream{cb: cb, enabled: cb.OnMsg != nil && cb.OnDelta != nil && cb.OnMsgDone != nil}
+}
+
+func (s *claudeTextStream) handleEvent(raw json.RawMessage) {
+	if !s.enabled || len(raw) == 0 {
+		return
+	}
+	var e struct {
+		Type         string `json:"type"`
+		ContentBlock struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		} `json:"content_block"`
+		Delta struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		} `json:"delta"`
+	}
+	if json.Unmarshal(raw, &e) != nil {
+		return
+	}
+	switch e.Type {
+	case "content_block_start":
+		s.closeCur()
+		switch e.ContentBlock.Type {
+		case "text":
+			s.cur = &claudeStreamBlock{}
+			s.add(e.ContentBlock.Text)
+		case "thinking", "redacted_thinking":
+			if s.cb.OnActivity != nil {
+				s.cb.OnActivity("思考中")
+			}
+		}
+	case "content_block_delta":
+		if e.Delta.Type == "text_delta" && s.cur != nil {
+			s.add(e.Delta.Text)
+		}
+	case "content_block_stop":
+		s.closeCur()
+	}
+}
+
+func (s *claudeTextStream) add(text string) {
+	b := s.cur
+	if b == nil || text == "" {
+		return
+	}
+	b.text.WriteString(text)
+	if b.id == "" {
+		if strings.TrimSpace(b.text.String()) == "" {
+			return
+		}
+		b.id = "m-" + randHexStr(8)
+		b.sent = b.text.Len()
+		s.lastFlush = time.Now()
+		s.cb.OnMsg(WorkflowMsg{
+			ID:        b.id,
+			Role:      "assistant",
+			Agent:     agentClaude,
+			Text:      b.text.String(),
+			Streaming: true,
+			At:        time.Now().UnixMilli(),
+		})
+		if s.cb.OnActivity != nil {
+			s.cb.OnActivity("正在输出回复…")
+		}
+		return
+	}
+	if time.Since(s.lastFlush) >= claudeDeltaFlushInterval {
+		s.flush(b)
+	}
+}
+
+func (s *claudeTextStream) flush(b *claudeStreamBlock) {
+	if b.id == "" || b.sent >= b.text.Len() {
+		return
+	}
+	s.cb.OnDelta(b.id, b.text.String()[b.sent:])
+	b.sent = b.text.Len()
+	s.lastFlush = time.Now()
+}
+
+func (s *claudeTextStream) closeCur() {
+	if b := s.cur; b != nil {
+		s.cur = nil
+		if b.id != "" {
+			s.flush(b)
+			s.pending = append(s.pending, b)
+		}
+	}
+}
+
+// complete 用完整 assistant 文本收尾对应的流式消息；返回 false 表示该文本块没有被流式推送过，调用方照常追加。
+func (s *claudeTextStream) complete(final string) bool {
+	if !s.enabled {
+		return false
+	}
+	var b *claudeStreamBlock
+	if len(s.pending) > 0 {
+		b = s.pending[0]
+		s.pending = s.pending[1:]
+	} else if s.cur != nil && s.cur.id != "" {
+		b = s.cur
+		s.cur = nil
+	}
+	if b == nil {
+		return false
+	}
+	s.flush(b)
+	if streamed := b.text.String(); final != streamed {
+		if strings.HasPrefix(final, streamed) {
+			s.cb.OnDelta(b.id, final[len(streamed):])
+		} else {
+			log.Printf("workflow claude 流式文本与完整消息不一致（流式 %d 字节 / 完整 %d 字节），以流式内容展示", len(streamed), len(final))
+		}
+	}
+	s.cb.OnMsgDone(b.id)
+	return true
+}
+
+// finish 回合结束（含取消/进程退出）时收尾所有仍在流式中的消息，避免界面一直转圈
+func (s *claudeTextStream) finish() {
+	if !s.enabled {
+		return
+	}
+	s.closeCur()
+	for _, b := range s.pending {
+		s.flush(b)
+		s.cb.OnMsgDone(b.id)
+	}
+	s.pending = nil
 }
 
 func (c *claudeStreamSession) handleToolResults(raw json.RawMessage) {
