@@ -46,7 +46,7 @@ export function useRecencyOrder(projects: Project[], fresh: boolean) {
 function AgentCounts({ counts, className }: { counts: Partial<Record<Agent, number>>; className?: string }) {
   const used = AGENTS.filter((a) => counts[a])
   return (
-    <span className={cn('flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1', className)} title={used.map((a) => `${agentLabel[a]} ${counts[a]} 个`).join(' · ')}>
+    <span className={cn('flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1', className)} title={used.map((a) => `${agentLabel[a]} ${counts[a]} 个`).join(' · ')}>
       {used.map((a) => (
         <span key={a} className="flex shrink-0 items-center gap-1 tabular-nums">
           <AgentMark agent={a} className="size-3.5" />
@@ -221,12 +221,12 @@ export function ProjectPicker({
                 {!now && (p.lastActive ? timeAgo(p.lastActive) : '还没用过')}
               </span>
             </span>
-            <span className="flex w-full items-center gap-2 pl-6.5 text-xs text-(--meta)">
-              <span className="truncate">
+            <span className="flex w-full flex-wrap items-center justify-between gap-x-3 gap-y-1.5 pl-6.5 text-xs text-(--meta)">
+              <span className="min-w-0 max-w-full">
                 {p.sessions ? `${p.sessions} 个会话` : '还没有会话'}
                 {!!p.recent && ` · 近 7 天 ${p.recent} 个`}
               </span>
-              {usedAgents(p.agents) > 1 && <AgentCounts counts={p.agents!} className="ml-auto" />}
+              {usedAgents(p.agents) > 1 && <AgentCounts counts={p.agents!} />}
             </span>
           </button>
         )

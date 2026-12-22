@@ -7,7 +7,8 @@ import { cn } from '@/lib/utils'
 
 // 新对话用哪个 CLI：一排单选，选中的那格底下垫一块带它颜色的底，换的时候滑过去、颜色跟着变。
 // 没有网页对话的（grok）名字后面带个终端的小图标：选它是直接进终端。
-// 3 个以内单排；4 个时窄处 2×2、宽处单排；5–6 个时窄处 2 列、宽处 3×2（看外面那层 @container），避免出现孤行。
+// 宽处一律单排（3 个以内均分、4 个 @lg 单排、5 个 @2xl 单排、6 个 @3xl 单排），不留空洞；
+// 窄处折成多行时图标统一左对齐，避免上下两行图标左右错位。
 // 底块的位置量选中那格算（不按下标算），几行几列都对得上。
 // 键盘照单选组的规矩：Tab 进来停在选中的那格，左右（上下）键换
 export function AgentSwitch({ agents, value, onChange, className }: { agents: Agent[]; value: Agent; onChange: (a: Agent) => void; className?: string }) {
@@ -39,7 +40,23 @@ export function AgentSwitch({ agents, value, onChange, className }: { agents: Ag
     onChange(next)
     e.currentTarget.querySelector<HTMLElement>(`[data-agent="${next}"]`)?.focus()
   }
-  const gridCls = agents.length > 4 ? 'grid-cols-2 @md:grid-cols-3' : agents.length === 4 ? 'grid-cols-2 @lg:grid-cols-4' : ''
+  const gridCls =
+    agents.length >= 6
+      ? 'grid-cols-2 @md:grid-cols-3 @3xl:grid-cols-6'
+      : agents.length === 5
+        ? 'grid-cols-2 @md:grid-cols-3 @2xl:grid-cols-5'
+        : agents.length === 4
+          ? 'grid-cols-2 @lg:grid-cols-4'
+          : ''
+  // 多行时左对齐让每列图标严丝合缝对齐；回到单排时居中
+  const alignCls =
+    agents.length >= 6
+      ? 'justify-start px-2.5 @3xl:justify-center'
+      : agents.length === 5
+        ? 'justify-start px-3 @2xl:justify-center'
+        : agents.length === 4
+          ? 'justify-start px-3 @lg:justify-center'
+          : 'justify-center px-3'
   return (
     <div
       ref={ref}
@@ -69,7 +86,8 @@ export function AgentSwitch({ agents, value, onChange, className }: { agents: Ag
             onClick={() => onChange(a)}
             title={hasChat(a) ? undefined : `${agentLabel[a]} 只有终端，没有网页对话`}
             className={cn(
-              'flex h-10 min-w-0 items-center justify-center gap-2 rounded-lg px-3 text-sm font-medium outline-none transition-colors duration-200 pointer-coarse:h-11',
+              'flex h-10 min-w-0 items-center gap-2 rounded-lg text-sm font-medium outline-none transition-colors duration-200 pointer-coarse:h-11',
+              alignCls,
               'focus-visible:ring-3 focus-visible:ring-ring/50',
               on ? 'text-foreground' : 'text-muted-foreground hover:bg-foreground/5 hover:text-foreground',
             )}

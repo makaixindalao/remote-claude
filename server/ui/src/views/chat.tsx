@@ -12,7 +12,7 @@ import { NotFound } from '@/components/not-found'
 import { PageHeader } from '@/components/page-header'
 import { useRenaming } from '@/components/title-input'
 import { PermissionCard } from '@/components/permission-card'
-import { PinContext, usePins } from '@/components/pin'
+import { isScrollKey, PinContext, usePins, type Pins } from '@/components/pin'
 import { TerminalDialogCard } from '@/components/terminal-dialog'
 import { QueuedMessages } from '@/components/queued'
 import { RewindCard, RewindContext, RewindListCard, RewindPicker, type RewindActions } from '@/components/rewind'
@@ -66,16 +66,6 @@ export function ChatView({ id }: { id: string }) {
     if (conn === 'open' && info) refreshTmux()
   }, [conn, info?.status, info?.title, refreshTmux])
 
-  // 点底部状态栏的「后台 N」：滚到后台任务面板
-  useEffect(() => {
-    const onJump = (e: Event) => {
-      if ((e as CustomEvent<string>).detail !== id) return
-      agentsPanelRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' })
-    }
-    window.addEventListener('rcweb:jump-tasks', onJump)
-    return () => window.removeEventListener('rcweb:jump-tasks', onJump)
-  }, [id])
-
   const runningTaskIds = useMemo(() => {
     if (!chat.agents.length) return undefined
     const s = new Set<string>()
@@ -101,47 +91,95 @@ export function ChatView({ id }: { id: string }) {
     if (el && stick.current) el.scrollTop = el.scrollHeight
   }, [entries, live, pending, chat.queue, result, info?.status, info?.retry?.attempt, info?.retry?.at])
 
-  // 代码高亮、图片、mermaid 这些是渲染完才撑高的，上面那个跟不到：内容区一变高就再贴一次底
+  // 代码高亮、图片、mermaid 这些是渲染完才撑高的，上面那个跟不到：内容区一变高就再贴一次底；
+  // 没贴底时（如显式跳到近底吸顶消息后）同步刷新回底按钮显隐，避免内容增长后按钮一直藏着
   const contentRef = useRef<HTMLDivElement>(null)
   useEffect(() => {
     const el = contentRef.current
     if (!el) return
     const ro = new ResizeObserver(() => {
       const box = scrollRef.current
-      if (box && stick.current) box.scrollTop = box.scrollHeight
+      if (!box) return
+      if (stick.current) box.scrollTop = box.scrollHeight
+      else setAtBottom(box.scrollHeight - box.scrollTop - box.clientHeight < 80)
     })
     ro.observe(el)
     return () => ro.disconnect()
-  }, [])
+  }, [conn === 'gone'])
 
-  // 快照只带了最后一页，往上翻到顶再要更早的
-  const older = useLoadOlder(scrollRef, info && chat.start, chat.more, chat.loadOlder)
-  // 这一轮太长、引出它的那句话单独带来的（chat.lead）：按钮摆在那句话下面，不在最上面。记住它，免得每次渲染都让记录重画
-  const gap = useMemo(() => <LoadOlder more={chat.more} loading={older.loading} between onLoad={older.trigger} />, [chat.more, older.loading, older.trigger])
-
+  // pinHold：用户显式点吸顶消息后保持停在目标消息，不让尾随或延迟分页恢复的 scroll 事件把 stick 翻回 true；
+  // 一旦用户手动滚轮/触摸/按键滚动或点回底，立刻解除
+  const pinHold = useRef(false)
+  const pinsRef = useRef<Pins | null>(null)
   const onScroll = () => {
     const el = scrollRef.current
     if (!el) return
     const bottom = el.scrollHeight - el.scrollTop - el.clientHeight < 80
-    if (bottom && jumping.current) return
+    if (bottom && (pinsRef.current?.isJumping() || pinHold.current)) {
+      if (!pinsRef.current?.isJumping()) setAtBottom(bottom)
+      return
+    }
     stick.current = bottom
     setAtBottom(bottom)
   }
-  // 你发的那条话吸顶，点它往回跳（components/pin.tsx）。平滑滚动的头几帧离底部还不到 80px，
-  // 这时候不能还算「人在底部」，不然新来的内容又把它拉回去；跳得很近、一直没离开底部的，一秒后照常算
-  const jumping = useRef(0)
-  const pins = usePins(scrollRef, () => {
-    stick.current = false
-    clearTimeout(jumping.current)
-    jumping.current = window.setTimeout(() => {
-      jumping.current = 0
+  useEffect(() => {
+    const el = scrollRef.current
+    if (!el) return
+    const release = () => {
+      pinHold.current = false
+    }
+    const onKey = (e: KeyboardEvent) => {
+      if (isScrollKey(e, el)) pinHold.current = false
+    }
+    el.addEventListener('wheel', release, { passive: true })
+    el.addEventListener('touchstart', release, { passive: true })
+    el.addEventListener('pointerdown', release, { passive: true })
+    window.addEventListener('keydown', onKey, { passive: true })
+    return () => {
+      el.removeEventListener('wheel', release)
+      el.removeEventListener('touchstart', release)
+      el.removeEventListener('pointerdown', release)
+      window.removeEventListener('keydown', onKey)
+    }
+  }, [conn === 'gone'])
+  // 你发的那条话吸顶，点它往回跳（components/pin.tsx）。平滑滚动期间先松开贴底，且阻止 useLoadOlder 中途截断滚动；
+  // 正常落定到目标消息后维持 pinHold、只更新回底按钮状态，直到用户主动滚动或点回底
+  const pins = usePins(scrollRef, (active, settled) => {
+    if (active) {
+      pinHold.current = true
+      stick.current = false
+      setAtBottom(false)
+    } else if (settled) {
+      const el = scrollRef.current
+      if (el) setAtBottom(el.scrollHeight - el.scrollTop - el.clientHeight < 80)
+    } else {
+      pinHold.current = false
       onScroll()
-    }, 1000)
+    }
   })
+  pinsRef.current = pins
+
+  // 快照只带了最后一页，往上翻到顶再要更早的
+  const older = useLoadOlder(scrollRef, info && chat.start, chat.more, chat.loadOlder, pins, () => stick.current)
+  // 这一轮太长、引出它的那句话单独带来的（chat.lead）：按钮摆在那句话下面，不在最上面。记住它，免得每次渲染都让记录重画
+  const gap = useMemo(() => <LoadOlder more={chat.more} loading={older.loading} between onLoad={older.trigger} />, [chat.more, older.loading, older.trigger])
   const toBottom = () => {
+    pinHold.current = false
+    pins.stop('bottom')
     const el = scrollRef.current
     if (el) el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' })
   }
+  // 点底部状态栏的「后台 N」：滚到后台任务面板（同时取消可能在进行中的吸顶跳转）
+  useEffect(() => {
+    const onJump = (e: Event) => {
+      if ((e as CustomEvent<string>).detail !== id) return
+      pinHold.current = false
+      pins.stop()
+      agentsPanelRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    }
+    window.addEventListener('rcweb:jump-tasks', onJump)
+    return () => window.removeEventListener('rcweb:jump-tasks', onJump)
+  }, [id, pins])
 
   const running = info?.state === 'running'
   // Orca 自己的对话（../../orca_chat.go）：底下没有终端，切终端、回退、立即发送都没有；要你回答的问题在 Orca 里弹

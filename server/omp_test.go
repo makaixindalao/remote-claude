@@ -1507,3 +1507,23 @@ func TestOmpFetchModelsEnvAndCleanWait(t *testing.T) {
 		t.Fatalf("fetchOmpModels models = %+v, want [openrouter/anthropic/claude-sonnet-4]", models)
 	}
 }
+
+func TestMergeExtraPaths(t *testing.T) {
+	home := "/Users/alice"
+	sep := string(os.PathListSeparator)
+	got := mergeExtraPaths("/usr/bin"+sep+"/Users/alice/.local/bin/"+sep+"/opt/homebrew/bin", home)
+	want := strings.Join([]string{
+		"/usr/bin",
+		"/Users/alice/.local/bin/",
+		"/opt/homebrew/bin",
+		"/Users/alice/.bun/bin",
+		"/Users/alice/.opencode/bin",
+		"/Users/alice/.grok/bin",
+	}, sep)
+	if got != want {
+		t.Fatalf("mergeExtraPaths = %q, want %q", got, want)
+	}
+	if empty := mergeExtraPaths("", home); !strings.Contains(empty, "/Users/alice/.bun/bin") || strings.HasPrefix(empty, sep) {
+		t.Fatalf("mergeExtraPaths(empty) = %q", empty)
+	}
+}

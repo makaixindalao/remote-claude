@@ -184,29 +184,35 @@ export function DataProvider({ children }: { children: ReactNode }) {
     [],
   )
 
+  // 这台机器装了哪些 CLI、叫什么：随周期刷新 / 切回前台同步拉一次，节点升级或新装 CLI 后不用手动刷新页面
+  const refreshMe = useCallback(
+    () =>
+      api<{ agents?: string[]; name?: string; root?: string }>('/api/me')
+        .then((me) => {
+          if (me.agents?.length) {
+            const next = me.agents.map(agentOf)
+            setAgents((old) => (old.length === next.length && old.every((a, i) => a === next[i]) ? old : next))
+          }
+          if (me.name) setName(me.name)
+          if (me.root) setRoot(me.root)
+        })
+        .catch(() => {}),
+    [],
+  )
+
   const refresh = useCallback(async () => {
     const [p, t] = await Promise.allSettled([
       api<Project[]>('/api/projects'),
       api<TmuxSession[]>('/api/tmux'),
       loadSessions([...expandedRef.current]),
+      refreshMe(),
       refreshMachines(),
       refreshPins(),
     ])
     if (p.status === 'fulfilled') setProjects(p.value)
     if (t.status === 'fulfilled') setTmux(t.value)
     setFresh(true)
-  }, [loadSessions, refreshMachines, refreshPins])
-
-  // 装了哪些 CLI、叫什么不会变，登录后问一次
-  useEffect(() => {
-    api<{ agents?: string[]; name?: string; root?: string }>('/api/me')
-      .then((me) => {
-        if (me.agents?.length) setAgents(me.agents.map(agentOf))
-        if (me.name) setName(me.name)
-        if (me.root) setRoot(me.root)
-      })
-      .catch(() => {})
-  }, [])
+  }, [loadSessions, refreshMe, refreshMachines, refreshPins])
 
   const refreshTmux = useCallback(() => {
     api<TmuxSession[]>('/api/tmux')

@@ -77,21 +77,30 @@ export function SessionView({ project, id, agent: agentParam }: { project: strin
     }
   }, [query])
 
-  const older = useLoadOlder(scrollRef, data?.start, !!data?.more, async (before) => {
-    const d = await api<Data>(`/api/session?${query}&before=${before}`)
-    setData((old) =>
-      old && old.start === before ? { ...old, entries: [...d.entries, ...old.entries], start: d.start, more: d.more, lead: d.lead } : old,
-    )
+  // 往上翻的时候，你发的那条话停在最上面（components/pin.tsx）
+  const landed = useRef(false)
+  const atBottom = useRef(true)
+  const pins = usePins(scrollRef, (active) => {
+    if (active) atBottom.current = false
   })
+  const older = useLoadOlder(
+    scrollRef,
+    data?.start,
+    !!data?.more,
+    async (before) => {
+      const d = await api<Data>(`/api/session?${query}&before=${before}`)
+      setData((old) =>
+        old && old.start === before ? { ...old, entries: [...d.entries, ...old.entries], start: d.start, more: d.more, lead: d.lead } : old,
+      )
+    },
+    pins,
+    () => atBottom.current,
+  )
   // 引出最后这一轮的那句话单独带来的（data.lead）：按钮摆在那句话下面
   const gap = useMemo(() => <LoadOlder more={!!data?.more} loading={older.loading} between onLoad={older.trigger} />, [data?.more, older.loading, older.trigger])
 
   // 会话记录一般是来接着干的，打开就落在最底下（只在刚打开时；往上翻加载的那几页不动）。
   // 先摆的是缓存：服务器的换上来时人还在底下，就再贴一次底
-  // 往上翻的时候，你发的那条话停在最上面（components/pin.tsx）
-  const pins = usePins(scrollRef)
-  const landed = useRef(false)
-  const atBottom = useRef(true)
   useLayoutEffect(() => {
     const el = scrollRef.current
     if (!data || !el) return
@@ -207,6 +216,7 @@ export function SessionView({ project, id, agent: agentParam }: { project: strin
             <div
               ref={scrollRef}
               onScroll={(e) => {
+                if (pins.isJumping()) return
                 const el = e.currentTarget
                 atBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80
               }}

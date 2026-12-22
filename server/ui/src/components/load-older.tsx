@@ -19,6 +19,7 @@ export function LoadOlder({
     return (
       <button
         type="button"
+        data-load-older={between ? 'between' : 'top'}
         onClick={onLoad}
         disabled={loading}
         className="flex items-center justify-center gap-1.5 py-2 text-xs text-muted-foreground hover:text-foreground"

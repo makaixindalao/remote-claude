@@ -82,6 +82,9 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	if cfg.Supervised && !cfg.HubOnly {
+		ensureExtraPaths()
+	}
 	if host, _, err := net.SplitHostPort(cfg.Listen); err == nil {
 		if ip := net.ParseIP(host); host != "localhost" && (ip == nil || !ip.IsLoopback()) {
 			if cfg.HubOnly {
@@ -167,6 +170,46 @@ func ensureHome() {
 	if u, err := user.Current(); err == nil && u.HomeDir != "" {
 		_ = os.Setenv("HOME", u.HomeDir)
 	}
+}
+
+// ensureExtraPaths：launchd / systemd 服务的 PATH 在安装节点那一刻就被写死了，用户之后新装的 CLI
+// （例如 Bun 安装的 ~/.bun/bin/omp、官方脚本安装的 ~/.opencode/bin/opencode、~/.local/bin、~/.grok/bin）
+// 往往不在旧 PATH 里。仅在缺失时把这些常见用户目录补到 PATH 末尾，既不覆盖显式配置，也让装完即可被 /api/me 识别。
+func ensureExtraPaths() {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return
+	}
+	if merged := mergeExtraPaths(os.Getenv("PATH"), home); merged != os.Getenv("PATH") {
+		_ = os.Setenv("PATH", merged)
+	}
+}
+
+func mergeExtraPaths(pathEnv, home string) string {
+	if home == "" {
+		return pathEnv
+	}
+	extras := []string{
+		filepath.Join(home, ".local", "bin"),
+		filepath.Join(home, ".bun", "bin"),
+		filepath.Join(home, ".opencode", "bin"),
+		filepath.Join(home, ".grok", "bin"),
+	}
+	parts := filepath.SplitList(pathEnv)
+	seen := make(map[string]bool, len(parts))
+	for _, p := range parts {
+		if p != "" {
+			seen[filepath.Clean(p)] = true
+		}
+	}
+	for _, d := range extras {
+		c := filepath.Clean(d)
+		if !seen[c] {
+			parts = append(parts, c)
+			seen[c] = true
+		}
+	}
+	return strings.Join(parts, string(os.PathListSeparator))
 }
 
 func loadConfig() (*Config, error) {

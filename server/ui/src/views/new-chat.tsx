@@ -82,13 +82,32 @@ export function NewChatView({ project: initial }: { project?: string }) {
 
               <section className="space-y-3.5">
                 {agents.length > 1 && <h2 className="text-base font-medium">用哪个 CLI？</h2>}
-                {/* 四个及以上 CLI 的那排宽：说明换到下面，到了很宽的地方才并排 */}
-                <div className={cn('flex flex-col gap-3.5', agents.length > 3 ? '@4xl:flex-row @4xl:items-center @4xl:gap-6' : '@2xl:flex-row @2xl:items-center @2xl:gap-6')}>
+                {/* 5–6 个 CLI 在宽处拉通单排展示、说明落到下方，不把单选条挤成缺一格的两行；4 个以内照旧在宽处并排 */}
+                <div
+                  className={cn(
+                    'flex flex-col gap-3',
+                    agents.length === 4 ? '@4xl:flex-row @4xl:items-center @4xl:gap-6' : agents.length <= 3 ? '@2xl:flex-row @2xl:items-center @2xl:gap-6' : '',
+                  )}
+                >
                   {agents.length > 1 && (
-                    <AgentSwitch agents={agents} value={agent} onChange={setAgent} className={cn('w-full shrink-0', agents.length > 3 ? '@lg:max-w-xl @4xl:w-[34rem]' : '@2xl:w-80')} />
+                    <AgentSwitch
+                      agents={agents}
+                      value={agent}
+                      onChange={setAgent}
+                      className={cn(
+                        'w-full shrink-0',
+                        agents.length >= 6
+                          ? '@3xl:max-w-4xl'
+                          : agents.length === 5
+                            ? '@2xl:max-w-3xl'
+                            : agents.length === 4
+                              ? '@lg:max-w-xl @4xl:w-[34rem]'
+                              : '@2xl:w-80',
+                      )}
+                    />
                   )}
                   {hasChat(agent) ? (
-                    <p className="max-w-[34rem] text-sm text-pretty text-muted-foreground">
+                    <p className={cn('text-sm text-pretty text-muted-foreground', agents.length > 4 ? 'max-w-[65ch]' : 'max-w-[34rem]')}>
                       发出第一条消息就在 {where} 上新开一个终端跑 {who}（那台开着 Orca 就开在 Orca 里，不然开在 tmux 里）。页面关了、rcweb 重启了它都照跑，右上角随时能切到同一个 TUI 的终端。
                       {agent !== 'claude' && '它要你批准的命令会变成卡片，在这里点就行。'}
                     </p>

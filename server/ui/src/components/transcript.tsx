@@ -401,7 +401,11 @@ export const Transcript = memo(function Transcript({
         <div key={s.key} className={pinned && si < sections.length - 1 ? 'flex flex-col gap-[inherit]' : 'contents'}>
           {s.items.map((r) => (
             // 你说的那几行自己不成盒子：吸顶的那句得直接待在这一段里，入场动画交给它里面的几块各自做
-            <div key={r.key} className={said(r) ? 'group/msg contents' : cn(enter(r), replies.has(r.key) && 'group/msg')}>
+            <div
+              key={r.key}
+              data-transcript-row={pinned && !said(r) && ('tools' in r || r.kind !== 'gap') ? '' : undefined}
+              className={said(r) ? 'group/msg contents' : cn(enter(r), replies.has(r.key) && 'group/msg')}
+            >
               {'tools' in r ? (
                 // key 跟着档位变：切换开关时每一组回到统一状态（单独点开、收起过的也复原）
                 <ToolGroup key={toolMode} tools={r.tools} results={results} cwd={cwd} live={live} runningTasks={runningTasks} defaultOpen={toolMode === 'compact'} />
@@ -450,7 +454,7 @@ const RowView = memo(function RowView({ row, thinkingOpen, enter, copy }: { row:
       return (
         <>
           {row.files && row.files.length > 0 && (
-            <div className={cn('flex justify-end', row.text && '-mb-1', enter)}>
+            <div data-user-anchor={copy ? '' : undefined} className={cn('flex justify-end', row.text && '-mb-1', enter)}>
               <AttachmentList files={row.files} images={row.images} />
             </div>
           )}

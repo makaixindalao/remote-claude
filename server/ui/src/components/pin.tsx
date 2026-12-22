@@ -1,5 +1,6 @@
 import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode, type RefObject } from 'react'
 import { ArrowUpIcon } from 'lucide-react'
+import { paneFocus } from '@/lib/panes'
 import { cn } from '@/lib/utils'
 
 // 吸顶：往下看回复的时候，引出它的那条话（你发的消息、斜杠命令）停在滚动区最上面，点一下回到那条。
@@ -14,21 +15,172 @@ import { cn } from '@/lib/utils'
 // 停住时消息离滚动区上沿多远：.rc-pin 的 padding-top
 const EDGE = 8
 
+export type JumpTarget = HTMLElement | 'bottom' | null
+
 export type Pins = {
   watch: (el: Element, on: (e: IntersectionObserverEntry) => void) => () => void
   jump: (pin: HTMLElement) => void
+  isJumping: () => boolean
+  realign: () => boolean
+  stop: (reason?: 'bottom') => void
+  cancel: () => void
+  onJumpTarget: (cb: (target: JumpTarget) => void) => () => void
+}
+
+// 吸顶元素回到文档流后相对滚动容器上沿的偏移（同一帧内还原，不触发重绘）
+export function naturalOffset(root: HTMLElement, el: HTMLElement): number {
+  const css = el.style.cssText
+  el.style.position = 'static'
+  const y = el.getBoundingClientRect().top - root.getBoundingClientRect().top
+  el.style.cssText = css
+  return y
+}
+
+// 吸顶元素回到文档流后的目标滚动位置：消息落在滚动区最上面、刚好退出吸顶状态
+export function naturalTop(root: HTMLElement, pin: HTMLElement): number {
+  const y = naturalOffset(root, pin)
+  const maxScroll = Math.max(0, root.scrollHeight - root.clientHeight)
+  return Math.max(0, Math.min(maxScroll, root.scrollTop + y - 4))
+}
+
+export function isScrollKey(e: KeyboardEvent, root: HTMLElement): boolean {
+  if (
+    e.key !== 'ArrowUp' &&
+    e.key !== 'ArrowDown' &&
+    e.key !== 'PageUp' &&
+    e.key !== 'PageDown' &&
+    e.key !== 'Home' &&
+    e.key !== 'End' &&
+    e.key !== ' '
+  ) {
+    return false
+  }
+  const t = e.target as HTMLElement | null
+  if (t?.closest('input, textarea, [contenteditable]')) return false
+  const myPane = root.closest<HTMLElement>('[data-pane]')
+  if (myPane && myPane.dataset.pane !== paneFocus()) return false
+  if (t && root.contains(t)) return true
+  const targetPane = t?.closest<HTMLElement>('[data-pane]')
+  if (targetPane && targetPane !== myPane) return false
+  return !t || t === document.body || t === document.documentElement || (!!myPane && myPane.contains(t))
 }
 
 // 有它的地方消息才吸顶。外面那一列得是滚动容器里的 flex-col（gap 不小于 EDGE）；嵌在里面的小滚动区（子代理的过程）要设回 null
 export const PinContext = createContext<Pins | null>(null)
 
-// onJump：点了吸顶的那条、马上要往回滚。对话页用它先松开「跟着新内容贴底」
-export function usePins(scrollRef: RefObject<HTMLElement | null>, onJump?: () => void): Pins {
+// onJump：点吸顶消息往回跳的开始（active=true）/ 结束（active=false；settled=true 表示已落定到目标消息，false 表示被用户或其它跳转打断）
+export function usePins(scrollRef: RefObject<HTMLElement | null>, onJump?: (active: boolean, settled?: boolean) => void): Pins {
   const jumped = useRef(onJump)
   jumped.current = onJump
-  return useMemo(() => {
+  const pins = useMemo<Pins>(() => {
     const subs = new WeakMap<Element, (e: IntersectionObserverEntry) => void>()
+    const jumpListeners = new Set<(target: JumpTarget) => void>()
     let io: IntersectionObserver | undefined
+    let activePin: HTMLElement | null = null
+    let cleanupJump: (() => void) | null = null
+    let cleanupQuiet: (() => void) | null = null
+    let quietUntil = 0
+
+    const clearQuiet = () => {
+      quietUntil = 0
+      const fn = cleanupQuiet
+      cleanupQuiet = null
+      fn?.()
+    }
+
+    const startQuiet = (root: HTMLElement, ms: number) => {
+      clearQuiet()
+      quietUntil = performance.now() + ms
+      const timer = window.setTimeout(clearQuiet, ms)
+      // 静默期只挡自身 scrollTo 尾随的那一帧 scroll；用户一旦开始滚轮/触摸/按键，立刻解除静默，不吞真实手动滚动
+      const onInteract = () => clearQuiet()
+      const onKey = (e: KeyboardEvent) => {
+        if (isScrollKey(e, root)) clearQuiet()
+      }
+      root.addEventListener('wheel', onInteract, { passive: true })
+      root.addEventListener('touchstart', onInteract, { passive: true })
+      root.addEventListener('pointerdown', onInteract, { passive: true })
+      window.addEventListener('keydown', onKey, { passive: true })
+      cleanupQuiet = () => {
+        clearTimeout(timer)
+        root.removeEventListener('wheel', onInteract)
+        root.removeEventListener('touchstart', onInteract)
+        root.removeEventListener('pointerdown', onInteract)
+        window.removeEventListener('keydown', onKey)
+      }
+    }
+
+    const stopJump = (notify: boolean, quietMs = 0, settled = false) => {
+      const wasActive = !!activePin || !!cleanupJump
+      activePin = null
+      const fn = cleanupJump
+      cleanupJump = null
+      fn?.()
+      const root = scrollRef.current
+      if (quietMs > 0 && root) startQuiet(root, quietMs)
+      else clearQuiet()
+      if (notify && wasActive) jumped.current?.(false, settled)
+    }
+
+    const settleOn = (root: HTMLElement, pin: HTMLElement) => {
+      if (activePin !== pin) return
+      if (pin.isConnected) {
+        const target = naturalTop(root, pin)
+        if (Math.abs(root.scrollTop - target) > 2) {
+          root.scrollTo({ top: target, behavior: 'auto' })
+        }
+      }
+      // 浏览器 scrollTo 后下一帧才会派发尾随 scroll 事件，短暂静默避免紧接着误触 loadOlder
+      stopJump(true, 260, true)
+    }
+
+    const startScroll = (root: HTMLElement, pin: HTMLElement, smooth: boolean) => {
+      const target = naturalTop(root, pin)
+      const calm = !smooth || matchMedia('(prefers-reduced-motion: reduce)').matches
+      root.scrollTo({ top: target, behavior: calm ? 'auto' : 'smooth' })
+      if (calm || Math.abs(root.scrollTop - target) <= 2) {
+        const raf = requestAnimationFrame(() => settleOn(root, pin))
+        return () => cancelAnimationFrame(raf)
+      }
+      let idleTimer = 0
+      let maxTimer = 0
+      const finish = () => settleOn(root, pin)
+      const bumpIdle = () => {
+        clearTimeout(idleTimer)
+        idleTimer = window.setTimeout(finish, 220)
+      }
+      const onScroll = () => {
+        if (activePin !== pin) return
+        bumpIdle()
+      }
+      const onScrollEnd = () => finish()
+      const onUserInterrupt = () => {
+        stopJump(true, 0, false)
+        jumpListeners.forEach((fn) => fn(null))
+      }
+      const onKeyDown = (e: KeyboardEvent) => {
+        if (isScrollKey(e, root)) onUserInterrupt()
+      }
+      root.addEventListener('scroll', onScroll, { passive: true })
+      root.addEventListener('scrollend', onScrollEnd, { passive: true })
+      root.addEventListener('wheel', onUserInterrupt, { passive: true })
+      root.addEventListener('touchstart', onUserInterrupt, { passive: true })
+      root.addEventListener('pointerdown', onUserInterrupt, { passive: true })
+      window.addEventListener('keydown', onKeyDown, { passive: true })
+      bumpIdle()
+      maxTimer = window.setTimeout(finish, 2500)
+      return () => {
+        clearTimeout(idleTimer)
+        clearTimeout(maxTimer)
+        root.removeEventListener('scroll', onScroll)
+        root.removeEventListener('scrollend', onScrollEnd)
+        root.removeEventListener('wheel', onUserInterrupt)
+        root.removeEventListener('touchstart', onUserInterrupt)
+        root.removeEventListener('pointerdown', onUserInterrupt)
+        window.removeEventListener('keydown', onKeyDown)
+      }
+    }
+
     return {
       watch(el, on) {
         const root = scrollRef.current
@@ -48,18 +200,46 @@ export function usePins(scrollRef: RefObject<HTMLElement | null>, onJump?: () =>
       jump(pin) {
         const root = scrollRef.current
         if (!root) return
-        jumped.current?.()
-        // 它现在停在顶上，原来在哪得让它回到文档流里量一下（同一帧里改回来，不会画出来）
-        const css = pin.style.cssText
-        pin.style.position = 'static'
-        const y = pin.getBoundingClientRect().top - root.getBoundingClientRect().top
-        pin.style.cssText = css
-        // 落在刚好没停住的位置：消息在最上面，上一段正好全出去，下面接着它的回复
-        const calm = matchMedia('(prefers-reduced-motion: reduce)').matches
-        root.scrollTo({ top: Math.max(0, root.scrollTop + y - 4), behavior: calm ? 'auto' : 'smooth' })
+        stopJump(false, 0, false)
+        activePin = pin
+        jumpListeners.forEach((fn) => fn(pin))
+        jumped.current?.(true, false)
+        cleanupJump = startScroll(root, pin, true)
+      },
+      isJumping() {
+        return !!activePin || performance.now() < quietUntil
+      },
+      realign() {
+        const root = scrollRef.current
+        const pin = activePin
+        if (!root || !pin || !pin.isConnected) return false
+        const prev = cleanupJump
+        cleanupJump = null
+        prev?.()
+        // 跳转途中恰巧有更早一页回来插入上方：按新文档流位置直接对齐到目标消息，不被分页锚定半路拉偏
+        cleanupJump = startScroll(root, pin, false)
+        return true
+      },
+      stop(reason) {
+        stopJump(true, 0, false)
+        jumpListeners.forEach((fn) => fn(reason ?? null))
+      },
+      cancel() {
+        stopJump(false, 0, false)
+        jumpListeners.clear()
+        io?.disconnect()
+        io = undefined
+      },
+      onJumpTarget(cb) {
+        jumpListeners.add(cb)
+        return () => {
+          jumpListeners.delete(cb)
+        }
       },
     }
   }, [scrollRef])
+  useEffect(() => () => pins.cancel(), [pins])
+  return pins
 }
 
 type Fit = { fold: number; tail: number; cap: number; radius: string }
