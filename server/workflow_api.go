@@ -99,19 +99,24 @@ func (h *wfWSHub) broadcast(ev WorkflowEvent) {
 func (s *Server) handleWorkflowPresetsGet(w http.ResponseWriter, r *http.Request) {
 	project := r.URL.Query().Get("project")
 	writeJSON(w, map[string]any{
-		"project":    project,
-		"inherited":  project != "" && !s.hasProjectWorkflowPreset(project),
-		"preset":     s.workflowPreset(project),
-		"agents":     s.availableAgents(),
-		"useReclaude": s.settings.get().UseReclaude,
+		"project":                 project,
+		"inherited":               project != "" && !s.hasProjectWorkflowPreset(project),
+		"preset":                  s.workflowPreset(project),
+		"agyAllowCommands":        s.workflowAgyAllowCommands(),
+		"agyBuiltInAllowCommands": agyPlanBuiltInAllowCommands(),
+		"agents":                  s.availableAgents(),
+		"useReclaude":             s.settings.get().UseReclaude,
 	})
 }
 
 func (s *Server) handleWorkflowPresetsSave(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Project string               `json:"project"`
-		Reset   bool                 `json:"reset"`
-		Preset  WorkflowPresetConfig `json:"preset"`
+		Project          string               `json:"project"`
+		Reset            bool                 `json:"reset"`
+		Preset           WorkflowPresetConfig `json:"preset"`
+		AgyAllowCommands *[]string            `json:"agyAllowCommands,omitempty"`
+		AgyAllowAdd      []string             `json:"agyAllowAdd,omitempty"`
+		AgyAllowRemove   []string             `json:"agyAllowRemove,omitempty"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&body); err != nil {
 		writeErr(w, http.StatusBadRequest, "请求格式不对")
@@ -122,15 +127,60 @@ func (s *Server) handleWorkflowPresetsSave(w http.ResponseWriter, r *http.Reques
 			writeErr(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		writeJSON(w, map[string]any{"ok": true, "preset": s.workflowPreset(body.Project), "inherited": true})
+		writeJSON(w, map[string]any{
+			"ok":                      true,
+			"preset":                  s.workflowPreset(body.Project),
+			"inherited":               true,
+			"agyAllowCommands":        s.workflowAgyAllowCommands(),
+			"agyBuiltInAllowCommands": agyPlanBuiltInAllowCommands(),
+		})
 		return
+	}
+	var cleanedAllow, cleanedAdd, cleanedRemove []string
+	if body.AgyAllowCommands != nil {
+		var err error
+		cleanedAllow, err = normalizeAgyAllowRules(*body.AgyAllowCommands)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "AGY 白名单配置无效: "+err.Error())
+			return
+		}
+	} else if len(body.AgyAllowAdd) > 0 || len(body.AgyAllowRemove) > 0 {
+		var err error
+		if cleanedAdd, err = normalizeAgyAllowRules(body.AgyAllowAdd); err != nil {
+			writeErr(w, http.StatusBadRequest, "AGY 白名单新增规则无效: "+err.Error())
+			return
+		}
+		if cleanedRemove, err = normalizeAgyAllowRules(body.AgyAllowRemove); err != nil {
+			writeErr(w, http.StatusBadRequest, "AGY 白名单移除规则无效: "+err.Error())
+			return
+		}
 	}
 	saved, err := s.saveWorkflowPreset(body.Project, body.Preset)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	writeJSON(w, map[string]any{"ok": true, "preset": saved, "inherited": false})
+	allowOut := s.workflowAgyAllowCommands()
+	if body.AgyAllowCommands != nil {
+		allowOut, err = s.saveWorkflowAgyAllowCommands(cleanedAllow)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	} else if len(cleanedAdd) > 0 || len(cleanedRemove) > 0 {
+		allowOut, err = s.patchWorkflowAgyAllowCommands(cleanedAdd, cleanedRemove)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
+	writeJSON(w, map[string]any{
+		"ok":                      true,
+		"preset":                  saved,
+		"inherited":               false,
+		"agyAllowCommands":        allowOut,
+		"agyBuiltInAllowCommands": agyPlanBuiltInAllowCommands(),
+	})
 }
 
 func (s *Server) handleWorkflowsList(w http.ResponseWriter, r *http.Request) {
@@ -363,16 +413,21 @@ func (s *Server) handleWorkflowUnitAction(w http.ResponseWriter, r *http.Request
 func (s *Server) handleWorkflowPermission(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	var body struct {
-		PermID string `json:"permId"`
-		Allow  bool   `json:"allow"`
-		Note   string `json:"note"`
+		PermID    string `json:"permId"`
+		Allow     bool   `json:"allow"`
+		Permanent bool   `json:"permanent"`
+		Note      string `json:"note"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&body); err != nil {
 		writeErr(w, http.StatusBadRequest, "请求格式不对")
 		return
 	}
-	if err := s.workflows.respondPermission(id, body.PermID, body.Allow, body.Note); err != nil {
-		writeErr(w, http.StatusNotFound, err.Error())
+	if err := s.workflows.respondPermission(id, body.PermID, body.Allow, body.Permanent, body.Note); err != nil {
+		code := http.StatusInternalServerError
+		if errors.Is(err, os.ErrNotExist) {
+			code = http.StatusNotFound
+		}
+		writeErr(w, code, err.Error())
 		return
 	}
 	writeJSON(w, map[string]bool{"ok": true})

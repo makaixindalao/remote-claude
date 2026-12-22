@@ -135,7 +135,7 @@ function Routes({ hash }: { hash: string }) {
     case 'project':
       return <ProjectView key={route.project} project={route.project} />
     case 'workflow':
-      return <WorkflowView key={route.id} id={route.id} />
+      return <WorkflowView key={route.id} id={route.id} initialUnit={route.unit} />
     case 'session':
       return <SessionView key={route.id} project={route.project} id={route.id} agent={route.agent} />
     case 'chat':

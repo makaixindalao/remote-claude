@@ -462,8 +462,9 @@ type WorkflowTask struct {
 	Messages         map[string][]WorkflowMsg      `json:"messages"`                   // key = channel ("pm" | "architect" | unitID)
 	ChannelActivity  map[string]string             `json:"channelActivity,omitempty"`  // key = channel；仅该频道正在执行 turn 时存在
 	ChannelStartedAt map[string]int64              `json:"channelStartedAt,omitempty"` // key = channel；该频道当前活跃 turn 的开始时间(ms)
-	ChannelSubagents map[string][]WorkflowSubagent `json:"channelSubagents,omitempty"` // key = channel ("pm" | "architect")；非单元角色派生的原生子代理
-	Permissions      []*WorkflowPermissionReq      `json:"permissions,omitempty"`      // 待处理的结构化权限审批请求
+	ChannelSubagents     map[string][]WorkflowSubagent `json:"channelSubagents,omitempty"`     // key = channel ("pm" | "architect")；非单元角色派生的原生子代理
+	Permissions          []*WorkflowPermissionReq      `json:"permissions,omitempty"`          // 待处理的结构化权限审批请求
+	TempAgyAllowCommands []string                      `json:"tempAgyAllowCommands,omitempty"` // 仅本次任务有效的 AGY 临时放行命令前缀
 
 	CreatedAt int64 `json:"createdAt"`
 	UpdatedAt int64 `json:"updatedAt"`
@@ -665,16 +666,18 @@ type WorkflowMsg struct {
 
 // WorkflowPermissionReq 来自原生流式通道的结构化权限审批请求
 type WorkflowPermissionReq struct {
-	ID        string          `json:"id"`
-	TaskID    string          `json:"taskId"`
-	UnitID    string          `json:"unitId,omitempty"`
-	RunID     string          `json:"runId"`
-	Role      string          `json:"role"`
-	Agent     string          `json:"agent"`
-	Tool      string          `json:"tool"`
-	Summary   string          `json:"summary"`
-	Detail    json.RawMessage `json:"detail,omitempty"`
-	CreatedAt int64           `json:"createdAt"`
+	ID           string          `json:"id"`
+	TaskID       string          `json:"taskId"`
+	UnitID       string          `json:"unitId,omitempty"`
+	RunID        string          `json:"runId"`
+	Role         string          `json:"role"`
+	Agent        string          `json:"agent"`
+	Tool         string          `json:"tool"`
+	Summary      string          `json:"summary"`
+	Detail       json.RawMessage `json:"detail,omitempty"`
+	AllowRules   []string        `json:"allowRules,omitempty"`   // 拟放行的命令前缀列表（AGY 交互式放行使用）
+	CanPermanent bool            `json:"canPermanent,omitempty"` // 是否支持「永久放行」写入全局工作流白名单
+	CreatedAt    int64           `json:"createdAt"`
 }
 
 // WorkflowEvent 审计时间线与 WebSocket 增量推送事件
@@ -986,6 +989,33 @@ func (t *WorkflowTask) channelActiveStartedAt(ch string) int64 {
 	return 0
 }
 
+// planBlockStart 返回回复里真正的 <wf-plan> 规划块起点：取最后一个独占行首的开标签。
+// 架构师常在正文里顺口提到 `<wf-plan>`（行内），按第一次出现截断会把说明文字切成半句；
+// 没有行首开标签时，只认后面跟着闭标签的那一个（同 extractTaggedBlock 取最后一块），都没有返回 -1。
+func planBlockStart(text string) int {
+	const openTag = "<wf-plan>"
+	last := -1
+	for i := 0; i < len(text); {
+		j := strings.Index(text[i:], openTag)
+		if j < 0 {
+			break
+		}
+		pos := i + j
+		lineStart := strings.LastIndexByte(text[:pos], '\n') + 1
+		if strings.TrimSpace(text[lineStart:pos]) == "" {
+			last = pos
+		}
+		i = pos + len(openTag)
+	}
+	if last >= 0 {
+		return last
+	}
+	if end := strings.LastIndex(text, "</wf-plan>"); end >= 0 {
+		return strings.LastIndex(text[:end], openTag)
+	}
+	return -1
+}
+
 func extractLiveNote(msgs []WorkflowMsg) string {
 	for i := len(msgs) - 1; i >= 0; i-- {
 		m := msgs[i]
@@ -996,7 +1026,7 @@ func extractLiveNote(msgs []WorkflowMsg) string {
 		if txt == "" {
 			continue
 		}
-		if idx := strings.Index(txt, "<wf-plan>"); idx >= 0 {
+		if idx := planBlockStart(txt); idx >= 0 {
 			txt = strings.TrimSpace(txt[:idx])
 		}
 		if txt == "" {
@@ -1231,9 +1261,11 @@ func validatePlanDAG(plan *ArchitectPlanDoc) error {
 		u.FeatureID = fid
 		u.Title = strings.TrimSpace(u.Title)
 		cleanedDeps := make([]string, 0, len(u.DependsOn))
+		seenDep := make(map[string]bool, len(u.DependsOn))
 		for _, d := range u.DependsOn {
 			d = strings.TrimSpace(d)
-			if d != "" {
+			if d != "" && !seenDep[d] {
+				seenDep[d] = true
 				cleanedDeps = append(cleanedDeps, d)
 			}
 		}

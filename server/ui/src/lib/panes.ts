@@ -20,6 +20,7 @@ export type Layout = {
   recent: string[] // 最近用过的栏，新的在前：关掉当前栏回到上一个，按方向换栏时两个都挨着就去刚才那个
   zoom: boolean // 当前栏放大到占满，别的先藏着
   seq: number
+  navTick?: Record<string, number> // 每次复用已有 workflow 分栏导航时递增，驱动同 ?unit= 重复定位
 }
 
 const KEY = 'rcweb.panes'
@@ -91,7 +92,18 @@ function adopt(s: Layout, h: string): Layout {
   if (s.hash[s.focus] === h) return s
   const key = routeKey(h)
   const open = leaves(s.root).find((p) => p !== s.focus && routeKey(s.hash[p]) === key)
-  return open ? focused(s, open) : { ...s, hash: { ...s.hash, [s.focus]: h } }
+  if (open) {
+    const next = focused(s, open)
+    const r = parseHash(h)
+    // 编排任务已开在目标栏时，始终同步完整 workflow hash（含新增/变更/清空 ?unit=），并递增 navTick 支持同 unit 重复聚焦
+    if (r.name === 'workflow') {
+      const nextHash = s.hash[open] !== h ? { ...s.hash, [open]: h } : s.hash
+      const nextTick = r.unit ? { ...s.navTick, [open]: (s.navTick?.[open] ?? 0) + 1 } : s.navTick
+      return { ...next, hash: nextHash, navTick: nextTick }
+    }
+    return next
+  }
+  return { ...s, hash: { ...s.hash, [s.focus]: h } }
 }
 
 // 打开页面、换机器时：存着的布局拿回来，地址栏里是什么当前栏就开什么

@@ -38,11 +38,20 @@ type wfChannelTurn struct {
 	interrupted *atomic.Bool
 }
 
+type wfSessionMeta struct {
+	agent    string
+	permMode string
+}
+
 type wfPermEntry struct {
-	taskID  string
-	unitID  string
-	channel string
-	resolve func(bool, string)
+	taskID       string
+	unitID       string
+	channel      string
+	agent        string
+	allowRules   []string
+	canPermanent bool
+	planMode     bool
+	resolve      func(allow bool, permanent bool, note string)
 }
 
 type workflowHub struct {
@@ -59,9 +68,11 @@ type workflowHub struct {
 	mu             sync.Mutex
 	taskRoots      map[string]*wfTaskRoot     // taskID -> shared root ctx/cancel
 	unitActive     map[string]*wfUnitHandle   // taskID:unitID -> active runner or takeover-chat handle
-	sessions       map[string]StreamSession   // taskID:channel -> live pipe session
-	sessLocks      map[string]*sync.Mutex     // taskID:channel -> singleflight lock
-	perms          map[string]wfPermEntry     // permID -> resolver & ownership
+	sessions        map[string]StreamSession   // taskID:channel -> live pipe session
+	sessionMeta     map[string]wfSessionMeta   // taskID:channel -> 实际启动时的 CLI 与规范化权限模式（防跨模式误复用）
+	sessLocks       map[string]*sync.Mutex     // taskID:channel -> singleflight lock
+	channelTurnSems map[string]chan struct{}   // taskID:channel -> 单频道串行 turn 闸门（保证排队追问在旧轮结束后再检查/重建会话）
+	perms           map[string]wfPermEntry     // permID -> resolver & ownership
 	taskWgs        map[string]*sync.WaitGroup // taskID -> active goroutines
 	taskOps        map[string]string          // taskID -> task-level exclusive op (delete | merge | pause | resume | cancel)
 	taskCancelling map[string]bool            // taskID -> 已完成停终端并正式提交取消/删除阶段（仅此时才阻断兄弟单元会话启动）
@@ -84,9 +95,11 @@ func newWorkflowHub(s *Server) *workflowHub {
 		ws:             newWfWSHub(),
 		taskRoots:      map[string]*wfTaskRoot{},
 		unitActive:     map[string]*wfUnitHandle{},
-		sessions:       map[string]StreamSession{},
-		sessLocks:      map[string]*sync.Mutex{},
-		perms:          map[string]wfPermEntry{},
+		sessions:        map[string]StreamSession{},
+		sessionMeta:     map[string]wfSessionMeta{},
+		sessLocks:       map[string]*sync.Mutex{},
+		channelTurnSems: map[string]chan struct{}{},
+		perms:           map[string]wfPermEntry{},
 		taskWgs:        map[string]*sync.WaitGroup{},
 		taskOps:        map[string]string{},
 		taskCancelling: map[string]bool{},
@@ -706,6 +719,27 @@ func (h *workflowHub) sessionLock(key string) *sync.Mutex {
 	return m
 }
 
+// acquireChannelTurn 为同一 (taskID, channel) 串行化 turn 执行：排队追问先等当前在途轮次完成，
+// 再进入并发槽位申请与 getOrStartSession，防止白名单变化时误关正在运行的会话。
+func (h *workflowHub) acquireChannelTurn(ctx context.Context, taskID, channel string) (func(), error) {
+	key := taskID + ":" + channel
+	h.mu.Lock()
+	sem := h.channelTurnSems[key]
+	if sem == nil {
+		sem = make(chan struct{}, 1)
+		h.channelTurnSems[key] = sem
+	}
+	h.mu.Unlock()
+
+	select {
+	case sem <- struct{}{}:
+		var once sync.Once
+		return func() { once.Do(func() { <-sem }) }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
 func (h *workflowHub) taskWG(taskID string) *sync.WaitGroup {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -885,7 +919,7 @@ func (h *workflowHub) shutdown() {
 	for _, sess := range h.sessions {
 		sessions = append(sessions, sess)
 	}
-	perms := make([]func(bool, string), 0, len(h.perms))
+	perms := make([]func(bool, bool, string), 0, len(h.perms))
 	for id, pe := range h.perms {
 		if pe.resolve != nil {
 			perms = append(perms, pe.resolve)
@@ -895,10 +929,11 @@ func (h *workflowHub) shutdown() {
 	h.taskRoots = map[string]*wfTaskRoot{}
 	h.unitActive = map[string]*wfUnitHandle{}
 	h.sessions = map[string]StreamSession{}
+	h.sessionMeta = map[string]wfSessionMeta{}
 	h.mu.Unlock()
 
 	for _, fn := range perms {
-		fn(false, "server shutdown")
+		fn(false, false, "server shutdown")
 	}
 	for _, fn := range cancels {
 		fn()
@@ -1126,17 +1161,85 @@ func (h *workflowHub) taskContext(taskID string) context.Context {
 	return ctx
 }
 
+func (h *workflowHub) effectiveAgyExtraAllow(taskID string, fallback *WorkflowTask) []string {
+	var perm []string
+	if h.s != nil {
+		perm = h.s.workflowAgyAllowCommands()
+	}
+	var temp []string
+	if fresh, ok := h.store.get(taskID); ok && fresh != nil {
+		temp = fresh.TempAgyAllowCommands
+	} else if fallback != nil {
+		temp = fallback.TempAgyAllowCommands
+	}
+	return mergeAgyAllowRules(perm, temp)
+}
+
+// effectiveAgyExtraAllowForMode 严格隔离沙箱边界：全局只读白名单与任务级 plan 临时放行仅应用于 --mode plan --sandbox，
+// 绝不静默注入无沙箱的 accept-edits / auto 开发会话。
+func (h *workflowHub) effectiveAgyExtraAllowForMode(taskID string, fallback *WorkflowTask, permMode string) []string {
+	if permMode != "plan" {
+		return nil
+	}
+	return h.effectiveAgyExtraAllow(taskID, fallback)
+}
+
+func normalizeSessionPermMode(agent, mode string) string {
+	norm, err := normalizeWorkflowPermissionMode(agent, mode, false)
+	if err == nil {
+		return norm
+	}
+	return strings.TrimSpace(mode)
+}
+
 func (h *workflowHub) getOrStartSession(ctx context.Context, task *WorkflowTask, channel, role, unitID, workDir, resumeID string, ep RoleEndpoint) (StreamSession, *WorkflowRun, error) {
 	key := task.ID + ":" + channel
 	slock := h.sessionLock(key)
 	slock.Lock()
 	defer slock.Unlock()
 
+	wantAgent := normAgent(ep.Agent)
+	wantPerm := normalizeSessionPermMode(wantAgent, ep.PermissionMode)
+	ep.PermissionMode = wantPerm
+	isAgyPlan := wantAgent == agentAgy && wantPerm == "plan"
+	desiredAgyAllow := h.effectiveAgyExtraAllowForMode(task.ID, task, wantPerm)
+
 	h.mu.Lock()
 	existing := h.sessions[key]
+	meta, hasMeta := h.sessionMeta[key]
 	h.mu.Unlock()
+	// 防止跨 CLI 切换（例如 claude -> agy）时把旧 CLI 的 sessionID 传给新 CLI 的 --resume，
+	// 无论旧会话当前是否仍在运行，都按运行态 meta 与持久化 Runs 校验归属 agent。
+	if resumeID != "" {
+		if existing != nil && hasMeta && meta.agent != wantAgent {
+			resumeID = ""
+		} else {
+			var runs []*WorkflowRun
+			if fresh, ok := h.store.get(task.ID); ok && fresh != nil {
+				runs = fresh.Runs
+			} else if task != nil {
+				runs = task.Runs
+			}
+			for i := len(runs) - 1; i >= 0; i-- {
+				r := runs[i]
+				if r.NativeSessionID == resumeID && r.Agent != "" {
+					if normAgent(r.Agent) != wantAgent {
+						resumeID = ""
+					}
+					break
+				}
+			}
+		}
+	}
 	if existing != nil {
-		if existing.Alive() && (workDir == "" || existing.WorkDir() == workDir) {
+		modeOK := !hasMeta || (meta.agent == wantAgent && meta.permMode == wantPerm)
+		allowOK := true
+		if modeOK && isAgyPlan {
+			if ac, ok := existing.(agyAllowChecker); ok && !ac.ExtraAllowMatches(desiredAgyAllow) {
+				allowOK = false
+			}
+		}
+		if existing.Alive() && (workDir == "" || existing.WorkDir() == workDir) && modeOK && allowOK {
 			var run *WorkflowRun
 			if fresh, ok := h.store.get(task.ID); ok {
 				for i := len(fresh.Runs) - 1; i >= 0; i-- {
@@ -1149,7 +1252,11 @@ func (h *workflowHub) getOrStartSession(ctx context.Context, task *WorkflowTask,
 			}
 			return existing, run, nil
 		}
-		// 已死亡或工作目录变化（如架构师切到集成 worktree、单元切到新 attempt）：驱逐旧会话再重建
+		// 仅在同 CLI 重建（权限模式或白名单变更）时沿用原 sessionID 续接，避免跨 CLI 复用 sessionID
+		if (!modeOK || !allowOK) && (!hasMeta || meta.agent == wantAgent) && resumeID == "" && existing.SessionID() != "" {
+			resumeID = existing.SessionID()
+		}
+		// 已死亡、工作目录变化、权限模式切换或 AGY 白名单更新：驱逐旧会话再按最新配置重建
 		h.closeSession(task.ID, channel)
 	}
 
@@ -1297,21 +1404,39 @@ func (h *workflowHub) getOrStartSession(ctx context.Context, task *WorkflowTask,
 				h.broadcastTask(t)
 			}
 		},
-		OnPermission: func(req WorkflowPermissionReq, respond func(allow bool, note string)) {
+		OnPermission: func(req WorkflowPermissionReq, respond func(allow bool, permanent bool, note string)) {
 			h.mu.Lock()
 			if h.taskCancelling[task.ID] {
 				h.mu.Unlock()
-				respond(false, "task deleting")
+				respond(false, false, "task deleting")
 				return
 			}
-			h.perms[req.ID] = wfPermEntry{taskID: task.ID, unitID: unitID, channel: channel, resolve: respond}
+			h.perms[req.ID] = wfPermEntry{
+				taskID:       task.ID,
+				unitID:       unitID,
+				channel:      channel,
+				agent:        req.Agent,
+				allowRules:   append([]string(nil), req.AllowRules...),
+				canPermanent: req.CanPermanent,
+				planMode:     ep.PermissionMode == "plan",
+				resolve:      respond,
+			}
 			h.mu.Unlock()
 			if t, err := h.store.update(task.ID, 0, func(t *WorkflowTask) error {
 				t.Permissions = append(t.Permissions, &req)
+				waitText := "等待权限审批: " + req.Tool
+				if len(req.AllowRules) > 0 {
+					waitText = "等待权限审批: " + strings.Join(req.AllowRules, ", ")
+				}
 				if unitID != "" {
 					if u := t.findUnit(unitID); u != nil {
-						u.Activity = "等待权限审批: " + req.Tool
+						u.Activity = waitText
 					}
+				} else {
+					if t.ChannelActivity == nil {
+						t.ChannelActivity = map[string]string{}
+					}
+					t.ChannelActivity[channel] = waitText
 				}
 				return nil
 			}); err == nil && t != nil {
@@ -1321,7 +1446,7 @@ func (h *workflowHub) getOrStartSession(ctx context.Context, task *WorkflowTask,
 				h.mu.Lock()
 				delete(h.perms, req.ID)
 				h.mu.Unlock()
-				respond(false, "task unavailable")
+				respond(false, false, "task unavailable")
 			}
 		},
 	}
@@ -1331,15 +1456,26 @@ func (h *workflowHub) getOrStartSession(ctx context.Context, task *WorkflowTask,
 		return nil, run, err
 	}
 
+	// closeSession 等待旧进程退出期间全局/临时白名单可能已变更，启动前重新读取最新权威快照
+	desiredAgyAllow = h.effectiveAgyExtraAllowForMode(task.ID, task, wantPerm)
+	var refreshAgyAllow func() []string
+	if isAgyPlan {
+		taskIDCopy := task.ID
+		refreshAgyAllow = func() []string {
+			return h.effectiveAgyExtraAllow(taskIDCopy, nil)
+		}
+	}
 	sess, err := h.factory.StartStream(ctx, StreamStartOpts{
-		TaskID:   task.ID,
-		UnitID:   unitID,
-		RunID:    runID,
-		Role:     role,
-		WorkDir:  workDir,
-		ResumeID: resumeID,
-		Endpoint: ep,
-		CB:       cb,
+		TaskID:               task.ID,
+		UnitID:               unitID,
+		RunID:                runID,
+		Role:                 role,
+		WorkDir:              workDir,
+		ResumeID:             resumeID,
+		Endpoint:             ep,
+		AgyExtraAllow:        desiredAgyAllow,
+		AgyRefreshExtraAllow: refreshAgyAllow,
+		CB:                   cb,
 	})
 	if err != nil {
 		if t, uerr := h.store.update(task.ID, 0, func(t *WorkflowTask) error {
@@ -1367,6 +1503,7 @@ func (h *workflowHub) getOrStartSession(ctx context.Context, task *WorkflowTask,
 		return nil, run, errors.New("任务或单元状态已变更，终止新会话注册")
 	}
 	h.sessions[key] = sess
+	h.sessionMeta[key] = wfSessionMeta{agent: wantAgent, permMode: wantPerm}
 	h.mu.Unlock()
 
 	_, _ = h.store.update(task.ID, 0, func(t *WorkflowTask) error {
@@ -1391,7 +1528,7 @@ func (h *workflowHub) getOrStartSession(ctx context.Context, task *WorkflowTask,
 	return sess, run, nil
 }
 
-func (h *workflowHub) clearPermsLocked(match func(wfPermEntry) bool, reason string) (resolvers []func(bool, string), removedIDs map[string]bool) {
+func (h *workflowHub) clearPermsLocked(match func(wfPermEntry) bool, reason string) (resolvers []func(bool, bool, string), removedIDs map[string]bool) {
 	removedIDs = map[string]bool{}
 	for id, pe := range h.perms {
 		if match(pe) {
@@ -1439,12 +1576,13 @@ func (h *workflowHub) closeSessionIfSame(taskID, channel string, expected Stream
 		return
 	}
 	delete(h.sessions, key)
+	delete(h.sessionMeta, key)
 	resolvers, removedIDs := h.clearPermsLocked(func(pe wfPermEntry) bool {
 		return pe.taskID == taskID && pe.channel == channel
 	}, "session closed")
 	h.mu.Unlock()
 	for _, fn := range resolvers {
-		fn(false, "session closed")
+		fn(false, false, "session closed")
 	}
 	if sess != nil {
 		_ = sess.Close()
@@ -1530,6 +1668,11 @@ func (h *workflowHub) sendTurnManagedWithPromptFn(ctx context.Context, task *Wor
 		ownTok := h.beginChannelActivity(task.ID, channel, "排队等待执行…")
 		defer h.clearChannelActivity(task.ID, channel, ownTok)
 	}
+	releaseChannelTurn, err := h.acquireChannelTurn(ctx, task.ID, channel)
+	if err != nil {
+		return StreamTurnResult{IsError: true, Error: err.Error()}, err
+	}
+	defer releaseChannelTurn()
 	if err := h.slots.acquire(ctx, task.RoleConfig.MaxConcurrentAgents); err != nil {
 		return StreamTurnResult{IsError: true, Error: err.Error()}, err
 	}
@@ -2084,7 +2227,8 @@ func (h *workflowHub) runAdHocRoleTurnRegistered(ctx context.Context, turn *wfCh
 	}
 }
 
-func (h *workflowHub) respondPermission(taskID, permID string, allow bool, note string) error {
+func (h *workflowHub) respondPermission(taskID, permID string, allow, permanent bool, note string) error {
+	// 原子认领该审批记录的处理权，确保并发批准/拒绝/取消互斥，绝不在拒绝胜出后留下永久白名单
 	h.mu.Lock()
 	pe, has := h.perms[permID]
 	if !has || pe.taskID != taskID {
@@ -2092,10 +2236,28 @@ func (h *workflowHub) respondPermission(taskID, permID string, allow bool, note 
 		return os.ErrNotExist
 	}
 	delete(h.perms, permID)
+	wantPersistPermanent := allow && permanent && pe.canPermanent && pe.agent == agentAgy && len(pe.allowRules) > 0
+	rulesToPersist := append([]string(nil), pe.allowRules...)
 	h.mu.Unlock()
-	if pe.resolve != nil {
-		pe.resolve(allow, note)
+
+	if wantPersistPermanent && h.s != nil {
+		if _, err := h.s.addWorkflowAgyAllowCommands(rulesToPersist); err != nil {
+			// 持久化失败时恢复待审批条目（除非任务已进入取消阶段）
+			h.mu.Lock()
+			cancelling := h.taskCancelling[taskID]
+			if !cancelling {
+				h.perms[permID] = pe
+			}
+			h.mu.Unlock()
+			if cancelling && pe.resolve != nil {
+				pe.resolve(false, false, "task cancelling")
+			}
+			return fmt.Errorf("保存永久白名单失败: %w", err)
+		}
 	}
+
+	appliedPermanent := allow && permanent && pe.canPermanent
+	isPlanScope := pe.planMode || pe.canPermanent
 	t, err := h.store.update(taskID, 0, func(t *WorkflowTask) error {
 		out := t.Permissions[:0]
 		for _, p := range t.Permissions {
@@ -2104,21 +2266,29 @@ func (h *workflowHub) respondPermission(taskID, permID string, allow bool, note 
 			}
 		}
 		t.Permissions = out
+		if allow && !appliedPermanent && isPlanScope && pe.agent == agentAgy && len(pe.allowRules) > 0 {
+			t.TempAgyAllowCommands = mergeAgyAllowRules(t.TempAgyAllowCommands, pe.allowRules)
+		}
+		act := "权限已拒绝"
+		if allow {
+			act = "权限已批准，继续执行"
+		}
 		if pe.unitID != "" {
 			if u := t.findUnit(pe.unitID); u != nil && strings.HasPrefix(u.Activity, "等待权限审批") {
-				if allow {
-					u.Activity = "权限已批准，继续执行"
-				} else {
-					u.Activity = "权限已拒绝"
-				}
+				u.Activity = act
 			}
+		} else if t.ChannelActivity != nil && strings.HasPrefix(t.ChannelActivity[pe.channel], "等待权限审批") {
+			t.ChannelActivity[pe.channel] = act
 		}
 		return nil
 	})
+	if pe.resolve != nil {
+		pe.resolve(allow, appliedPermanent, note)
+	}
 	if err != nil {
 		return err
 	}
-	h.emit(taskID, "permission.resolved", pe.channel, map[string]any{"id": permID, "allow": allow})
+	h.emit(taskID, "permission.resolved", pe.channel, map[string]any{"id": permID, "allow": allow, "permanent": appliedPermanent})
 	h.broadcastTask(t)
 	return nil
 }
@@ -3577,11 +3747,12 @@ func (h *workflowHub) runReviewAndConverge(ctx context.Context, task *WorkflowTa
 			h.updateSingleReview(task.ID, unitID, gen, codingRoundNum, &rv)
 
 			out, runErr := h.factory.RunHeadlessJSON(ctx, HeadlessReviewOpts{
-				WorkDir:  snapDir,
-				Endpoint: sl.Role,
-				Prompt:   prompt,
-				Schema:   wfReviewSchemaJSON,
-				Timeout:  15 * time.Minute,
+				WorkDir:       snapDir,
+				Endpoint:      sl.Role,
+				Prompt:        prompt,
+				Schema:        wfReviewSchemaJSON,
+				Timeout:       15 * time.Minute,
+				AgyExtraAllow: h.effectiveAgyExtraAllow(task.ID, task),
 			})
 			rv.FinishedAt = time.Now().UnixMilli()
 			if out.RawLog != "" {
@@ -3889,11 +4060,12 @@ func (h *workflowHub) arbitrateRedesign(ctx context.Context, task *WorkflowTask,
 		}
 	}
 	out, err := h.factory.RunHeadlessJSON(ctx, HeadlessReviewOpts{
-		WorkDir:  workDir,
-		Endpoint: task.RoleConfig.Architect,
-		Prompt:   buildArchitectArbitrationPrompt(task, u, rd),
-		Schema:   wfArbitrationSchemaJSON,
-		Timeout:  5 * time.Minute,
+		WorkDir:       workDir,
+		Endpoint:      task.RoleConfig.Architect,
+		Prompt:        buildArchitectArbitrationPrompt(task, u, rd),
+		Schema:        wfArbitrationSchemaJSON,
+		Timeout:       5 * time.Minute,
+		AgyExtraAllow: h.effectiveAgyExtraAllow(task.ID, task),
 	})
 	if err != nil {
 		log.Printf("workflow 架构师仲裁调用失败: %v", err)
@@ -4382,11 +4554,12 @@ func (h *workflowHub) runIntegrationAndAcceptance(taskID string) {
 		return
 	}
 	out, runErr := h.factory.RunHeadlessJSON(ctx, HeadlessReviewOpts{
-		WorkDir:  intDir,
-		Endpoint: t.RoleConfig.Architect,
-		Prompt:   buildArchitectFinalAcceptancePrompt(t, specText, diffStat, diffPatch, intLog),
-		Schema:   finalAcceptanceSchema,
-		Timeout:  10 * time.Minute,
+		WorkDir:       intDir,
+		Endpoint:      t.RoleConfig.Architect,
+		Prompt:        buildArchitectFinalAcceptancePrompt(t, specText, diffStat, diffPatch, intLog),
+		Schema:        finalAcceptanceSchema,
+		Timeout:       10 * time.Minute,
+		AgyExtraAllow: h.effectiveAgyExtraAllow(t.ID, t),
 	})
 	h.slots.release()
 	if ctx.Err() != nil {
@@ -4970,6 +5143,7 @@ func (h *workflowHub) cancelActiveForTask(taskID string) {
 		if strings.HasPrefix(k, prefix) {
 			toClose = append(toClose, sess)
 			delete(h.sessions, k)
+			delete(h.sessionMeta, k)
 		}
 	}
 	resolvers, removedIDs := h.clearPermsLocked(func(pe wfPermEntry) bool {
@@ -4978,7 +5152,7 @@ func (h *workflowHub) cancelActiveForTask(taskID string) {
 	h.mu.Unlock()
 
 	for _, fn := range resolvers {
-		fn(false, "task cancelled")
+		fn(false, false, "task cancelled")
 	}
 	for _, fn := range cancels {
 		fn()
@@ -5659,7 +5833,7 @@ func (h *workflowHub) cancelUnit(taskID, unitID string) error {
 	h.mu.Unlock()
 
 	for _, fn := range resolvers {
-		fn(false, "unit cancelled")
+		fn(false, false, "unit cancelled")
 	}
 	h.pruneTaskPerms(taskID, removedIDs)
 

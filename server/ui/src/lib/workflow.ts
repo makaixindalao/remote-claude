@@ -227,6 +227,8 @@ export type WorkflowPermissionReq = {
   tool: string
   summary: string
   detail?: unknown
+  allowRules?: string[]
+  canPermanent?: boolean
   createdAt: number
 }
 
@@ -273,6 +275,7 @@ export type WorkflowTask = {
   channelStartedAt?: Record<string, number>
   channelSubagents?: Record<string, WorkflowSubagent[]>
   permissions?: WorkflowPermissionReq[]
+  tempAgyAllowCommands?: string[]
   createdAt: number
   updatedAt: number
   archivedAt?: number
@@ -580,14 +583,39 @@ export function unitMicroSteps(status: string): [number, number, number, number]
 
 export const workflowApi = {
   getPreset: (project = '') =>
-    api<{ project: string; inherited: boolean; preset: WorkflowPresetConfig; agents: Agent[]; useReclaude: boolean }>(
-      `/api/workflows/presets${project ? `?project=${encodeURIComponent(project)}` : ''}`,
-    ),
-  savePreset: (project: string, preset: WorkflowPresetConfig, reset = false) =>
-    api<{ ok: boolean; preset: WorkflowPresetConfig; inherited: boolean }>('/api/workflows/presets', {
+    api<{
+      project: string
+      inherited: boolean
+      preset: WorkflowPresetConfig
+      agyAllowCommands?: string[]
+      agyBuiltInAllowCommands?: string[]
+      agents: Agent[]
+      useReclaude: boolean
+    }>(`/api/workflows/presets${project ? `?project=${encodeURIComponent(project)}` : ''}`),
+  savePreset: (
+    project: string,
+    preset: WorkflowPresetConfig,
+    reset = false,
+    allowPatch?: { add?: string[]; remove?: string[]; replace?: string[] },
+  ) => {
+    const body: Record<string, unknown> = { project, preset, reset }
+    if (allowPatch?.replace !== undefined) {
+      body.agyAllowCommands = allowPatch.replace
+    } else if (allowPatch && ((allowPatch.add?.length ?? 0) > 0 || (allowPatch.remove?.length ?? 0) > 0)) {
+      if (allowPatch.add?.length) body.agyAllowAdd = allowPatch.add
+      if (allowPatch.remove?.length) body.agyAllowRemove = allowPatch.remove
+    }
+    return api<{
+      ok: boolean
+      preset: WorkflowPresetConfig
+      inherited: boolean
+      agyAllowCommands?: string[]
+      agyBuiltInAllowCommands?: string[]
+    }>('/api/workflows/presets', {
       method: 'PUT',
-      body: { project, preset, reset },
-    }),
+      body,
+    })
+  },
   list: (project = '', filter?: 'active' | 'archived' | 'all') => {
     const params = new URLSearchParams()
     if (project) params.set('project', project)
@@ -639,10 +667,10 @@ export const workflowApi = {
       `/api/workflows/${encodeURIComponent(id)}/units/${encodeURIComponent(unitId)}/action`,
       { method: 'POST', body },
     ),
-  respondPermission: (id: string, permId: string, allow: boolean, note = '') =>
+  respondPermission: (id: string, permId: string, allow: boolean, note = '', permanent = false) =>
     api<{ ok: boolean }>(`/api/workflows/${encodeURIComponent(id)}/permission`, {
       method: 'POST',
-      body: { permId, allow, note },
+      body: { permId, allow, permanent, note },
     }),
   artifactText: async (id: string, artifactId: string): Promise<string> => {
     const { hostPath } = await import('@/lib/host')

@@ -62,7 +62,7 @@ import { agentLabel, type Agent } from '@/lib/agents'
 import { readLocal, writeLocal } from '@/lib/cache'
 import { timeAgo } from '@/lib/format'
 import { agentColor, toolColor } from '@/lib/palette'
-import { usePane } from '@/lib/panes'
+import { usePane, usePanes } from '@/lib/panes'
 import { href, navigate } from '@/lib/route'
 import { cn } from '@/lib/utils'
 import { useView, type ToolMode } from '@/lib/view'
@@ -103,11 +103,13 @@ type MobilePane = 'chat' | 'board' | 'waiting'
 
 const SPLIT_KEY = 'rcweb.wf.splitPct'
 
-export function WorkflowView({ id }: { id: string }) {
+export function WorkflowView({ id, initialUnit }: { id: string; initialUnit?: string }) {
   const { projectName } = useData()
   const { task, setTask, conn, error, refresh } = useWorkflowTask(id)
   const isMobile = useIsMobile()
   const pane = usePane()
+  const panes = usePanes()
+  const navTick = panes.navTick?.[pane.id] ?? 0
   const compact = isMobile || pane.compact
 
   const [channel, setChannel] = useState<string>('pm')
@@ -119,6 +121,8 @@ export function WorkflowView({ id }: { id: string }) {
   const [mobilePane, setMobilePane] = useState<MobilePane>('chat')
   const [wrappingUp, setWrappingUp] = useState(false)
   const initTaskIdRef = useRef<string>('')
+  const prevInitialUnitRef = useRef<string | undefined>(initialUnit)
+  const prevNavTickRef = useRef<number>(navTick)
   const prevStatusRef = useRef<string>('')
   const navVersionRef = useRef(0)
 
@@ -130,16 +134,32 @@ export function WorkflowView({ id }: { id: string }) {
   const containerRef = useRef<HTMLDivElement>(null)
   const laneRefs = useRef<Record<string, HTMLDivElement | null>>({})
 
-  // 任务首次加载时自动聚焦到当前活跃角色频道（例如 planning 直接进架构师），并在 PM→架构 推进时自动跟随
+  // 任务首次加载时自动聚焦到指定单元或当前活跃角色频道，并在 PM→架构 推进时自动跟随
   useEffect(() => {
     if (!task) return
     if (initTaskIdRef.current !== task.id) {
       initTaskIdRef.current = task.id
       prevStatusRef.current = task.status
-      setChannel(preferredChannelForTask(task))
-      setLastUnitId('')
+      prevNavTickRef.current = navTick
+      const hasInitialUnit = Boolean(initialUnit && task.units.some((u) => u.id === initialUnit))
+      prevInitialUnitRef.current = hasInitialUnit ? initialUnit : undefined
+      setChannel(hasInitialUnit ? initialUnit! : preferredChannelForTask(task))
+      setLastUnitId(hasInitialUnit ? initialUnit! : '')
       setTab('chat')
+      if (hasInitialUnit && compact) setMobilePane('chat')
       return
+    }
+    const tickBumped = navTick !== prevNavTickRef.current
+    if (!initialUnit) {
+      prevInitialUnitRef.current = undefined
+      if (tickBumped) prevNavTickRef.current = navTick
+    } else if ((initialUnit !== prevInitialUnitRef.current || tickBumped) && task.units.some((u) => u.id === initialUnit)) {
+      prevInitialUnitRef.current = initialUnit
+      prevNavTickRef.current = navTick
+      setChannel(initialUnit)
+      setLastUnitId(initialUnit)
+      setTab('chat')
+      if (compact) setMobilePane('chat')
     }
     const prevStatus = prevStatusRef.current
     prevStatusRef.current = task.status
@@ -147,7 +167,7 @@ export function WorkflowView({ id }: { id: string }) {
       setChannel('architect')
       setTab('chat')
     }
-  }, [task, channel])
+  }, [task, channel, initialUnit, navTick, compact])
 
   // 当单元被删或重规划替换时回落到当前活跃角色频道
   useEffect(() => {
@@ -789,9 +809,10 @@ function LeftInspectorPane({
 
   const canMutateUnits = !isTaskArchived(task) && (task.status === 'executing' || task.status === 'paused')
 
-  const pendingPerms = (task.permissions ?? []).filter((p) =>
-    channel === 'pm' ? p.role === 'pm' || !p.unitId : channel === 'architect' ? p.role === 'architect' : p.unitId === channel,
-  )
+  const pendingPerms = (task.permissions ?? []).filter((p) => {
+    const permChannel = p.unitId || (p.role === 'architect' ? 'architect' : 'pm')
+    return permChannel === channel
+  })
 
   const pinnedUnit = selectedUnit ?? (lastUnitId ? task.units.find((u) => u.id === lastUnitId) ?? null : null)
   const pmActive = Boolean(task.channelActivity?.pm) || task.status === 'intake'
@@ -1459,6 +1480,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
     )
   }
 
+  const { body, plan } = splitPlanBlock(msg.text || '')
   return (
     <div className="space-y-1">
       <div className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
@@ -1467,20 +1489,77 @@ const ChatMessageRow = memo(function ChatMessageRow({
         <span>{timeAgo(msg.at)}</span>
         {msg.streaming && <Loader2Icon className="size-3 animate-spin text-(--rc-running)" />}
       </div>
-      <div className="min-w-0">
-        <Markdown text={msg.text || (msg.streaming ? '…' : '')} streaming={msg.streaming} className="text-sm leading-relaxed" />
+      <div className="min-w-0 space-y-2">
+        {(body || !plan) && (
+          <Markdown text={body || (msg.streaming ? '…' : '')} streaming={msg.streaming} className="text-sm leading-relaxed" />
+        )}
+        {plan && <PlanBlockFold raw={plan.raw} closed={plan.closed} />}
       </div>
     </div>
   )
 })
 
+// 架构师回复末尾的 <wf-plan> 是给引擎解析的机读 JSON（动辄几十 KB），直接按 Markdown 渲染会把对话刷成一大片 JSON：
+// 对话里只留它前后的说明文字，JSON 收进默认折叠的块里（展开时才渲染），结构化方案看「产物」里的 02-arch.md / 03-plan.json。
+// 规划块起点取最后一个独占行首的 <wf-plan>：正文里行内提到的 `<wf-plan>` 不算（与服务端 planBlockStart 同规则）。
+function planBlockStart(text: string): number {
+  let last = -1
+  for (const m of text.matchAll(/(^|\n)[ \t]*<wf-plan>/g)) last = m.index + m[0].length - '<wf-plan>'.length
+  if (last >= 0) return last
+  const end = text.lastIndexOf('</wf-plan>')
+  return end >= 0 ? text.lastIndexOf('<wf-plan>', end) : -1
+}
+
+function splitPlanBlock(text: string): { body: string; plan: { raw: string; closed: boolean } | null } {
+  const open = planBlockStart(text)
+  if (open < 0) return { body: text, plan: null }
+  const start = open + '<wf-plan>'.length
+  const close = text.indexOf('</wf-plan>', start)
+  const raw = (close >= 0 ? text.slice(start, close) : text.slice(start)).trim()
+  const after = close >= 0 ? text.slice(close + '</wf-plan>'.length).trim() : ''
+  const body = [text.slice(0, open).trim(), after].filter(Boolean).join('\n\n')
+  return { body, plan: { raw, closed: close >= 0 } }
+}
+
+function PlanBlockFold({ raw, closed }: { raw: string; closed: boolean }) {
+  const [open, setOpen] = useState(false)
+  const size = raw.length >= 1024 ? `${(raw.length / 1024).toFixed(1)} KB` : `${raw.length} 字符`
+  return (
+    <details
+      open={open}
+      onToggle={(e) => setOpen(e.currentTarget.open)}
+      className="rounded-lg border border-dashed bg-muted/20 px-3 py-1.5 text-xs text-muted-foreground"
+    >
+      <summary className="cursor-pointer select-none">
+        {closed ? `规划块 <wf-plan>（JSON · ${size}），拆分结果见「产物」` : `正在输出规划块 <wf-plan>…（${size}）`}
+      </summary>
+      {open && (
+        <pre className="mt-1.5 max-h-96 overflow-auto font-mono text-[11px] leading-relaxed break-all whitespace-pre-wrap">{raw}</pre>
+      )}
+    </details>
+  )
+}
+
 function PermissionBanner({ taskId, perm, onJump }: { taskId: string; perm: WorkflowPermissionReq; onJump?: () => void }) {
   const [busy, setBusy] = useState(false)
-  const decide = async (allow: boolean) => {
+  const rules = perm.allowRules ?? []
+  const hasAllowRules = rules.length > 0
+  const supportsPermanent = Boolean(perm.canPermanent && hasAllowRules)
+  const decide = async (allow: boolean, permanent = false) => {
     setBusy(true)
     try {
-      await workflowApi.respondPermission(taskId, perm.id, allow)
-      toast.success(allow ? '已放行操作' : '已拒绝操作')
+      await workflowApi.respondPermission(taskId, perm.id, allow, '', permanent)
+      if (!allow) {
+        toast.success('已拒绝操作')
+      } else if (permanent) {
+        toast.success('已永久放行并写入全局只读白名单，正在恢复继续执行')
+      } else if (supportsPermanent) {
+        toast.success('已临时放行（本次任务有效），正在恢复继续执行')
+      } else if (hasAllowRules) {
+        toast.success('已在本会话放行上述命令前缀，正在恢复继续执行')
+      } else {
+        toast.success('已放行操作')
+      }
     } catch (e) {
       toast.error(e instanceof Error ? e.message : String(e))
     } finally {
@@ -1505,14 +1584,56 @@ function PermissionBanner({ taskId, perm, onJump }: { taskId: string; perm: Work
           <AgentBadge agent={perm.agent} />
         </div>
       </div>
-      <p className="mt-1.5 font-mono text-foreground break-all">{perm.summary}</p>
-      <div className="mt-2.5 flex justify-end gap-2">
-        <Button size="xs" variant="outline" disabled={busy} onClick={() => void decide(false)}>
-          <XIcon className="size-3" /> 拒绝
-        </Button>
-        <Button size="xs" variant="default" disabled={busy} onClick={() => void decide(true)}>
-          <CheckIcon className="size-3" /> 允许执行
-        </Button>
+      <p className="mt-1.5 rounded-md bg-muted/45 px-2.5 py-1.5 font-mono text-foreground break-all">{perm.summary}</p>
+      {hasAllowRules && (
+        <div className="mt-2 space-y-1 text-[11px] text-muted-foreground">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span>拟放行命令前缀：</span>
+            {rules.map((r) => (
+              <code key={r} className="rounded bg-muted px-1.5 py-0.5 font-mono text-foreground ring-1 ring-border">
+                {r}
+              </code>
+            ))}
+          </div>
+          <p>
+            {supportsPermanent
+              ? '临时放行仅本次编排任务有效；永久放行将写入全局工作流只读白名单并自动恢复继续执行。'
+              : '本会话放行仅在当前开发会话内允许上述命令前缀（不写入全局只读白名单）并自动恢复继续执行。'}
+          </p>
+        </div>
+      )}
+      <div className="mt-2.5 flex flex-wrap items-center gap-2">
+        {supportsPermanent && (
+          <Button
+            size="xs"
+            variant="outline"
+            disabled={busy}
+            title={`写入全局工作流只读白名单（${rules.join('、')}），以后所有编排任务的 plan 只读阶段自动允许`}
+            onClick={() => void decide(true, true)}
+          >
+            <ShieldCheckIcon className="size-3" /> 永久放行
+          </Button>
+        )}
+        <div className="ml-auto flex items-center gap-2">
+          <Button size="xs" variant="outline" disabled={busy} onClick={() => void decide(false, false)}>
+            <XIcon className="size-3" /> 拒绝
+          </Button>
+          <Button
+            size="xs"
+            variant="default"
+            disabled={busy}
+            title={
+              supportsPermanent
+                ? '仅对当前编排任务生效，不写入全局配置'
+                : hasAllowRules
+                  ? '仅对当前开发会话生效，不写入全局配置'
+                  : undefined
+            }
+            onClick={() => void decide(true, false)}
+          >
+            <CheckIcon className="size-3" /> {supportsPermanent ? '临时放行' : hasAllowRules ? '本会话放行' : '允许执行'}
+          </Button>
+        </div>
       </div>
     </div>
   )
@@ -2937,7 +3058,7 @@ function formatClock(ts: number): string {
 }
 
 function cleanMilestonePreview(text: string): string {
-  const cut = text.indexOf('<wf-plan>')
+  const cut = planBlockStart(text)
   const body = (cut >= 0 ? text.slice(0, cut) : text).trim()
   return body.replace(/\n{3,}/g, '\n\n')
 }

@@ -394,3 +394,64 @@ func (s *Server) hasProjectWorkflowPreset(project string) bool {
 	st := s.settings.get()
 	return st.WorkflowProjects != nil && st.WorkflowProjects[project] != nil
 }
+
+// workflowAgyAllowCommands 读取全局永久放行的 AGY 额外命令前缀白名单（已过滤不合法项并去重）。
+func (s *Server) workflowAgyAllowCommands() []string {
+	if s == nil || s.settings == nil {
+		return nil
+	}
+	return filterValidAgyAllowRules(s.settings.get().WorkflowAgyAllowCommands)
+}
+
+// saveWorkflowAgyAllowCommands 覆盖保存全局永久放行的 AGY 命令前缀白名单（严格校验每一项）。
+func (s *Server) saveWorkflowAgyAllowCommands(raw []string) ([]string, error) {
+	cleaned, err := normalizeAgyAllowRules(raw)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.settings.update(func(st *Settings) {
+		st.WorkflowAgyAllowCommands = append([]string(nil), cleaned...)
+	}); err != nil {
+		return nil, err
+	}
+	return append([]string(nil), cleaned...), nil
+}
+
+// addWorkflowAgyAllowCommands 将新规则合并写入全局永久放行的 AGY 命令前缀白名单。
+func (s *Server) addWorkflowAgyAllowCommands(rules []string) ([]string, error) {
+	return s.patchWorkflowAgyAllowCommands(rules, nil)
+}
+
+// patchWorkflowAgyAllowCommands 以原子增量方式应用新增/删除规则，避免设置页保存过期快照覆盖其他页面刚追加的永久放行。
+func (s *Server) patchWorkflowAgyAllowCommands(addRaw, removeRaw []string) ([]string, error) {
+	add, err := normalizeAgyAllowRules(addRaw)
+	if err != nil {
+		return nil, err
+	}
+	remove, err := normalizeAgyAllowRules(removeRaw)
+	if err != nil {
+		return nil, err
+	}
+	if len(add) == 0 && len(remove) == 0 {
+		return s.workflowAgyAllowCommands(), nil
+	}
+	removeSet := make(map[string]bool, len(remove))
+	for _, r := range remove {
+		removeSet[r] = true
+	}
+	var updated []string
+	if err := s.settings.update(func(st *Settings) {
+		cur := filterValidAgyAllowRules(st.WorkflowAgyAllowCommands)
+		kept := make([]string, 0, len(cur))
+		for _, r := range cur {
+			if !removeSet[r] {
+				kept = append(kept, r)
+			}
+		}
+		updated = mergeAgyAllowRules(kept, add)
+		st.WorkflowAgyAllowCommands = append([]string(nil), updated...)
+	}); err != nil {
+		return nil, err
+	}
+	return append([]string(nil), updated...), nil
+}

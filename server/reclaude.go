@@ -62,8 +62,10 @@ type Settings struct {
 	// 语音输入：说话转成文字放进输入框（只存在主机上，所有机器共用，见 voice.go）
 	Voice *VoiceConfig `json:"voice,omitempty"`
 	// 多角色工作流默认角色预设（全局与按项目覆写，见 workflow_store.go）
-	Workflow         *WorkflowPresetConfig            `json:"workflow,omitempty"`
-	WorkflowProjects map[string]*WorkflowPresetConfig `json:"workflowProjects,omitempty"`
+	Workflow                 *WorkflowPresetConfig            `json:"workflow,omitempty"`
+	WorkflowProjects         map[string]*WorkflowPresetConfig `json:"workflowProjects,omitempty"`
+	// AGY 无头只读模式（plan）下用户永久放行的额外命令前缀（全局生效，见 workflow_runner.go / workflow_store.go）
+	WorkflowAgyAllowCommands []string `json:"workflowAgyAllowCommands,omitempty"`
 }
 
 type settingsStore struct {
@@ -94,6 +96,9 @@ func cloneWorkflowSettings(s Settings) Settings {
 			}
 		}
 		s.WorkflowProjects = m
+	}
+	if s.WorkflowAgyAllowCommands != nil {
+		s.WorkflowAgyAllowCommands = append([]string(nil), s.WorkflowAgyAllowCommands...)
 	}
 	return s
 }

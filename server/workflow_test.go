@@ -1233,18 +1233,18 @@ func TestWorkflowRound2Hardening_PermissionsActionsAndVerdicts(t *testing.T) {
 	s.workflows.mu.Lock()
 	s.workflows.perms["perm-other"] = wfPermEntry{
 		taskID: "wf-other-task",
-		resolve: func(bool, string) {
+		resolve: func(bool, bool, string) {
 			resolvedOther.Store(true)
 		},
 	}
 	s.workflows.mu.Unlock()
-	if err := s.workflows.respondPermission(taskA.ID, "perm-other", true, ""); !errors.Is(err, os.ErrNotExist) {
+	if err := s.workflows.respondPermission(taskA.ID, "perm-other", true, false, ""); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected ErrNotExist for cross-task permission, got %v", err)
 	}
 	if resolvedOther.Load() {
 		t.Fatal("cross-task permission must not be resolved")
 	}
-	if err := s.workflows.respondPermission(taskA.ID, "perm-missing", true, ""); !errors.Is(err, os.ErrNotExist) {
+	if err := s.workflows.respondPermission(taskA.ID, "perm-missing", true, false, ""); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected ErrNotExist for missing permission, got %v", err)
 	}
 

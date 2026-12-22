@@ -46,7 +46,7 @@ type StreamCallbacks struct {
 	OnMsgDone    func(msgID string)
 	OnActivity   func(activity string)
 	OnSubagents  func(subs []WorkflowSubagent)
-	OnPermission func(req WorkflowPermissionReq, respond func(allow bool, note string))
+	OnPermission func(req WorkflowPermissionReq, respond func(allow bool, permanent bool, note string))
 }
 
 type StreamSession interface {
@@ -59,22 +59,26 @@ type StreamSession interface {
 }
 
 type StreamStartOpts struct {
-	TaskID   string
-	UnitID   string
-	RunID    string
-	Role     string
-	WorkDir  string
-	ResumeID string
-	Endpoint RoleEndpoint
-	CB       StreamCallbacks
+	TaskID               string
+	UnitID               string
+	RunID                string
+	Role                 string
+	WorkDir              string
+	ResumeID             string
+	Endpoint             RoleEndpoint
+	AgyDir               string          // 用于 AGY 非 plan 模式合并用户已有 settings.json 白名单
+	AgyExtraAllow        []string        // 额外放行的 AGY 命令前缀（仅 plan 模式读取全局只读白名单 + 本任务临时放行）
+	AgyRefreshExtraAllow func() []string // 审批重启前拉取最新有效白名单，避免旧会话快照复活已撤销规则
+	CB                   StreamCallbacks
 }
 
 type HeadlessReviewOpts struct {
-	WorkDir  string
-	Endpoint RoleEndpoint
-	Prompt   string
-	Schema   string
-	Timeout  time.Duration
+	WorkDir       string
+	Endpoint      RoleEndpoint
+	Prompt        string
+	Schema        string
+	Timeout       time.Duration
+	AgyExtraAllow []string // 额外放行的 AGY 命令前缀（永久白名单 + 本任务临时放行）
 }
 
 type HeadlessReviewOutput struct {
@@ -97,6 +101,9 @@ func (f *realWfRunnerFactory) StartStream(ctx context.Context, opts StreamStartO
 	case agentClaude:
 		return startClaudeStreamSession(ctx, f.s.claudeBin(), opts)
 	case agentAgy:
+		if opts.AgyDir == "" && f.s != nil {
+			opts.AgyDir = f.s.cfg.AgyDir
+		}
 		return startAgyStreamSession(ctx, f.s.agentBin(agentAgy), opts)
 	case agentCodex:
 		return startCodexAppServerSession(ctx, f.s.agentBin(agentCodex), opts)
@@ -374,7 +381,7 @@ func (c *claudeStreamSession) handleControlRequest(ctx context.Context, reqID st
 		allow bool
 		note  string
 	}, 1)
-	c.opts.CB.OnPermission(perm, func(allow bool, note string) {
+	c.opts.CB.OnPermission(perm, func(allow bool, _ bool, note string) {
 		select {
 		case done <- struct {
 			allow bool
@@ -663,13 +670,28 @@ func (c *claudeStreamSession) Close() error {
 // 它只管「能跑哪些命令」；写入靠沙箱挡。
 var agyPlanReadOnlyCommands = []string{
 	"ls", "cat", "head", "tail", "wc", "pwd", "tree", "file", "stat", "du", "which", "echo",
-	"basename", "dirname", "realpath", "sort", "uniq", "cut", "diff", "cmp", "jq", "nl", "column",
+	"basename", "dirname", "realpath", "readlink", "sort", "uniq", "cut", "tr", "diff", "cmp",
+	"jq", "yq", "nl", "column",
 	"grep", "egrep", "fgrep", "rg", "find", "fd",
+	// 常见纯只读文档与二进制文本提取工具（--sandbox 在系统层拦截写盘，输出走 stdout）
+	"strings", "pdftotext", "pdfinfo", "pdffonts", "textutil", "mdls",
+	"zipinfo", "unzip -l", "unzip -p",
+	"mutool info", "mutool show", "mutool draw", "docx2txt",
 }
 
 var agyPlanReadOnlyGitSubcommands = []string{
 	"log", "show", "diff", "status", "ls-files", "ls-tree", "grep",
 	"blame", "rev-parse", "describe", "shortlog", "cat-file", "merge-base", "rev-list",
+}
+
+// agyPlanBuiltInAllowCommands 返回内置只读白名单的展示列表（供设置页只读展示）。
+func agyPlanBuiltInAllowCommands() []string {
+	out := make([]string, 0, len(agyPlanReadOnlyCommands)+len(agyPlanReadOnlyGitSubcommands))
+	out = append(out, agyPlanReadOnlyCommands...)
+	for _, sub := range agyPlanReadOnlyGitSubcommands {
+		out = append(out, "git "+sub)
+	}
+	return out
 }
 
 // agyGitCDirs 给 `git -C <dir> <子命令>` 白名单挑目录：`.`、工作目录的真实路径（agy 报给模型的 cwd 就是它），
@@ -737,23 +759,772 @@ func agyRulePathSafe(p string) bool {
 	return true
 }
 
+var agyShellReservedKeywords = map[string]bool{
+	"if": true, "then": true, "elif": true, "else": true, "fi": true,
+	"for": true, "do": true, "done": true, "while": true, "until": true,
+	"case": true, "esac": true, "in": true, "select": true, "function": true,
+	"time": true, "!": true, "{": true, "}": true, "[": true, "[[": true, "]]": true,
+}
+
+var agyShellPrefixKeywords = map[string]bool{
+	"if": true, "elif": true, "else": true, "then": true, "do": true,
+	"while": true, "until": true, "time": true, "!": true, "{": true,
+}
+
+var agyShellSkipClauseHeads = map[string]bool{
+	"for": true, "select": true, "case": true, "fi": true, "done": true,
+	"esac": true, "in": true, "function": true, "}": true,
+	"[": true, "[[": true, "]]": true, "test": true,
+	"true": true, "false": true, ":": true, "cd": true,
+	"break": true, "continue": true, "return": true, "shift": true,
+	"export": true, "local": true, "readonly": true, "unset": true,
+}
+
+// normalizeAgyAllowRule 校验并规整单条 AGY 白名单命令前缀（仅允许安全词元，禁止括号、shell 元字符与流程关键字）。
+func normalizeAgyAllowRule(raw string) (string, error) {
+	if strings.ContainsAny(raw, "\r\n\t") {
+		return "", fmt.Errorf("命令前缀 %q 不能包含换行或制表符", oneLine(raw, 60))
+	}
+	toks := strings.Fields(raw)
+	if len(toks) == 0 {
+		return "", errors.New("命令前缀不能为空")
+	}
+	if len(toks) > 6 {
+		return "", fmt.Errorf("命令前缀 %q 词数过多（最多 6 个词）", oneLine(raw, 60))
+	}
+	if agyShellReservedKeywords[toks[0]] {
+		return "", fmt.Errorf("命令前缀 %q 不能使用 shell 关键字", oneLine(raw, 60))
+	}
+	for _, tok := range toks {
+		if !agyRulePathSafe(tok) {
+			return "", fmt.Errorf("命令前缀 %q 包含不支持的字符（仅允许字母、数字、/._- 与空格，不要写括号或 shell 符号）", oneLine(raw, 60))
+		}
+	}
+	rule := strings.Join(toks, " ")
+	if len(rule) > 200 {
+		return "", fmt.Errorf("命令前缀过长（最多 200 字符）")
+	}
+	return rule, nil
+}
+
+// normalizeAgyAllowRules 校验并去重一组用户配置的 AGY 白名单命令前缀（跳过纯空白项，任一非法项即报错）。
+func normalizeAgyAllowRules(raw []string) ([]string, error) {
+	seen := make(map[string]bool, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		if strings.TrimSpace(item) == "" {
+			continue
+		}
+		rule, err := normalizeAgyAllowRule(item)
+		if err != nil {
+			return nil, err
+		}
+		if !seen[rule] {
+			seen[rule] = true
+			out = append(out, rule)
+		}
+	}
+	return out, nil
+}
+
+// filterValidAgyAllowRules 宽松过滤并去重（从磁盘旧配置或任务快照读取时静默跳过非法项）。
+func filterValidAgyAllowRules(raw []string) []string {
+	seen := make(map[string]bool, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		rule, err := normalizeAgyAllowRule(item)
+		if err != nil || seen[rule] {
+			continue
+		}
+		seen[rule] = true
+		out = append(out, rule)
+	}
+	return out
+}
+
+// mergeAgyAllowRules 合并多组 AGY 命令前缀并保持首次出现顺序去重。
+func mergeAgyAllowRules(groups ...[]string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, g := range groups {
+		for _, item := range g {
+			rule, err := normalizeAgyAllowRule(item)
+			if err != nil || seen[rule] {
+				continue
+			}
+			seen[rule] = true
+			out = append(out, rule)
+		}
+	}
+	return out
+}
+
+// agyPlanAllowPrefixes 生成 plan 模式完整放行前缀集合（不含 command(...) 包装），作为设置生成与未覆盖检测的单一真值源。
+func agyPlanAllowPrefixes(workDir string, extraAllow []string) []string {
+	dirs := agyGitCDirs(workDir)
+	extra := filterValidAgyAllowRules(extraAllow)
+	out := make([]string, 0, len(agyPlanReadOnlyCommands)+len(agyPlanReadOnlyGitSubcommands)*(1+len(dirs))+len(extra))
+	seen := map[string]bool{}
+	add := func(r string) {
+		if r == "" || seen[r] {
+			return
+		}
+		seen[r] = true
+		out = append(out, r)
+	}
+	for _, c := range agyPlanReadOnlyCommands {
+		add(c)
+	}
+	for _, sub := range agyPlanReadOnlyGitSubcommands {
+		add("git " + sub)
+		for _, d := range dirs {
+			add("git -C " + d + " " + sub)
+		}
+	}
+	for _, r := range extra {
+		add(r)
+	}
+	return out
+}
+
 // agyPlanReadOnlySettings 生成只读白名单。agy 的白名单只认字面前缀、不支持通配符，
 // 模型又很爱写 `git -C <仓库绝对路径> log`，所以把工作目录原样拼进 `git -C <dir> <子命令>`；
 // 只放这一个目录，不放任意 `git -C`，免得 `git -C 别处 push` 之类也跟着过。
 func agyPlanReadOnlySettings(workDir string) string {
-	dirs := agyGitCDirs(workDir)
-	allow := make([]string, 0, len(agyPlanReadOnlyCommands)+len(agyPlanReadOnlyGitSubcommands)*(1+len(dirs)))
-	for _, c := range agyPlanReadOnlyCommands {
-		allow = append(allow, "command("+c+")")
-	}
-	for _, sub := range agyPlanReadOnlyGitSubcommands {
-		allow = append(allow, "command(git "+sub+")")
-		for _, d := range dirs {
-			allow = append(allow, "command(git -C "+d+" "+sub+")")
-		}
+	return agyPlanReadOnlySettingsWithExtra(workDir, nil)
+}
+
+func agyPlanReadOnlySettingsWithExtra(workDir string, extraAllow []string) string {
+	prefixes := agyPlanAllowPrefixes(workDir, extraAllow)
+	allow := make([]string, 0, len(prefixes))
+	for _, p := range prefixes {
+		allow = append(allow, "command("+p+")")
 	}
 	raw, _ := json.Marshal(map[string]any{"permissions": map[string]any{"allow": allow}})
 	return string(raw)
+}
+
+// agyReadUserPermissions 读取用户 ~/.gemini/antigravity-cli/settings.json 已有 permissions 对象，
+// 仅用于非 plan 模式（auto / accept-edits）动态追加审批放行时保留用户原有 allow/deny 等规则。
+func agyReadUserPermissions(agyDir string) (map[string]any, []string) {
+	if strings.TrimSpace(agyDir) == "" {
+		return nil, nil
+	}
+	data, err := os.ReadFile(filepath.Join(agyDir, "settings.json"))
+	if err != nil {
+		return nil, nil
+	}
+	var doc struct {
+		Permissions map[string]any `json:"permissions"`
+	}
+	if json.Unmarshal(data, &doc) != nil || doc.Permissions == nil {
+		return nil, nil
+	}
+	var allow []string
+	if rawAllow, ok := doc.Permissions["allow"].([]any); ok {
+		for _, v := range rawAllow {
+			if s, ok := v.(string); ok && s != "" {
+				allow = append(allow, s)
+			}
+		}
+	}
+	return doc.Permissions, allow
+}
+
+// agyNonPlanSettingsWithExtra 为非 plan 模式按需拼出 --settings；没有额外规则时返回空串（不覆盖用户配置）。
+func agyNonPlanSettingsWithExtra(agyDir string, extraAllow []string) string {
+	extra := filterValidAgyAllowRules(extraAllow)
+	if len(extra) == 0 {
+		return ""
+	}
+	perms, base := agyReadUserPermissions(agyDir)
+	if perms == nil {
+		perms = map[string]any{}
+	}
+	seen := make(map[string]bool, len(base)+len(extra))
+	allow := make([]string, 0, len(base)+len(extra))
+	for _, entry := range base {
+		if entry != "" && !seen[entry] {
+			seen[entry] = true
+			allow = append(allow, entry)
+		}
+	}
+	for _, r := range extra {
+		entry := "command(" + r + ")"
+		if !seen[entry] {
+			seen[entry] = true
+			allow = append(allow, entry)
+		}
+	}
+	perms["allow"] = allow
+	raw, _ := json.Marshal(map[string]any{"permissions": perms})
+	return string(raw)
+}
+
+var agySubcommandCLIs = map[string]bool{
+	"go": true, "npm": true, "pnpm": true, "yarn": true, "bun": true,
+	"cargo": true, "docker": true, "kubectl": true, "pip": true, "pip3": true,
+	"uv": true, "brew": true, "mutool": true, "gh": true, "openssl": true,
+	"systemctl": true, "service": true, "apt": true, "apt-get": true,
+	"launchctl": true, "plutil": true, "defaults": true,
+}
+
+var agyFlagDistinguishedCLIs = map[string]bool{
+	"unzip": true, "tar": true,
+}
+
+type agyHeredoc struct {
+	delim     string
+	stripTabs bool
+}
+
+// agyParseHeredocDelim 从 `<<` 或 `<<-` 之后的位置读取 heredoc 分隔符，返回分隔符文本、消耗后的结束索引与是否合法。
+// 合法的空串分隔符（如 `<<''`、`<<""`）返回 ("", end, true)；缺失分隔符或引号/转义未闭合返回 ("", end, false)。
+func agyParseHeredocDelim(cmd string, start int) (delim string, end int, ok bool) {
+	i := start
+	for i < len(cmd) && (cmd[i] == ' ' || cmd[i] == '\t') {
+		i++
+	}
+	var b strings.Builder
+	inSingle := false
+	inDouble := false
+	hasToken := false
+	trailingEscape := false
+	for i < len(cmd) {
+		c := cmd[i]
+		if inSingle {
+			if c == '\'' {
+				inSingle = false
+			} else {
+				b.WriteByte(c)
+			}
+			i++
+			continue
+		}
+		if inDouble {
+			if c == '"' {
+				inDouble = false
+				i++
+			} else if c == '\\' {
+				if i+1 < len(cmd) {
+					b.WriteByte(cmd[i+1])
+					i += 2
+				} else {
+					trailingEscape = true
+					i++
+				}
+			} else {
+				b.WriteByte(c)
+				i++
+			}
+			continue
+		}
+		if c == '\'' {
+			inSingle = true
+			hasToken = true
+			i++
+			continue
+		}
+		if c == '"' {
+			inDouble = true
+			hasToken = true
+			i++
+			continue
+		}
+		if c == '\\' {
+			hasToken = true
+			if i+1 < len(cmd) {
+				b.WriteByte(cmd[i+1])
+				i += 2
+			} else {
+				trailingEscape = true
+				i++
+			}
+			continue
+		}
+		if c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == ';' || c == '|' || c == '&' || c == '<' || c == '>' || c == '#' || c == '(' || c == ')' {
+			break
+		}
+		hasToken = true
+		b.WriteByte(c)
+		i++
+	}
+	if !hasToken || inSingle || inDouble || trailingEscape {
+		return "", i, false
+	}
+	return b.String(), i, true
+}
+
+// agySplitShellSegments 按未引用的 shell 连接符（&& / || / |& / | / ; / & / 换行）拆分复合命令，
+// 保留 2>&1、&> 等重定向在同一段内，正确递归解析 $(...) 命令替换（含双引号内嵌 heredoc）与 # 注释。
+// 遇到无法可靠定界的嵌套/未闭合结构或反引号命令替换时保守返回 nil，绝不把脚本正文提取进白名单。
+func agySplitShellSegments(cmd string) []string {
+	segs, _, ok := agyScanShellSegments(cmd, 0, false, 0)
+	if !ok {
+		return nil
+	}
+	return segs
+}
+
+func agyScanShellSegments(cmd string, start int, stopAtCloseParen bool, depth int) ([]string, int, bool) {
+	if depth > 8 {
+		return nil, start, false
+	}
+	var segs []string
+	var cur strings.Builder
+	var pending []agyHeredoc
+	flush := func() {
+		if s := strings.TrimSpace(cur.String()); s != "" {
+			segs = append(segs, s)
+		}
+		cur.Reset()
+	}
+	consumeHeredocs := func(i int) int {
+		for len(pending) > 0 && i+1 < len(cmd) {
+			lineStart := i + 1
+			nl := strings.IndexByte(cmd[lineStart:], '\n')
+			var line string
+			if nl < 0 {
+				line = cmd[lineStart:]
+				i = len(cmd) - 1
+			} else {
+				line = cmd[lineStart : lineStart+nl]
+				i = lineStart + nl
+			}
+			line = strings.TrimSuffix(line, "\r")
+			check := line
+			if pending[0].stripTabs {
+				check = strings.TrimLeft(check, "\t")
+			}
+			if check == pending[0].delim {
+				pending = pending[1:]
+			}
+		}
+		pending = nil
+		return i
+	}
+	inSingle := false
+	inDouble := false
+	parenDepth := 0
+	for i := start; i < len(cmd); i++ {
+		c := cmd[i]
+		if inSingle {
+			cur.WriteByte(c)
+			if c == '\'' {
+				inSingle = false
+			}
+			continue
+		}
+		if inDouble {
+			if c == '\\' && i+1 < len(cmd) {
+				cur.WriteByte(c)
+				i++
+				cur.WriteByte(cmd[i])
+				continue
+			}
+			if c == '"' {
+				cur.WriteByte(c)
+				inDouble = false
+				continue
+			}
+			if c == '`' {
+				// 反引号命令替换含复杂转义与多行 heredoc 歧义，保守放弃提取
+				return nil, i, false
+			}
+			if c == '$' && i+1 < len(cmd) && cmd[i+1] == '(' {
+				// 跳过 $(( ... )) 算术展开（用非路径安全占位符 "$()" 防止拼出虚假命令/路径前缀）
+				if i+2 < len(cmd) && cmd[i+2] == '(' {
+					endArith := strings.Index(cmd[i+3:], "))")
+					if endArith < 0 {
+						return nil, i, false
+					}
+					cur.WriteString("$()")
+					i = i + 3 + endArith + 1
+					continue
+				}
+				inner, endIdx, ok := agyScanShellSegments(cmd, i+2, true, depth+1)
+				if !ok {
+					return nil, i, false
+				}
+				segs = append(segs, inner...)
+				cur.WriteString("$()")
+				i = endIdx
+				continue
+			}
+			cur.WriteByte(c)
+			continue
+		}
+		switch c {
+		case '\\':
+			cur.WriteByte(c)
+			if i+1 < len(cmd) {
+				i++
+				cur.WriteByte(cmd[i])
+			}
+		case '\'':
+			inSingle = true
+			cur.WriteByte(c)
+		case '"':
+			inDouble = true
+			cur.WriteByte(c)
+		case '`':
+			return nil, i, false
+		case '$':
+			if i+1 < len(cmd) && cmd[i+1] == '(' {
+				if i+2 < len(cmd) && cmd[i+2] == '(' {
+					endArith := strings.Index(cmd[i+3:], "))")
+					if endArith < 0 {
+						return nil, i, false
+					}
+					cur.WriteString("$()")
+					i = i + 3 + endArith + 1
+					continue
+				}
+				inner, endIdx, ok := agyScanShellSegments(cmd, i+2, true, depth+1)
+				if !ok {
+					return nil, i, false
+				}
+				segs = append(segs, inner...)
+				cur.WriteString("$()")
+				i = endIdx
+				continue
+			}
+			cur.WriteByte(c)
+		case '(':
+			parenDepth++
+			cur.WriteByte(c)
+		case ')':
+			if stopAtCloseParen && parenDepth == 0 {
+				flush()
+				if len(pending) > 0 {
+					return nil, i, false
+				}
+				return segs, i, true
+			}
+			if parenDepth > 0 {
+				parenDepth--
+			}
+			cur.WriteByte(c)
+		case '#':
+			// 词首 # 开启 shell 注释，直到行尾（保留 \n 触发 flush 与 heredoc 消费）
+			if cur.Len() == 0 || (i > start && (cmd[i-1] == ' ' || cmd[i-1] == '\t' || cmd[i-1] == '\n' || cmd[i-1] == ';' || cmd[i-1] == '|' || cmd[i-1] == '&')) {
+				for i+1 < len(cmd) && cmd[i+1] != '\n' {
+					i++
+				}
+				continue
+			}
+			cur.WriteByte(c)
+		case '<':
+			if i+1 < len(cmd) && cmd[i+1] == '<' {
+				// 区分 <<< here-string 与 << / <<- heredoc
+				if i+2 < len(cmd) && cmd[i+2] == '<' {
+					cur.WriteString("<<<")
+					i += 2
+					continue
+				}
+				stripTabs := false
+				delimStart := i + 2
+				if delimStart < len(cmd) && cmd[delimStart] == '-' {
+					stripTabs = true
+					delimStart++
+				}
+				delim, endIdx, ok := agyParseHeredocDelim(cmd, delimStart)
+				if !ok {
+					return nil, i, false
+				}
+				cur.WriteString(cmd[i:endIdx])
+				pending = append(pending, agyHeredoc{delim: delim, stripTabs: stripTabs})
+				i = endIdx - 1
+				continue
+			}
+			cur.WriteByte(c)
+		case ';':
+			flush()
+		case '\n':
+			flush()
+			i = consumeHeredocs(i)
+		case '|':
+			flush()
+			if i+1 < len(cmd) && (cmd[i+1] == '|' || cmd[i+1] == '&') {
+				i++
+			}
+		case '&':
+			if i+1 < len(cmd) && cmd[i+1] == '&' {
+				flush()
+				i++
+				continue
+			}
+			// 保留 >& / <& / &> 重定向
+			if (i > start && (cmd[i-1] == '>' || cmd[i-1] == '<')) || (i+1 < len(cmd) && cmd[i+1] == '>') {
+				cur.WriteByte(c)
+				continue
+			}
+			flush()
+		default:
+			cur.WriteByte(c)
+		}
+	}
+	if inSingle || inDouble || stopAtCloseParen {
+		return nil, len(cmd), false
+	}
+	flush()
+	return segs, len(cmd), true
+}
+
+func agyIsRedirOp(tok string) bool {
+	switch tok {
+	case ">", ">>", "<", "<<", "<<-", "<<<", "&>", "&>>", "1>", "1>>", "2>", "2>>":
+		return true
+	}
+	return false
+}
+
+func agyIsAttachedRedir(tok string) bool {
+	if len(tok) < 2 {
+		return false
+	}
+	i := 0
+	for i < len(tok) && tok[i] >= '0' && tok[i] <= '9' {
+		i++
+	}
+	if i >= len(tok) {
+		return false
+	}
+	if tok[i] == '>' || tok[i] == '<' {
+		return true
+	}
+	return tok[i] == '&' && i+1 < len(tok) && tok[i+1] == '>'
+}
+
+// agyTokenizeSegment 解析单段命令的词元（跳过重定向及其目标文件名，去除外层引号）。
+func agyTokenizeSegment(seg string) []string {
+	var raw []string
+	var cur strings.Builder
+	hasTok := false
+	flush := func() {
+		if hasTok {
+			raw = append(raw, cur.String())
+			cur.Reset()
+			hasTok = false
+		}
+	}
+	inSingle := false
+	inDouble := false
+	for i := 0; i < len(seg); i++ {
+		c := seg[i]
+		if inSingle {
+			if c == '\'' {
+				inSingle = false
+			} else {
+				cur.WriteByte(c)
+			}
+			continue
+		}
+		if inDouble {
+			if c == '"' {
+				inDouble = false
+			} else if c == '\\' && i+1 < len(seg) {
+				i++
+				cur.WriteByte(seg[i])
+			} else {
+				cur.WriteByte(c)
+			}
+			continue
+		}
+		switch c {
+		case ' ', '\t', '\r':
+			flush()
+		case '\'':
+			inSingle = true
+			hasTok = true
+		case '"':
+			inDouble = true
+			hasTok = true
+		case '\\':
+			hasTok = true
+			if i+1 < len(seg) {
+				i++
+				cur.WriteByte(seg[i])
+			}
+		default:
+			hasTok = true
+			cur.WriteByte(c)
+		}
+	}
+	flush()
+
+	out := make([]string, 0, len(raw))
+	for i := 0; i < len(raw); i++ {
+		t := raw[i]
+		if agyIsRedirOp(t) {
+			i++ // 跳过重定向目标文件名
+			continue
+		}
+		if agyIsAttachedRedir(t) {
+			continue
+		}
+		out = append(out, t)
+	}
+	return out
+}
+
+func agyIsEnvAssign(tok string) bool {
+	eq := strings.IndexByte(tok, '=')
+	if eq <= 0 {
+		return false
+	}
+	for i := 0; i < eq; i++ {
+		c := tok[i]
+		if i == 0 {
+			if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_') {
+				return false
+			}
+		} else if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+func agyStripLeadingEnv(toks []string) []string {
+	i := 0
+	for i < len(toks) && agyIsEnvAssign(toks[i]) {
+		i++
+	}
+	toks = toks[i:]
+	// 若使用 `env [flags] [K=V ...] <cmd>`，跳到真实命令（绝不放行裸 env）
+	if len(toks) > 0 && toks[0] == "env" {
+		j := 1
+		for j < len(toks) {
+			if strings.HasPrefix(toks[j], "-") {
+				if (toks[j] == "-u" || toks[j] == "-C" || toks[j] == "-S") && j+1 < len(toks) {
+					j += 2
+				} else {
+					j++
+				}
+				continue
+			}
+			if agyIsEnvAssign(toks[j]) {
+				j++
+				continue
+			}
+			break
+		}
+		if j < len(toks) {
+			return toks[j:]
+		}
+		return nil
+	}
+	return toks
+}
+
+func agyAllowPrefixesCover(allowPrefixes []string, segToks []string) bool {
+	if len(segToks) == 0 {
+		return true
+	}
+	for _, p := range allowPrefixes {
+		ptoks := strings.Fields(p)
+		if len(ptoks) == 0 || len(segToks) < len(ptoks) {
+			continue
+		}
+		match := true
+		for i := range ptoks {
+			if segToks[i] != ptoks[i] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+	return false
+}
+
+// agyPrepareSegmentTokens 剥离段首的 shell 流程控制前缀（if/then/do/while/time/! 等）与环境变量赋值，
+// 对纯控制子句与 shell 内建（for/done/fi/[ / test 等）返回 nil，避免污染白名单或漏提真实命令。
+func agyPrepareSegmentTokens(seg string) []string {
+	toks := agyTokenizeSegment(seg)
+	for len(toks) > 0 {
+		if agyShellPrefixKeywords[toks[0]] {
+			toks = toks[1:]
+			continue
+		}
+		stripped := agyStripLeadingEnv(toks)
+		if len(stripped) != len(toks) {
+			toks = stripped
+			continue
+		}
+		break
+	}
+	if len(toks) == 0 || agyShellSkipClauseHeads[toks[0]] || agyShellReservedKeywords[toks[0]] {
+		return nil
+	}
+	return toks
+}
+
+// agyRuleForSegment 从单段命令词元提取最小且足够精准的放行前缀（例如 python3、git branch、go list）。
+// 对子命令工具（npm/kubectl/docker 等）与 flag 区分工具（unzip/tar），无法确定精确子命令/选项时绝不回退裸命令。
+func agyRuleForSegment(segToks []string) string {
+	if len(segToks) == 0 {
+		return ""
+	}
+	cmd := segToks[0]
+	if cmd == "cd" || agyShellReservedKeywords[cmd] || agyShellSkipClauseHeads[cmd] || !agyRulePathSafe(cmd) {
+		return ""
+	}
+	base := filepath.Base(cmd)
+	if base == "git" {
+		if len(segToks) >= 4 && segToks[1] == "-C" && agyRulePathSafe(segToks[2]) && !strings.HasPrefix(segToks[3], "-") && agyRulePathSafe(segToks[3]) {
+			return cmd + " -C " + segToks[2] + " " + segToks[3]
+		}
+		if len(segToks) >= 2 && !strings.HasPrefix(segToks[1], "-") && agyRulePathSafe(segToks[1]) {
+			return cmd + " " + segToks[1]
+		}
+		return ""
+	}
+	if agySubcommandCLIs[base] {
+		if len(segToks) >= 2 && !strings.HasPrefix(segToks[1], "-") && agyRulePathSafe(segToks[1]) {
+			return cmd + " " + segToks[1]
+		}
+		return ""
+	}
+	if agyFlagDistinguishedCLIs[base] {
+		if len(segToks) >= 2 && strings.HasPrefix(segToks[1], "-") && agyRulePathSafe(segToks[1]) {
+			return cmd + " " + segToks[1]
+		}
+		return ""
+	}
+	return cmd
+}
+
+// agyUncoveredAllowRules 从被拒命令列表中提取「尚未被当前白名单覆盖」的安全命令前缀。
+// 若所有子段都在白名单内（说明被拒是因为重定向 / 沙箱 / find -delete 等结构性限制），返回空切片以免无限重复弹窗。
+func agyUncoveredAllowRules(deniedCmds []string, allowPrefixes []string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, cmd := range deniedCmds {
+		for _, seg := range agySplitShellSegments(cmd) {
+			toks := agyPrepareSegmentTokens(seg)
+			if len(toks) == 0 {
+				continue
+			}
+			if agyAllowPrefixesCover(allowPrefixes, toks) {
+				continue
+			}
+			rule := agyRuleForSegment(toks)
+			norm, err := normalizeAgyAllowRule(rule)
+			if err != nil || norm == "" || seen[norm] {
+				continue
+			}
+			if agyAllowPrefixesCover(allowPrefixes, strings.Fields(norm)) {
+				continue
+			}
+			seen[norm] = true
+			out = append(out, norm)
+		}
+	}
+	return out
 }
 
 // agyDeniedToolTarget 从 state=ERROR 的工具步骤里认出「权限检查没过」那种，返回被拒的命令（别的工具就返回工具名）。
@@ -912,6 +1683,9 @@ func agyCommandLine(info json.RawMessage) string {
 	return strings.TrimSpace(cl)
 }
 
+// agyMaxApprovalRestarts 单轮中用户交互式放行后重启 --resume 的安全上限，防止极端异常死循环。
+const agyMaxApprovalRestarts = 8
+
 func agyDeniedContinuePrompt(denied []string, planMode bool) string {
 	var b strings.Builder
 	b.WriteString("[系统提示] 刚才的命令被自动拒绝了：当前是无头运行，没法弹窗向用户申请命令权限，这一步没有执行。")
@@ -923,31 +1697,91 @@ func agyDeniedContinuePrompt(denied []string, planMode bool) string {
 	}
 	b.WriteString("不要重试这些命令，也不要换个写法绕过。请改用内置工具（view_file、list_dir、grep_search、find_by_name）继续完成刚才的任务。")
 	if planMode {
-		b.WriteString("单条只读命令（ls、cat、head、grep、rg、find、git log / show / diff / status 等）可以直接用，别用管道或 && 串上不在这个范围里的命令。")
+		b.WriteString("单条只读命令（ls、cat、head、grep、rg、find、pdftotext、strings、git log / show / diff / status 等）可以直接用，别用管道或 && 串上不在这个范围里的命令。")
 		b.WriteString("命令本来就在当前工作目录执行，git 直接写 `git log ...` 就行，不用加 `-C`。")
 	}
 	b.WriteString("如果确实非跑某条命令不可，就在回复里说明需要哪条命令、为什么，然后结束本轮。")
 	return b.String()
 }
 
-type agyStreamSession struct {
-	cmd     *exec.Cmd
-	stdin   io.WriteCloser
-	lines   chan string
-	readErr chan error
-	done    chan struct{}
-	exited  chan struct{}
-	mu      sync.Mutex // 仅保护生命周期状态（closed / sid），绝不包裹阻塞写
-	writeMu sync.Mutex // 仅串行化 stdin 写入，Close() 无需等待 writeMu
-	turnSem chan struct{}
-	sid     string
-	closed  bool
-	opts    StreamStartOpts
-	subs    map[string]WorkflowSubagent
-	stderr  *limitedBuffer
+func agyApprovedContinuePrompt(rules, denied []string, planMode bool) string {
+	var b strings.Builder
+	b.WriteString("[系统提示] 用户已批准放行命令前缀：")
+	b.WriteString(strings.Join(rules, "、"))
+	b.WriteString("。当前会话已使用更新后的命令白名单恢复，请直接以已放行的命令前缀重新执行刚才需要的操作并继续完成任务。")
+	if len(denied) > 0 {
+		b.WriteString("\n刚才被拦下的命令：\n")
+		for _, d := range denied {
+			b.WriteString("- `" + oneLine(d, 300) + "`\n")
+		}
+	}
+	if planMode {
+		b.WriteString("\n注意：当前仍处于只读 plan 沙箱模式，不能写文件或使用输出重定向（如 `> file`）；如需提取或查看内容，请直接输出到标准输出（stdout）。")
+	}
+	return b.String()
 }
 
-func startAgyStreamSession(ctx context.Context, bin string, opts StreamStartOpts) (*agyStreamSession, error) {
+func agyUserDeniedContinuePrompt(denied []string, note string, planMode bool) string {
+	var b strings.Builder
+	b.WriteString("[系统提示] 用户拒绝了刚才的命令执行申请，该命令没有执行。")
+	if strings.TrimSpace(note) != "" {
+		b.WriteString("用户说明：" + oneLine(note, 300) + "。")
+	}
+	if len(denied) > 0 {
+		b.WriteString("\n被拒绝的命令：\n")
+		for _, d := range denied {
+			b.WriteString("- `" + oneLine(d, 300) + "`\n")
+		}
+	}
+	b.WriteString("请不要再重试这些命令，改用内置只读工具或白名单内命令继续完成任务；如果确实无法继续，请简洁说明受阻原因后结束本轮。")
+	if planMode {
+		b.WriteString("（当前为只读 plan 沙箱模式。）")
+	}
+	return b.String()
+}
+
+// agyAllowChecker 供 workflowHub.getOrStartSession 判断空闲中的 AGY 会话是否与最新白名单一致。
+type agyAllowChecker interface {
+	ExtraAllowMatches(desired []string) bool
+}
+
+type agyProc struct {
+	cmd      *exec.Cmd
+	stdin    io.WriteCloser
+	lines    chan string
+	readErr  chan error
+	stop     chan struct{}
+	stopOnce sync.Once
+	exited   chan struct{}
+	stderr   *limitedBuffer
+}
+
+func (p *agyProc) close() {
+	if p == nil {
+		return
+	}
+	p.stopOnce.Do(func() {
+		close(p.stop)
+		_ = p.stdin.Close()
+	})
+	terminateStreamProc(p.cmd, p.exited)
+}
+
+type agyStreamSession struct {
+	bin        string
+	done       chan struct{}
+	mu         sync.Mutex // 保护生命周期状态（closed / sid / proc / extraAllow），绝不包裹阻塞 IO
+	writeMu    sync.Mutex // 串行化 stdin 写入，Close() 无需等待 writeMu
+	turnSem    chan struct{}
+	proc       *agyProc
+	sid        string
+	closed     bool
+	extraAllow []string
+	opts       StreamStartOpts
+	subs       map[string]WorkflowSubagent
+}
+
+func spawnAgyProc(bin string, opts StreamStartOpts, resumeID string, extraAllow []string) (*agyProc, error) {
 	args := []string{
 		"--input-format", "stream-json",
 		"--output-format", "stream-json",
@@ -958,18 +1792,24 @@ func startAgyStreamSession(ctx context.Context, bin string, opts StreamStartOpts
 	if opts.Endpoint.Effort != "" {
 		args = append(args, "--effort", opts.Endpoint.Effort)
 	}
-	if opts.ResumeID != "" {
-		args = append(args, "--resume", opts.ResumeID)
+	if resumeID != "" {
+		args = append(args, "--resume", resumeID)
 	}
 	switch opts.Endpoint.PermissionMode {
 	case "bypassPermissions":
 		args = append(args, "--dangerously-skip-permissions")
 	case "plan":
-		args = append(args, "--mode", "plan", "--sandbox", "--settings", agyPlanReadOnlySettings(opts.WorkDir))
+		args = append(args, "--mode", "plan", "--sandbox", "--settings", agyPlanReadOnlySettingsWithExtra(opts.WorkDir, extraAllow))
 	case "accept-edits", "acceptEdits":
 		args = append(args, "--mode", "accept-edits")
+		if settings := agyNonPlanSettingsWithExtra(opts.AgyDir, extraAllow); settings != "" {
+			args = append(args, "--settings", settings)
+		}
 	case "", "auto":
 		args = append(args, "--mode", "auto")
+		if settings := agyNonPlanSettingsWithExtra(opts.AgyDir, extraAllow); settings != "" {
+			args = append(args, "--settings", settings)
+		}
 	default:
 		return nil, fmt.Errorf("AGY 原生结构化流不支持权限模式 %q（仅支持 plan / accept-edits / auto / bypassPermissions）", opts.Endpoint.PermissionMode)
 	}
@@ -988,33 +1828,29 @@ func startAgyStreamSession(ctx context.Context, bin string, opts StreamStartOpts
 	if err != nil {
 		return nil, err
 	}
-	sess := &agyStreamSession{
+	proc := &agyProc{
 		cmd:     cmd,
 		stdin:   stdin,
 		lines:   make(chan string, 256),
 		readErr: make(chan error, 1),
-		done:    make(chan struct{}),
+		stop:    make(chan struct{}),
 		exited:  make(chan struct{}),
-		turnSem: make(chan struct{}, 1),
-		sid:     opts.ResumeID,
-		opts:    opts,
-		subs:    map[string]WorkflowSubagent{},
 		stderr:  newLimitedBuffer(256 << 10),
 	}
-	cmd.Stderr = sess.stderr
+	cmd.Stderr = proc.stderr
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("启动 agy 失败: %w", err)
 	}
 	go func() {
-		defer close(sess.exited)
-		defer close(sess.lines)
+		defer close(proc.exited)
+		defer close(proc.lines)
 		sc := bufio.NewScanner(stdout)
 		sc.Buffer(make([]byte, 64<<10), 8<<20)
 		for sc.Scan() {
 			line := sc.Text()
 			select {
-			case sess.lines <- line:
-			case <-sess.done:
+			case proc.lines <- line:
+			case <-proc.stop:
 				goto finish
 			}
 		}
@@ -1025,12 +1861,33 @@ func startAgyStreamSession(ctx context.Context, bin string, opts StreamStartOpts
 		_, _ = io.Copy(io.Discard, stdout)
 		waitErr := cmd.Wait()
 		if err := sc.Err(); err != nil {
-			sess.readErr <- err
+			proc.readErr <- err
 		} else {
-			sess.readErr <- waitErr
+			proc.readErr <- waitErr
 		}
 	}()
-	return sess, nil
+	return proc, nil
+}
+
+func startAgyStreamSession(ctx context.Context, bin string, opts StreamStartOpts) (*agyStreamSession, error) {
+	extra := filterValidAgyAllowRules(opts.AgyExtraAllow)
+	if opts.Endpoint.PermissionMode == "plan" && opts.AgyRefreshExtraAllow != nil {
+		extra = filterValidAgyAllowRules(opts.AgyRefreshExtraAllow())
+	}
+	proc, err := spawnAgyProc(bin, opts, opts.ResumeID, extra)
+	if err != nil {
+		return nil, err
+	}
+	return &agyStreamSession{
+		bin:        bin,
+		done:       make(chan struct{}),
+		turnSem:    make(chan struct{}, 1),
+		proc:       proc,
+		sid:        opts.ResumeID,
+		extraAllow: extra,
+		opts:       opts,
+		subs:       map[string]WorkflowSubagent{},
+	}, nil
 }
 
 func (a *agyStreamSession) SessionID() string {
@@ -1041,25 +1898,143 @@ func (a *agyStreamSession) SessionID() string {
 
 func (a *agyStreamSession) WorkDir() string { return a.opts.WorkDir }
 
+func (a *agyStreamSession) currentProc() *agyProc {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.closed {
+		return nil
+	}
+	return a.proc
+}
+
+func (a *agyStreamSession) currentAllowPrefixes() []string {
+	a.mu.Lock()
+	extra := append([]string(nil), a.extraAllow...)
+	a.mu.Unlock()
+	if a.opts.Endpoint.PermissionMode == "plan" {
+		return agyPlanAllowPrefixes(a.opts.WorkDir, extra)
+	}
+	// 非 plan 模式：提取 user settings.json 中 command(...) 规则 + 本会话额外放行规则
+	var out []string
+	seen := map[string]bool{}
+	add := func(r string) {
+		if r == "" || seen[r] {
+			return
+		}
+		seen[r] = true
+		out = append(out, r)
+	}
+	_, userAllow := agyReadUserPermissions(a.opts.AgyDir)
+	for _, entry := range userAllow {
+		if strings.HasPrefix(entry, "command(") && strings.HasSuffix(entry, ")") {
+			inner := strings.TrimSpace(entry[len("command(") : len(entry)-1])
+			if norm, err := normalizeAgyAllowRule(inner); err == nil {
+				add(norm)
+			}
+		}
+	}
+	for _, r := range extra {
+		add(r)
+	}
+	return out
+}
+
+func (a *agyStreamSession) ExtraAllowMatches(desired []string) bool {
+	want := filterValidAgyAllowRules(desired)
+	a.mu.Lock()
+	have := append([]string(nil), a.extraAllow...)
+	a.mu.Unlock()
+	if len(want) != len(have) {
+		return false
+	}
+	set := make(map[string]bool, len(have))
+	for _, r := range have {
+		set[r] = true
+	}
+	for _, r := range want {
+		if !set[r] {
+			return false
+		}
+	}
+	return true
+}
+
+// restartProc 关闭当前子进程并以 --resume <resumeID> + 最新白名单拉起新子进程，全程避免与 Close() 竞态或遗留孤儿进程。
+func (a *agyStreamSession) restartProc(ctx context.Context, resumeID string) (*agyProc, error) {
+	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		return nil, errors.New("agy 流式会话已关闭")
+	}
+	old := a.proc
+	a.mu.Unlock()
+
+	if old != nil {
+		old.close()
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+
+	// 在旧进程完全退出之后、spawnAgyProc 之前最后时刻重新读取权威白名单，消除旧进程退出窗口内的撤销竞态
+	var extra []string
+	if a.opts.Endpoint.PermissionMode == "plan" && a.opts.AgyRefreshExtraAllow != nil {
+		extra = filterValidAgyAllowRules(a.opts.AgyRefreshExtraAllow())
+		a.mu.Lock()
+		if a.closed {
+			a.mu.Unlock()
+			return nil, errors.New("agy 流式会话已关闭")
+		}
+		a.extraAllow = append([]string(nil), extra...)
+		a.mu.Unlock()
+	} else {
+		a.mu.Lock()
+		if a.closed {
+			a.mu.Unlock()
+			return nil, errors.New("agy 流式会话已关闭")
+		}
+		extra = append([]string(nil), a.extraAllow...)
+		a.mu.Unlock()
+	}
+
+	next, err := spawnAgyProc(a.bin, a.opts, resumeID, extra)
+	if err != nil {
+		return nil, err
+	}
+	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		next.close()
+		return nil, errors.New("agy 流式会话已关闭")
+	}
+	a.proc = next
+	a.mu.Unlock()
+	return next, nil
+}
+
 func (a *agyStreamSession) Alive() bool {
 	a.mu.Lock()
 	closed := a.closed
+	proc := a.proc
 	a.mu.Unlock()
-	if closed {
+	if closed || proc == nil {
 		return false
 	}
 	select {
-	case <-a.exited:
+	case <-proc.exited:
 		return false
 	default:
 		return true
 	}
 }
 
-func (a *agyStreamSession) writeLine(ctx context.Context, v any) error {
+func (a *agyStreamSession) writeLine(ctx context.Context, proc *agyProc, v any) error {
 	raw, err := json.Marshal(v)
 	if err != nil {
 		return err
+	}
+	if proc == nil {
+		return errors.New("agy 流式会话已关闭")
 	}
 	a.mu.Lock()
 	closed := a.closed
@@ -1079,7 +2054,7 @@ func (a *agyStreamSession) writeLine(ctx context.Context, v any) error {
 			errCh <- errors.New("agy 流式会话已关闭")
 			return
 		}
-		_, werr := a.stdin.Write(payload)
+		_, werr := proc.stdin.Write(payload)
 		errCh <- werr
 	}()
 	select {
@@ -1090,6 +2065,8 @@ func (a *agyStreamSession) writeLine(ctx context.Context, v any) error {
 		return ctx.Err()
 	case <-a.done:
 		return errors.New("agy 流式会话已关闭")
+	case <-proc.stop:
+		return errors.New("agy 子进程已切换")
 	}
 }
 
@@ -1099,6 +2076,12 @@ func (a *agyStreamSession) SendTurn(ctx context.Context, text string) (StreamTur
 	}
 	defer func() { <-a.turnSem }()
 
+	proc := a.currentProc()
+	if proc == nil {
+		err := errors.New("agy 流式会话已关闭")
+		return StreamTurnResult{SessionID: a.SessionID(), IsError: true, Error: err.Error()}, err
+	}
+
 	payload := map[string]any{
 		"event": "user",
 		"message": map[string]any{
@@ -1106,7 +2089,7 @@ func (a *agyStreamSession) SendTurn(ctx context.Context, text string) (StreamTur
 			"content": text,
 		},
 	}
-	if err := a.writeLine(ctx, payload); err != nil {
+	if err := a.writeLine(ctx, proc, payload); err != nil {
 		return StreamTurnResult{SessionID: a.SessionID(), IsError: true, Error: err.Error()}, fmt.Errorf("写入 agy stdin 失败: %w", err)
 	}
 
@@ -1122,20 +2105,21 @@ func (a *agyStreamSession) SendTurn(ctx context.Context, text string) (StreamTur
 	att := newAgyAttempt()
 	lastResp := "" // 之前被拒的那几次里最近一次非空的回复，进程中途退出 / 写不进 stdin 时兜底用，见 exitText
 	continues := 0
+	approvalRestarts := 0
 
 	for {
 		select {
 		case <-ctx.Done():
 			_ = a.Close()
 			return StreamTurnResult{SessionID: a.SessionID(), IsError: true, Error: ctx.Err().Error()}, ctx.Err()
-		case line, ok := <-a.lines:
+		case line, ok := <-proc.lines:
 			if !ok {
 				var rerr error
 				select {
-				case rerr = <-a.readErr:
+				case rerr = <-proc.readErr:
 				default:
 				}
-				errMsg := strings.TrimSpace(a.stderr.String())
+				errMsg := strings.TrimSpace(proc.stderr.String())
 				if rerr != nil && errMsg == "" {
 					errMsg = rerr.Error()
 				}
@@ -1318,8 +2302,10 @@ func (a *agyStreamSession) SendTurn(ctx context.Context, text string) (StreamTur
 					errText = "agy turn status: " + ev.Result.Status
 				}
 				// 无头模式下命令被自动拒绝时 agy 会直接收掉整轮（仍报 SUCCESS），模型根本没机会接着干。
-				// 这里替它续一句话让它换只读工具接着做；续够次数还被拒就当出错报上去，别把半截开场白当成回复。
-				// denied_actions 是会话累计的、response 被拒时也可能有开场白，判断规则见 agyAttempt.wasDenied。
+				// 若挂载了交互式审批回调且提取出未覆盖的安全命令前缀，则暂停弹窗让用户选「临时放行 / 永久放行 / 拒绝」：
+				//   - 放行：把命令前缀加入白名单，优雅重启子进程 --resume <sid> 并让模型接着跑；
+				//   - 拒绝：不重启子进程，通知模型改用其他只读方式继续。
+				// 若未挂载回调或命令前缀已在白名单内（例如重定向/沙箱拦截），则沿用自动续跑提示让模型换只读工具。
 				if !isErr && att.wasDenied(len(ev.Result.DeniedActions), ev.Result.Response) {
 					denied := att.deniedList()
 					what := strings.Join(denied, "；")
@@ -1329,6 +2315,159 @@ func (a *agyStreamSession) SendTurn(ctx context.Context, text string) (StreamTur
 						}
 						what = strings.TrimSpace(what)
 					}
+					planMode := a.opts.Endpoint.PermissionMode == "plan"
+					uncovered := agyUncoveredAllowRules(denied, a.currentAllowPrefixes())
+					canAsk := a.opts.CB.OnPermission != nil &&
+						a.opts.Endpoint.PermissionMode != "bypassPermissions" &&
+						len(uncovered) > 0 &&
+						a.SessionID() != "" &&
+						approvalRestarts < agyMaxApprovalRestarts
+
+					if canAsk {
+						if a.opts.CB.OnActivity != nil {
+							a.opts.CB.OnActivity("等待权限审批: " + strings.Join(uncovered, ", "))
+						}
+						detailRaw, _ := json.Marshal(map[string]any{
+							"commands":   denied,
+							"allowRules": uncovered,
+							"mode":       a.opts.Endpoint.PermissionMode,
+						})
+						perm := WorkflowPermissionReq{
+							ID:           "perm-" + randHexStr(8),
+							TaskID:       a.opts.TaskID,
+							UnitID:       a.opts.UnitID,
+							RunID:        a.opts.RunID,
+							Role:         a.opts.Role,
+							Agent:        agentAgy,
+							Tool:         "run_command",
+							Summary:      oneLine(what, 300),
+							Detail:       detailRaw,
+							AllowRules:   append([]string(nil), uncovered...),
+							CanPermanent: planMode,
+							CreatedAt:    time.Now().UnixMilli(),
+						}
+						type permAnswer struct {
+							allow     bool
+							permanent bool
+							note      string
+						}
+						ansCh := make(chan permAnswer, 1)
+						a.opts.CB.OnPermission(perm, func(allow bool, permanent bool, note string) {
+							select {
+							case ansCh <- permAnswer{allow: allow, permanent: permanent, note: note}:
+							default:
+							}
+						})
+						var ans permAnswer
+						select {
+						case ans = <-ansCh:
+						case <-ctx.Done():
+							_ = a.Close()
+							return StreamTurnResult{SessionID: a.SessionID(), Text: att.exitText(lastResp), IsError: true, Error: ctx.Err().Error()}, ctx.Err()
+						case <-a.done:
+							err := errors.New("agy 流式会话已关闭")
+							return StreamTurnResult{SessionID: a.SessionID(), Text: att.exitText(lastResp), IsError: true, Error: err.Error()}, err
+						}
+
+						if strings.TrimSpace(resp) != "" {
+							lastResp = resp
+						}
+						if ans.allow {
+							// 非 plan 模式或未注入刷新钩子时本地合入本会话临时放行规则；plan 模式由 restartProc 在旧进程退出后统一刷新权威白名单
+							if !planMode || a.opts.AgyRefreshExtraAllow == nil {
+								a.mu.Lock()
+								a.extraAllow = mergeAgyAllowRules(a.extraAllow, uncovered)
+								a.mu.Unlock()
+							}
+							if a.opts.CB.OnMsg != nil {
+								scopeLabel := "临时放行（本次会话有效）"
+								if planMode {
+									scopeLabel = "临时放行（本次任务有效）"
+								}
+								if ans.permanent && planMode {
+									scopeLabel = "永久放行（已写入工作流只读白名单）"
+								}
+								a.opts.CB.OnMsg(WorkflowMsg{
+									ID:    "s-" + randHexStr(8),
+									Role:  "system",
+									Agent: agentAgy,
+									Text:  "已" + scopeLabel + "命令前缀：" + strings.Join(uncovered, "、") + "，正在恢复 AGY 会话继续执行。",
+									At:    time.Now().UnixMilli(),
+								})
+							}
+							if a.opts.CB.OnActivity != nil {
+								a.opts.CB.OnActivity("权限已批准，正在恢复 AGY 会话…")
+							}
+							nextProc, rerr := a.restartProc(ctx, a.SessionID())
+							if rerr != nil {
+								return StreamTurnResult{SessionID: a.SessionID(), Text: lastResp, IsError: true, Error: rerr.Error()}, fmt.Errorf("重启 agy 应用新白名单失败: %w", rerr)
+							}
+							proc = nextProc
+							approvalRestarts++
+							att = newAgyAttempt()
+							follow := agyApprovedContinuePrompt(uncovered, denied, planMode)
+							if err := a.writeLine(ctx, proc, map[string]any{
+								"event":   "user",
+								"message": map[string]any{"role": "user", "content": follow},
+							}); err != nil {
+								return StreamTurnResult{SessionID: a.SessionID(), Text: lastResp, IsError: true, Error: err.Error()}, fmt.Errorf("写入 agy stdin 失败: %w", err)
+							}
+							if a.opts.CB.OnActivity != nil {
+								a.opts.CB.OnActivity("正在思考与分析…")
+							}
+							continue
+						}
+
+						// 用户明确拒绝：不重启子进程；若已达连续拒绝上限直接中止，否则通知模型改用其他方式继续
+						if continues >= agyMaxDeniedContinues {
+							if a.opts.CB.OnMsg != nil {
+								msg := "已拒绝命令权限：" + oneLine(what, 300)
+								if strings.TrimSpace(ans.note) != "" {
+									msg += "（" + oneLine(ans.note, 120) + "）"
+								}
+								msg += "。已达到本轮连续拒绝上限，停止继续执行。"
+								a.opts.CB.OnMsg(WorkflowMsg{
+									ID:      "s-" + randHexStr(8),
+									Role:    "system",
+									Agent:   agentAgy,
+									Text:    msg,
+									IsError: true,
+									At:      time.Now().UnixMilli(),
+								})
+							}
+							errText = fmt.Sprintf("agy 连续 %d 次命令权限被拒绝，最后被拒的是：%s", continues+1, oneLine(what, 300))
+							return StreamTurnResult{SessionID: a.SessionID(), Text: resp, ActualModel: a.opts.Endpoint.Model, IsError: true, Error: errText}, nil
+						}
+						if a.opts.CB.OnMsg != nil {
+							msg := "已拒绝命令权限：" + oneLine(what, 300)
+							if strings.TrimSpace(ans.note) != "" {
+								msg += "（" + oneLine(ans.note, 120) + "）"
+							}
+							msg += "。已通知模型改用其他方式继续。"
+							a.opts.CB.OnMsg(WorkflowMsg{
+								ID:      "s-" + randHexStr(8),
+								Role:    "system",
+								Agent:   agentAgy,
+								Text:    msg,
+								IsError: true,
+								At:      time.Now().UnixMilli(),
+							})
+						}
+						continues++
+						att = newAgyAttempt()
+						follow := agyUserDeniedContinuePrompt(denied, ans.note, planMode)
+						if err := a.writeLine(ctx, proc, map[string]any{
+							"event":   "user",
+							"message": map[string]any{"role": "user", "content": follow},
+						}); err != nil {
+							return StreamTurnResult{SessionID: a.SessionID(), Text: lastResp, IsError: true, Error: err.Error()}, fmt.Errorf("写入 agy stdin 失败: %w", err)
+						}
+						if a.opts.CB.OnActivity != nil {
+							a.opts.CB.OnActivity("正在思考与分析…")
+						}
+						continue
+					}
+
 					if continues >= agyMaxDeniedContinues {
 						errText = fmt.Sprintf("agy 连续 %d 次因命令权限被自动拒绝（无头模式没法弹窗授权），最后被拒的是：%s", continues+1, oneLine(what, 300))
 						return StreamTurnResult{SessionID: a.SessionID(), Text: resp, ActualModel: a.opts.Endpoint.Model, IsError: true, Error: errText}, nil
@@ -1344,12 +2483,12 @@ func (a *agyStreamSession) SendTurn(ctx context.Context, text string) (StreamTur
 							At:      time.Now().UnixMilli(),
 						})
 					}
-					follow := agyDeniedContinuePrompt(denied, a.opts.Endpoint.PermissionMode == "plan")
+					follow := agyDeniedContinuePrompt(denied, planMode)
 					if strings.TrimSpace(resp) != "" {
 						lastResp = resp
 					}
 					att = newAgyAttempt()
-					if err := a.writeLine(ctx, map[string]any{
+					if err := a.writeLine(ctx, proc, map[string]any{
 						"event":   "user",
 						"message": map[string]any{"role": "user", "content": follow},
 					}); err != nil {
@@ -1370,8 +2509,11 @@ func (a *agyStreamSession) SendTurn(ctx context.Context, text string) (StreamTur
 }
 
 func (a *agyStreamSession) Interrupt() error {
-	if a.cmd != nil && a.cmd.Process != nil {
-		_ = syscall.Kill(-a.cmd.Process.Pid, syscall.SIGINT)
+	a.mu.Lock()
+	proc := a.proc
+	a.mu.Unlock()
+	if proc != nil && proc.cmd != nil && proc.cmd.Process != nil {
+		_ = syscall.Kill(-proc.cmd.Process.Pid, syscall.SIGINT)
 	}
 	return nil
 }
@@ -1384,9 +2526,12 @@ func (a *agyStreamSession) Close() error {
 	}
 	a.closed = true
 	close(a.done)
-	_ = a.stdin.Close()
+	proc := a.proc
+	a.proc = nil
 	a.mu.Unlock()
-	terminateStreamProc(a.cmd, a.exited)
+	if proc != nil {
+		proc.close()
+	}
 	return nil
 }
 
@@ -1728,7 +2873,7 @@ func (c *codexAppServerSession) handleServerRequest(env codexRPCEnvelope) {
 			CreatedAt: time.Now().UnixMilli(),
 		}
 		done := make(chan bool, 1)
-		c.opts.CB.OnPermission(req, func(allow bool, _ string) {
+		c.opts.CB.OnPermission(req, func(allow bool, _ bool, _ string) {
 			select {
 			case done <- allow:
 			default:
@@ -2082,7 +3227,7 @@ func runAgyHeadlessJSON(ctx context.Context, bin string, opts HeadlessReviewOpts
 	baseArgs := []string{
 		"--mode", "plan",
 		"--sandbox",
-		"--settings", agyPlanReadOnlySettings(opts.WorkDir),
+		"--settings", agyPlanReadOnlySettingsWithExtra(opts.WorkDir, opts.AgyExtraAllow),
 		"--output-format", "json",
 		"--json-schema", schemaFile,
 	}

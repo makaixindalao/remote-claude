@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { PlusIcon, RotateCcwIcon, SaveIcon, Trash2Icon } from 'lucide-react'
+import { ChevronDownIcon, PlusIcon, RotateCcwIcon, SaveIcon, ShieldCheckIcon, Trash2Icon, XIcon } from 'lucide-react'
 import { toast } from 'sonner'
+import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Select, SelectContent, SelectItem, SelectSeparator, SelectTrigger, SelectValue } from '@/components/ui/select'
@@ -37,10 +39,16 @@ export function WorkflowSettings() {
   const { projects } = useData()
   const [scope, setScope] = useState('') // '' = 全局默认，非空 = 项目覆写
   const [preset, setPreset] = useState<WorkflowPresetConfig | null>(null)
+  const [agyAllowCommands, setAgyAllowCommands] = useState<string[]>([])
+  const [agyBuiltInAllowCommands, setAgyBuiltInAllowCommands] = useState<string[]>([])
+  const [newAllowRule, setNewAllowRule] = useState('')
+  const [showBuiltInAllow, setShowBuiltInAllow] = useState(false)
   const [inherited, setInherited] = useState(false)
   const [useReclaude, setUseReclaude] = useState(false)
   const [saving, setSaving] = useState(false)
   const loadSeqRef = useRef(0)
+  const loadedAllowRef = useRef<string[]>([])
+  const allowDirtyRef = useRef(false)
 
   const load = useCallback(async (proj: string) => {
     const mySeq = ++loadSeqRef.current
@@ -48,7 +56,12 @@ export function WorkflowSettings() {
     try {
       const res = await workflowApi.getPreset(proj)
       if (loadSeqRef.current !== mySeq) return
+      const loadedAllow = res.agyAllowCommands ?? []
+      loadedAllowRef.current = loadedAllow
+      allowDirtyRef.current = false
       setPreset(res.preset)
+      setAgyAllowCommands(loadedAllow)
+      setAgyBuiltInAllowCommands(res.agyBuiltInAllowCommands ?? [])
       setInherited(res.inherited)
       setUseReclaude(res.useReclaude)
     } catch (e) {
@@ -61,15 +74,54 @@ export function WorkflowSettings() {
     void load(scope)
   }, [scope, load])
 
+  function normalizeDraftRule(raw: string): string {
+    return raw.trim().replace(/\s+/g, ' ')
+  }
+
+  function addAllowRule() {
+    const rule = normalizeDraftRule(newAllowRule)
+    if (!rule) return
+    if (agyAllowCommands.includes(rule)) {
+      setNewAllowRule('')
+      return
+    }
+    allowDirtyRef.current = true
+    setAgyAllowCommands((cur) => [...cur, rule])
+    setNewAllowRule('')
+  }
+
+  function removeAllowRule(rule: string) {
+    allowDirtyRef.current = true
+    setAgyAllowCommands((cur) => cur.filter((x) => x !== rule))
+  }
+
   async function save() {
     if (!preset) return
     const reqScope = scope
+    const pendingRule = normalizeDraftRule(newAllowRule)
+    const nextAllow = pendingRule && !agyAllowCommands.includes(pendingRule) ? [...agyAllowCommands, pendingRule] : agyAllowCommands
+    let allowPatch: { add?: string[]; remove?: string[] } | undefined
+    if (allowDirtyRef.current || pendingRule) {
+      const prevSet = new Set(loadedAllowRef.current)
+      const nextSet = new Set(nextAllow)
+      const add = nextAllow.filter((r) => !prevSet.has(r))
+      const remove = loadedAllowRef.current.filter((r) => !nextSet.has(r))
+      if (add.length > 0 || remove.length > 0) {
+        allowPatch = { add, remove }
+      }
+    }
     const mySeq = ++loadSeqRef.current
     setSaving(true)
     try {
-      const res = await workflowApi.savePreset(reqScope, preset, false)
+      const res = await workflowApi.savePreset(reqScope, preset, false, allowPatch)
       if (loadSeqRef.current !== mySeq) return
+      const latestAllow = res.agyAllowCommands ?? nextAllow
+      loadedAllowRef.current = latestAllow
+      allowDirtyRef.current = false
       setPreset(res.preset)
+      setAgyAllowCommands(latestAllow)
+      setAgyBuiltInAllowCommands(res.agyBuiltInAllowCommands ?? agyBuiltInAllowCommands)
+      setNewAllowRule('')
       setInherited(res.inherited)
       toast.success(reqScope ? `已保存项目 ${reqScope} 的工作流配置` : '已保存全局工作流角色配置')
     } catch (e) {
@@ -89,6 +141,12 @@ export function WorkflowSettings() {
       const res = await workflowApi.savePreset(reqScope, preset, true)
       if (loadSeqRef.current !== mySeq) return
       setPreset(res.preset)
+      if (res.agyAllowCommands) {
+        loadedAllowRef.current = res.agyAllowCommands
+        allowDirtyRef.current = false
+        setAgyAllowCommands(res.agyAllowCommands)
+      }
+      if (res.agyBuiltInAllowCommands) setAgyBuiltInAllowCommands(res.agyBuiltInAllowCommands)
       setInherited(res.inherited)
       toast.success(`项目 ${reqScope} 已恢复继承全局默认配置`)
     } catch (e) {
@@ -375,6 +433,71 @@ export function WorkflowSettings() {
                   onCheckedChange={(checked) => setPreset({ ...preset, runBaselineTests: checked })}
                 />
               </div>
+            </div>
+          </Section>
+
+          <Section
+            title="AGY 无头只读命令白名单（全局）"
+            desc="AGY 在 plan 只读模式（PM / 架构师 / AGY 审查）下运行于系统沙箱内；此处配置的命令前缀全局自动放行，不随单个项目配置重置。编排任务中点击「永久放行」也会自动添加到这里。"
+          >
+            <div className="space-y-3 rounded-xl border bg-card p-4">
+              <div className="flex flex-wrap items-center gap-2">
+                <Input
+                  value={newAllowRule}
+                  onChange={(e) => setNewAllowRule(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault()
+                      addAllowRule()
+                    }
+                  }}
+                  placeholder="添加命令前缀，例如 python3、swift、go list"
+                  className="h-8 flex-1 min-w-48 font-mono text-xs"
+                />
+                <Button type="button" variant="outline" size="sm" onClick={addAllowRule} disabled={!newAllowRule.trim()}>
+                  <PlusIcon className="size-3.5" />
+                  添加
+                </Button>
+              </div>
+
+              {agyAllowCommands.length === 0 ? (
+                <p className="text-xs text-muted-foreground">
+                  暂未添加自定义永久放行命令。AGY 执行白名单外命令时会在编排页弹出审批卡，可按需选择「临时放行」或「永久放行」。
+                </p>
+              ) : (
+                <div className="flex flex-wrap gap-1.5">
+                  {agyAllowCommands.map((rule) => (
+                    <Badge key={rule} variant="secondary" className="gap-1 pr-1 font-mono text-xs font-normal">
+                      <ShieldCheckIcon className="size-3 text-muted-foreground" />
+                      <span>{rule}</span>
+                      <button
+                        type="button"
+                        aria-label={`移除 ${rule}`}
+                        onClick={() => removeAllowRule(rule)}
+                        className="ml-0.5 rounded-sm p-0.5 text-muted-foreground hover:bg-muted-foreground/15 hover:text-foreground"
+                      >
+                        <XIcon className="size-3" />
+                      </button>
+                    </Badge>
+                  ))}
+                </div>
+              )}
+
+              {agyBuiltInAllowCommands.length > 0 && (
+                <Collapsible open={showBuiltInAllow} onOpenChange={setShowBuiltInAllow} className="border-t pt-2.5">
+                  <CollapsibleTrigger className="flex items-center gap-1.5 text-xs text-muted-foreground hover:text-foreground">
+                    <ChevronDownIcon className={`size-3.5 transition-transform ${showBuiltInAllow ? 'rotate-180' : ''}`} />
+                    <span>内置只读命令白名单（默认放行，共 {agyBuiltInAllowCommands.length} 项）</span>
+                  </CollapsibleTrigger>
+                  <CollapsibleContent className="mt-2 flex flex-wrap gap-1.5">
+                    {agyBuiltInAllowCommands.map((cmd) => (
+                      <code key={cmd} className="rounded bg-muted/60 px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">
+                        {cmd}
+                      </code>
+                    ))}
+                  </CollapsibleContent>
+                </Collapsible>
+              )}
             </div>
           </Section>
 

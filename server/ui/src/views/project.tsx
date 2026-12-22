@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react'
 import {
   ArchiveIcon,
   ArchiveRestoreIcon,
@@ -8,7 +8,10 @@ import {
   EyeIcon,
   EyeOffIcon,
   GitBranchIcon,
+  KanbanIcon,
   LayersIcon,
+  Loader2Icon,
+  NetworkIcon,
   PencilIcon,
   PlusIcon,
   SquareTerminalIcon,
@@ -39,12 +42,18 @@ import { readLocal, writeLocal } from '@/lib/cache'
 import { cn } from '@/lib/utils'
 
 type Filter = 'active' | 'archived' | 'all'
+type ProjectViewMode = 'detail' | 'canvas'
+
+const WorkflowOverviewCanvas = lazy(() =>
+  import('@/components/workflow-canvas').then((m) => ({ default: m.WorkflowOverviewCanvas })),
+)
 
 export function ProjectView({ project }: { project: string }) {
   const { projects, agents, loaded, archiveSession, deleteSession, hideProject, renameProject } = useData()
   const renaming = useRenaming()
   const { tasks: workflowTasks, activeTasks: activeWorkflowTasks, archivedTasks: archivedWorkflowTasks, refresh: refreshWorkflows } = useWorkflowList(project)
   const p = projects.find((x) => x.name === project)
+  const [viewMode, setViewMode] = useState<ProjectViewMode>('detail')
   const [createOpen, setCreateOpen] = useState(false)
   const [filter, setFilter] = useState<Filter>('active')
   const [wfFilter, setWfFilter] = useState<Filter>('active')
@@ -98,6 +107,29 @@ export function ProjectView({ project }: { project: string }) {
         subtitle={p && [p.hidden && '已隐藏', p.path].filter(Boolean).join(' · ')}
         rename={p && { value: projectLabel(p), project, ...renaming, onSave: (title) => void renameProject(project, title) }}
       >
+        {(activeWorkflowTasks.length > 0 || viewMode === 'canvas') && (
+          <div className="inline-flex items-center rounded-lg border bg-muted/40 p-0.5 text-xs">
+            {(
+              [
+                ['detail', '项目详情', KanbanIcon],
+                ['canvas', '无边画布', NetworkIcon],
+              ] as const
+            ).map(([m, label, Icon]) => (
+              <button
+                key={m}
+                type="button"
+                onClick={() => setViewMode(m)}
+                className={cn(
+                  'inline-flex items-center gap-1 rounded-md px-2 py-1 transition-colors',
+                  viewMode === m ? 'bg-background font-medium text-foreground shadow-xs' : 'text-muted-foreground hover:text-foreground',
+                )}
+              >
+                <Icon className="size-3.5" />
+                <span className="hidden @xl/header:inline">{label}</span>
+              </button>
+            ))}
+          </div>
+        )}
         {/* 新对话：每次新开一个 tmux 会话（claude 是网页对话）；「终端」接回这个项目共用的那个（和 Mac 上 scc 是同一个） */}
         {p?.exists && (
           <Button variant="outline" size="sm" onClick={() => setCreateOpen(true)}>
@@ -172,6 +204,19 @@ export function ProjectView({ project }: { project: string }) {
         >
           它可能不在 RCWEB_ROOT 下，或者目录被改名、删掉了。
         </NotFound>
+      ) : viewMode === 'canvas' ? (
+        <div className="min-h-0 flex-1 overflow-hidden">
+          <Suspense
+            fallback={
+              <div className="flex h-full items-center justify-center text-xs text-muted-foreground">
+                <Loader2Icon className="mr-2 size-4 animate-spin" />
+                加载无边画布…
+              </div>
+            }
+          >
+            <WorkflowOverviewCanvas project={project} tasks={activeWorkflowTasks} />
+          </Suspense>
+        </div>
       ) : (
         <div className="min-h-0 flex-1 overflow-y-auto">
           <div className="mx-auto max-w-3xl p-4 md:p-8">
@@ -326,7 +371,7 @@ export function ProjectView({ project }: { project: string }) {
           </div>
         </div>
       )}
-      {p?.exists && <StartComposer project={project} placeholder="在这个项目里开个新对话（/ 看命令）" />}
+      {p?.exists && viewMode !== 'canvas' && <StartComposer project={project} placeholder="在这个项目里开个新对话（/ 看命令）" />}
     </>
   )
 }
