@@ -24,7 +24,7 @@ import (
 // codex / grok 的会话不按项目分目录（见 codex.go / grok.go），按会话记录的 cwd 归到项目里：
 // 在项目子目录里开的也算这个项目，嵌套的项目归里面那个。
 
-var sessionIDRe = regexp.MustCompile(`^[A-Za-z0-9-]{1,100}$`)
+var sessionIDRe = regexp.MustCompile(`^[A-Za-z0-9_-]{1,100}$`)
 
 // Claude Code 把项目路径里非字母数字的字符一律换成 -
 func mangle(p string) string {
@@ -114,13 +114,23 @@ func (s *Server) projectList() []projRef {
 	for _, name := range s.discover() {
 		add(name, true)
 	}
-	// codex / grok：在已知项目子目录里开的会话就归那个项目，不另立门户；浅的先收，深的就落进它里面了
+	// codex / grok / omp / opencode：在已知项目子目录里开的会话就归那个项目，不另立门户；浅的先收，深的就落进它里面了
 	set := map[string]bool{}
 	for _, f := range s.codexAll() {
 		set[f.cwd] = true
 	}
 	for _, g := range s.grokAll() {
 		set[g.cwd] = true
+	}
+	for _, o := range s.ompAll() {
+		if o.cwd != "" {
+			set[o.cwd] = true
+		}
+	}
+	for _, oc := range s.opencodeAll() {
+		if oc.cwd != "" {
+			set[oc.cwd] = true
+		}
 	}
 	// worktree / 克隆里开的换成主仓库，再按深浅排
 	known := refPaths(out)
@@ -253,6 +263,12 @@ func (s *Server) projects() []Project {
 	for _, a := range s.agyAll() {
 		count(agentAgy, a.id, a.cwd, a.mtime)
 	}
+	for _, o := range s.ompAll() {
+		count(agentOmp, o.id, o.cwd, o.mtime)
+	}
+	for _, oc := range s.opencodeAll() {
+		count(agentOpencode, oc.id, oc.cwd, oc.mtime)
+	}
 	return out
 }
 
@@ -326,14 +342,34 @@ func (s *Server) listSessions(projectPath string) []SessionInfo {
 			out = append(out, info)
 		}
 	}
+	for _, o := range s.ompAll() {
+		if p, wt := s.owner(o.cwd, paths); p == projectPath {
+			info := s.ompInfo(o)
+			info.Worktree = wt
+			out = append(out, info)
+		}
+	}
+	for _, oc := range s.opencodeAll() {
+		if p, wt := s.owner(oc.cwd, paths); p == projectPath {
+			info := s.opencodeInfo(oc)
+			info.Worktree = wt
+			out = append(out, info)
+		}
+	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Mtime > out[j].Mtime })
 	return out
 }
 
 func (s *Server) withTitles(list []SessionInfo) {
 	for i := range list {
-		if list[i].Agent == agentCodex && list[i].Title == "" {
+		if list[i].Title != "" {
+			continue
+		}
+		switch list[i].Agent {
+		case agentCodex:
 			list[i].Title = s.codexTitle(list[i].path)
+		case agentOmp:
+			list[i].Title = s.ompTitle(list[i].path)
 		}
 	}
 }
@@ -415,6 +451,28 @@ func (s *Server) findSession(projectPath, agent, id string) (info SessionInfo, o
 				return info, true
 			}
 		}
+	case agentOmp:
+		for _, o := range s.ompAll() {
+			if o.id != id {
+				continue
+			}
+			if p, wt := s.owner(o.cwd, refPaths(s.projectList())); p == projectPath {
+				info := s.ompInfo(o)
+				info.Title, info.Worktree = s.ompTitle(o.path), wt
+				return info, true
+			}
+		}
+	case agentOpencode:
+		for _, oc := range s.opencodeAll() {
+			if oc.id != id {
+				continue
+			}
+			if p, wt := s.owner(oc.cwd, refPaths(s.projectList())); p == projectPath {
+				info := s.opencodeInfo(oc)
+				info.Worktree = wt
+				return info, true
+			}
+		}
 	}
 	return SessionInfo{}, false
 }
@@ -428,6 +486,10 @@ func sessionEntries(info SessionInfo, limit int) ([]Entry, bool, error) {
 		return readGrokEntries(info.path, limit)
 	case agentAgy:
 		return readAgyEntries(info.path, limit)
+	case agentOmp:
+		return readOmpEntries(info.path, limit)
+	case agentOpencode:
+		return readOpencodeEntries(info, limit)
 	}
 	return readEntries(info.path, limit)
 }

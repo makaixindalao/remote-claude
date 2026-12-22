@@ -334,6 +334,7 @@ function WorkflowTaskItem({
       t.status === 'planning' ||
       t.status === 'integrating' ||
       t.status === 'final_review' ||
+      t.status === 'delta_planning' ||
       merging)
   const here = active(href.workflow(t.id))
   const [archiving, setArchiving] = useState(false)

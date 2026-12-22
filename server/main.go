@@ -41,6 +41,10 @@ type Config struct {
 	GrokBin     string
 	AgyDir      string // agy（Antigravity CLI）的数据目录，会话在 conversations/ 下（见 agy.go）
 	AgyBin      string
+	OmpDir      string // omp（Oh My Pi）的数据目录（默认 ~/.omp/agent），会话在 sessions/ 下（见 omp.go）
+	OmpBin      string
+	OpencodeDir string // opencode（OpenCode）的数据目录（默认 ~/.local/share/opencode），会话在 opencode.db（见 opencode.go）
+	OpencodeBin string
 	TmuxBin     string
 	// 网页终端新建 tmux 会话时，是否像 scc 一样补 --dangerously-skip-permissions
 	TermSkipPermissions bool
@@ -181,6 +185,10 @@ func loadConfig() (*Config, error) {
 		GrokBin:             env("RCWEB_GROK_BIN", "grok"),
 		AgyDir:              filepath.Clean(env("RCWEB_AGY_DIR", filepath.Join(home, ".gemini", "antigravity-cli"))),
 		AgyBin:              env("RCWEB_AGY_BIN", "agy"),
+		OmpDir:              ompDefaultDir(home),
+		OmpBin:              env("RCWEB_OMP_BIN", "omp"),
+		OpencodeDir:         opencodeDefaultDir(home),
+		OpencodeBin:         env("RCWEB_OPENCODE_BIN", "opencode"),
 		TmuxBin:             env("RCWEB_TMUX_BIN", "tmux"),
 		TermSkipPermissions: env("RCWEB_TERM_SKIP_PERMISSIONS", "1") == "1",
 		Name:                machineName(os.Getenv("RCWEB_NAME")),
@@ -223,6 +231,50 @@ func env(key, def string) string {
 		return v
 	}
 	return def
+}
+
+// ompDefaultDir：解析 omp（Oh My Pi）的数据目录，尊重 RCWEB_OMP_DIR > OMP_AGENT_DIR > PI_CODING_AGENT_DIR > OMP_PROFILE/PI_PROFILE > ~/.omp/agent
+func ompDefaultDir(home string) string {
+	absClean := func(p string) string {
+		if a, err := filepath.Abs(p); err == nil {
+			return filepath.Clean(a)
+		}
+		return filepath.Clean(p)
+	}
+	if v := os.Getenv("RCWEB_OMP_DIR"); v != "" {
+		return absClean(v)
+	}
+	if v := os.Getenv("OMP_AGENT_DIR"); v != "" {
+		return absClean(v)
+	}
+	if v := os.Getenv("PI_CODING_AGENT_DIR"); v != "" {
+		return absClean(v)
+	}
+	profile := strings.TrimSpace(os.Getenv("OMP_PROFILE"))
+	if profile == "" && os.Getenv("OMP_PROFILE") == "" {
+		profile = strings.TrimSpace(os.Getenv("PI_PROFILE"))
+	}
+	if profile != "" && profile != "default" && !strings.ContainsAny(profile, "/\\") && profile != "." && profile != ".." {
+		return absClean(filepath.Join(home, ".omp", "profiles", profile, "agent"))
+	}
+	return absClean(filepath.Join(home, ".omp", "agent"))
+}
+
+// opencodeDefaultDir：解析 OpenCode 的数据目录，尊重 RCWEB_OPENCODE_DIR > XDG_DATA_HOME/opencode > ~/.local/share/opencode
+func opencodeDefaultDir(home string) string {
+	absClean := func(p string) string {
+		if a, err := filepath.Abs(p); err == nil {
+			return filepath.Clean(a)
+		}
+		return filepath.Clean(p)
+	}
+	if v := os.Getenv("RCWEB_OPENCODE_DIR"); v != "" {
+		return absClean(v)
+	}
+	if xdg := os.Getenv("XDG_DATA_HOME"); xdg != "" {
+		return absClean(filepath.Join(filepath.Clean(xdg), "opencode"))
+	}
+	return absClean(filepath.Join(home, ".local", "share", "opencode"))
 }
 
 // loadDotEnv 把 $RCWEB_ENV_FILE（默认 ./.env）里的 KEY=VALUE 读进环境变量。

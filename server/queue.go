@@ -284,9 +284,9 @@ func (h *chatHub) outboxSent(name, id string, err error) {
 			rm.outbox = append(rm.outbox[:i:i], rm.outbox[i+1:]...)
 		} else {
 			rm.outbox[i].sent = time.Now().UnixMilli()
-			// agy / codex 不写 claude 的 queue-operation enqueue：对方在忙（或前面还有没落盘的消息）时，
-			// 打进去后立刻转成「排队中」（held），一直留到会话记录里真正出现这条 user 消息
-			if (agent == agentAgy || agent == agentCodex) && (busy || i > 0) {
+			// 扫出来的 CLI（agy / codex / omp / opencode）不写 claude 的 queue-operation enqueue：
+			// 对方在忙（或前面还有没落盘的消息）时，打进去后立刻转成「排队中」（held），一直留到会话记录里真正出现这条 user 消息
+			if scannedAgent(agent) && (busy || i > 0) {
 				rm.outbox[i].held = true
 			}
 		}

@@ -309,7 +309,7 @@ func (s *Server) projectTrashable(path string) error {
 	if !strictlyUnder(s.cfg.Root, path) {
 		return errors.New(path + " 不在项目根目录下，不挪它的目录")
 	}
-	for _, d := range []string{s.claudeDir(), s.cfg.CodexDir, s.cfg.GrokDir, s.cfg.AgyDir, stateDir()} {
+	for _, d := range []string{s.claudeDir(), s.cfg.CodexDir, s.cfg.GrokDir, s.cfg.AgyDir, s.cfg.OmpDir, s.cfg.OpencodeDir, stateDir()} {
 		if d != "" && underDir(path, d) {
 			return errors.New(path + " 里有 " + d + "（对话记录或 rcweb 的数据），不挪它的目录")
 		}

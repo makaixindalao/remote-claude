@@ -134,6 +134,14 @@ func workflowTransientRetryable(agent, errMsg string) (string, bool) {
 		if p, ok := agyPlan(msg); ok {
 			return p.what, true
 		}
+	case agentOmp:
+		if p, ok := ompPlan(msg); ok {
+			return p.what, true
+		}
+	case agentOpencode:
+		if p, ok := opencodePlan(msg); ok {
+			return p.what, true
+		}
 	}
 	if wfTransientErrRe.MatchString(msg) {
 		low := strings.ToLower(msg)
@@ -2001,6 +2009,9 @@ func (h *workflowHub) guardianResumeTask(ctx context.Context, taskID string, cfg
 		return false, "守护者自动介入次数已达上限，已取消恢复", nil
 	}
 
+	if cerr := h.cancelAcceptancePipeline(taskID); cerr != nil {
+		return false, "", cerr
+	}
 	// 仅对非接管、未完成的单元排干残留执行器；严禁触碰任何人工接管或终端接管单元
 	for _, u := range snap.Units {
 		if u.Status != wfUnitDone && u.Status != wfUnitCancelled && !u.HumanTakeover && strings.TrimSpace(u.TerminalChatID) == "" {
@@ -2036,6 +2047,10 @@ func (h *workflowHub) guardianResumeTask(ctx context.Context, taskID string, cfg
 		case wfTaskIntegrating, wfTaskFinalReview:
 			t.Status = wfTaskIntegrating
 			nextAction = "integrate"
+		case wfTaskDeltaPlanning:
+			t.Status = wfTaskDeltaPlanning
+			t.ArchitectStep = wfArchDesign
+			nextAction = "delta_plan"
 		case wfTaskExecuting:
 			if t.IntegrationBranch == "" {
 				return errors.New("缺少集成分支，拒绝绕过计划审批门禁")
@@ -2105,15 +2120,28 @@ func (h *workflowHub) guardianResumeTask(ctx context.Context, taskID string, cfg
 		return true, "已自动恢复异常暂停的架构规划", nil
 	}
 
+	var launchAccept func(label string, fn func(ctx context.Context, gen uint64) bool) bool
+	if nextAction == "integrate" || nextAction == "delta_plan" {
+		launchAccept, _, _ = h.prepareAcceptancePipeline(taskID, true)
+	}
 	release()
 	h.ensureWatchdog()
 	h.broadcastTask(t)
 	switch nextAction {
 	case "integrate":
-		h.spawnTaskGoroutine(taskID, "", "guardian-resume-integrate", func() {
-			h.runIntegrationAndAcceptance(taskID)
-		})
+		if launchAccept == nil || !launchAccept("guardian-resume-integrate", func(ctx context.Context, gen uint64) bool {
+			return h.runIntegrationAndAcceptance(ctx, taskID, gen)
+		}) {
+			return false, "集成与终验执行器已被新操作取消或正在退出", nil
+		}
 		return true, "已自动恢复异常暂停的集成与终验流程", nil
+	case "delta_plan":
+		if launchAccept == nil || !launchAccept("guardian-resume-delta-plan", func(ctx context.Context, gen uint64) bool {
+			return h.runArchitectDeltaPlanning(ctx, taskID, gen)
+		}) {
+			return false, "增量补差规划执行器已被新操作取消或正在退出", nil
+		}
+		return true, "已自动恢复异常暂停的架构增量补差规划", nil
 	case "schedule":
 		h.scheduleUnits(taskID)
 		return true, "已自动恢复异常暂停的并行调度", nil
@@ -2645,8 +2673,11 @@ func collectFocusChannels(task *WorkflowTask, signals []guardianSignal) []string
 		switch task.Status {
 		case wfTaskIntake, wfTaskAwaitingConfirm:
 			add("pm")
-		case wfTaskPlanning, wfTaskAwaitingPlanApproval, wfTaskIntegrating, wfTaskFinalReview:
+		case wfTaskPlanning, wfTaskDeltaPlanning, wfTaskAwaitingPlanApproval, wfTaskIntegrating, wfTaskFinalReview:
 			add("architect")
+			if task.Status == wfTaskFinalReview {
+				add("pm")
+			}
 		}
 	}
 	if len(out) > 4 {

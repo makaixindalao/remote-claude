@@ -16,7 +16,7 @@ import { PinContext, usePins } from '@/components/pin'
 import { TerminalDialogCard } from '@/components/terminal-dialog'
 import { QueuedMessages } from '@/components/queued'
 import { RewindCard, RewindContext, RewindListCard, RewindPicker, type RewindActions } from '@/components/rewind'
-import { Spark } from '@/components/spark'
+import { DrawnSpark, Spark } from '@/components/spark'
 import { StartComposer } from '@/components/start-composer'
 import { StatusDot, useBeat } from '@/components/state-dot'
 import { AsleepMark, chatStatus } from '@/components/asleep-mark'
@@ -29,7 +29,7 @@ import { useChat } from '@/hooks/use-chat'
 import { useLoadOlder } from '@/hooks/use-load-older'
 import { useData, type CloseHow } from '@/hooks/use-data'
 import { useHistory } from '@/hooks/use-history'
-import { agentLabel, agentOf, defaultMode } from '@/lib/agents'
+import { agentLabel, agentOf, defaultMode, hasChat, type Agent } from '@/lib/agents'
 import type { Entry } from '@/lib/api'
 import { splitAttachments } from '@/lib/attachments'
 import { modelName } from '@/lib/models'
@@ -260,7 +260,7 @@ export function ChatView({ id }: { id: string }) {
             info?.sessionId && info.project ? (
               // 接着说用底下的输入框；这里只是去看完整的记录
               <Button variant="outline" asChild>
-                <a href={href.session(info.project, info.sessionId)}>打开会话记录</a>
+                <a href={href.session(info.project, info.sessionId, agent)}>打开会话记录</a>
               </Button>
             ) : (
               <Button asChild>
@@ -421,8 +421,8 @@ export function ChatView({ id }: { id: string }) {
                     <p className="mt-1">发条消息开始吧</p>
                   </div>
                 )}
-                {/* 子代理自己的过程：claude 记在 subagents/agent-*.jsonl，agy 各是会话库，codex 各是 rollout */}
-                <SubagentSource.Provider value={agent === 'claude' || agent === 'agy' || agent === 'codex' ? `/api/chats/${encodeURIComponent(id)}/agent?` : undefined}>
+                {/* 子代理自己的过程：所有支持网页对话的 CLI 都挂同一个子代理日志接口 */}
+                <SubagentSource.Provider value={hasChat(agent) ? `/api/chats/${encodeURIComponent(id)}/agent?` : undefined}>
                   <RewindContext.Provider value={rewindCtx}>
                     <PinContext.Provider value={pins}>
                       <Transcript
@@ -449,7 +449,7 @@ export function ChatView({ id }: { id: string }) {
                   </div>
                 )}
                 {running && pending.length === 0 && !inTerminal && !dialog && (
-                  <Activity activity={activityOf(info?.activity, entries)} since={turnStart(entries)} skew={chat.skew} color={agentColor[agent]} />
+                  <Activity activity={activityOf(info?.activity, entries)} since={turnStart(entries)} skew={chat.skew} color={agentColor[agent]} agent={agent} />
                 )}
                 <QueuedMessages items={chat.queue} onSendNow={agent === 'claude' && !orcaChat && running ? chat.sendNow : undefined} />
                 {result?.ok && !running && (
@@ -601,7 +601,7 @@ function activityOf(activity: string | undefined, entries: Entry[]) {
 
 // Claude Code 那一行：逐帧的星（按在干嘛换动作）+ 扫光的「思考中… / 正在回复… / 正在运行 Bash…」
 // 扫光是灰字上扫过一道陶土色的光（claude.ai 的思路），和星踩同一个节拍
-function Activity({ activity, since, skew = 0, color }: { activity: string; since?: number; skew?: number; color: string }) {
+function Activity({ activity, since, skew = 0, color, agent = 'claude' }: { activity: string; since?: number; skew?: number; color: string; agent?: Agent }) {
   const compacting = activity === 'compacting'
   const label = activity.startsWith('tool:')
     ? `正在运行 ${activity.slice(5)}`
@@ -622,9 +622,10 @@ function Activity({ activity, since, skew = 0, color }: { activity: string; sinc
   }, [])
   const secs = since ? Math.max(0, Math.floor((now + skew - since) / 1000)) : undefined
   const beat = useBeat()
+  const Mark = agent === 'claude' ? Spark : DrawnSpark
   return (
     <div className="flex animate-in items-center gap-2 py-1 text-sm duration-300 fade-in">
-      <Spark state={activity.startsWith('tool:') ? 'tool' : activity === 'text' ? 'write' : 'think'} className="text-base" style={{ color }} />
+      <Mark state={activity.startsWith('tool:') ? 'tool' : activity === 'text' ? 'write' : 'think'} className="text-base" style={{ color }} />
       {secs !== undefined && (
         <span className="text-muted-foreground tabular-nums">{secs < 60 ? `${secs}s` : `${Math.floor(secs / 60)}m ${secs % 60}s`} ·</span>
       )}

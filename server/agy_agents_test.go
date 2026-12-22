@@ -244,7 +244,7 @@ func TestAgySubagentLog(t *testing.T) {
 	g := newAgySubRig(t)
 	for _, q := range []string{"tool=call_b", "agent=" + agyChildB, "tool=agy:" + agyChildB, "agent=agy&id=x&tool=call_b"} {
 		w := httptest.NewRecorder()
-		g.s.writeAgent(w, httptest.NewRequest("GET", "/api/chats/x/agent?"+q, nil), g.parentDB, g.root)
+		g.s.writeAgent(w, httptest.NewRequest("GET", "/api/chats/x/agent?"+q, nil), agentAgy, "", g.parentDB, g.root)
 		var out struct {
 			AgentID string `json:"agentId"`
 			Page    page   `json:"page"`
@@ -257,7 +257,7 @@ func TestAgySubagentLog(t *testing.T) {
 		}
 	}
 	w := httptest.NewRecorder()
-	g.s.writeAgent(w, httptest.NewRequest("GET", "/api/chats/x/agent?tool=nope", nil), g.parentDB, g.root)
+	g.s.writeAgent(w, httptest.NewRequest("GET", "/api/chats/x/agent?tool=nope", nil), agentAgy, "", g.parentDB, g.root)
 	if w.Code != 404 {
 		t.Fatalf("没有的：%d", w.Code)
 	}

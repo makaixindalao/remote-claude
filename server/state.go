@@ -73,6 +73,9 @@ func stateDir() string {
 
 // trashSession 把会话文件和附属目录挪进回收站，旁边留一份 meta.json 记原来的位置
 func (s *Server) trashSession(project string, info SessionInfo) (string, error) {
+	if info.Agent == agentOpencode {
+		return s.trashOpencodeSession(project, info)
+	}
 	dest := filepath.Join(s.agentHome(info.Agent), ".rcweb-trash", time.Now().Format("20060102-150405")+"-"+info.ID)
 	if err := os.MkdirAll(dest, 0o700); err != nil {
 		return "", err
@@ -86,6 +89,11 @@ func (s *Server) trashSession(project string, info SessionInfo) (string, error) 
 		home := s.agentHome(agentAgy)
 		srcs = append(srcs, info.path+"-wal", info.path+"-shm", filepath.Join(home, "brain", info.ID),
 			filepath.Join(home, "annotations", info.ID+".pbtxt"))
+	case agentOmp:
+		// omp 附属产物/子代理目录与 .jsonl 同名去掉扩展名
+		if stem, ok := strings.CutSuffix(info.path, ".jsonl"); ok {
+			srcs = append(srcs, stem)
+		}
 	}
 	moved := []string{}
 	for _, src := range srcs {
@@ -103,6 +111,9 @@ func (s *Server) trashSession(project string, info SessionInfo) (string, error) 
 	}, "", "  ")
 	_ = os.WriteFile(filepath.Join(dest, "meta.json"), meta, 0o600)
 	_ = s.titles.set(info.ID, "") // 手动改的名称已经记在 meta.json 的 title 里了
+	if info.Agent == agentOmp {
+		s.ompInvalidate()
+	}
 	return dest, nil
 }
 
@@ -153,7 +164,7 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "没有这个会话")
 		return
 	}
-	if name := s.runningTmux(info.ID); name != "" {
+	if name := s.runningTmux(info.Agent, info.ID); name != "" {
 		writeErr(w, http.StatusConflict, "这个会话正在终端里跑（tmux "+name+"），先退出再删")
 		return
 	}
@@ -167,17 +178,49 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 }
 
 // runningTmux：这个会话是不是正在某个 tmux 会话里跑。hooks 报过的直接查；没报过的（没挂 hooks 的老会话）
-// 看有没有「终端里继续」拼出来的那种会话名：cc-<目录名>-<ID 前 8 位>
-func (s *Server) runningTmux(id string) string {
-	if run, ok := s.status.bySession()[id]; ok {
-		return run.Tmux
+// 看有没有「终端里继续」拼出来的那种会话名：<prefix>-<目录名>-<sessionNameToken>
+// 同时核验 agent 与完整 SessionID，绝不跨 CLI 或按短后缀误命中其它会话。
+func (s *Server) runningTmux(agent, id string) string {
+	wantAgent := normAgent(agent)
+	if name := s.status.tmuxForSession(agent, id); name != "" {
+		return name
 	}
-	if len(id) < 8 {
+	tok := sessionNameToken(id)
+	if len(tok) < 4 {
 		return ""
 	}
+	prefixOK := func(name string) bool {
+		if agent == "" {
+			return strings.HasPrefix(name, "cc-") || strings.HasPrefix(name, "cx-") || strings.HasPrefix(name, "gk-") ||
+				strings.HasPrefix(name, "ag-") || strings.HasPrefix(name, "om-") || strings.HasPrefix(name, "oc-")
+		}
+		switch wantAgent {
+		case agentCodex:
+			return strings.HasPrefix(name, "cx-")
+		case agentGrok:
+			return strings.HasPrefix(name, "gk-")
+		case agentAgy:
+			return strings.HasPrefix(name, "ag-")
+		case agentOmp:
+			return strings.HasPrefix(name, "om-")
+		case agentOpencode:
+			return strings.HasPrefix(name, "oc-")
+		default:
+			return strings.HasPrefix(name, "cc-")
+		}
+	}
 	for _, t := range s.tmuxSessions() {
-		if (strings.HasPrefix(t.Name, "cc-") || strings.HasPrefix(t.Name, "cx-") || strings.HasPrefix(t.Name, "gk-")) &&
-			strings.HasSuffix(t.Name, "-"+id[:8]) {
+		if t.SessionID != "" && t.SessionID != id {
+			continue
+		}
+		if agent != "" && t.Agent != "" && normAgent(t.Agent) != wantAgent {
+			continue
+		}
+		if prefixOK(t.Name) && strings.HasSuffix(t.Name, "-"+tok) {
+			// 若已被识别为网页对话但会话 ID 为空（如空首页），不按名字后缀假定它正在跑该会话
+			if t.Chat && t.SessionID == "" {
+				continue
+			}
 			return t.Name
 		}
 	}

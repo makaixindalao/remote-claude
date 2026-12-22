@@ -15,6 +15,9 @@ const (
 	wfMaxGuidanceFindingBytes = 32 << 10
 	wfMaxGuidancePrevBytes    = 8 << 10
 	wfMaxReviewerGuideBytes   = 8 << 10
+	wfMaxPMReviewSpecBytes    = 48 << 10
+	wfMaxPMReviewDiffBytes    = 96 << 10
+	wfMaxDeltaArchBytes       = 48 << 10
 )
 
 func truncateHeadUTF8(s string, maxBytes int) (string, bool) {
@@ -180,6 +183,110 @@ const finalAcceptanceSchema = `{
     "blockers": { "type": "array", "items": { "type": "string" } }
   },
   "required": ["verdict", "summary", "blockers"]
+}`
+
+// wfPMReviewSchemaJSON 产品经理只读需求复审严格结构化输出 Schema（兼容 Codex / Claude / AGY）
+const wfPMReviewSchemaJSON = `{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "verdict": {
+      "type": "string",
+      "enum": ["approve", "minor_fix", "major_replan"]
+    },
+    "summary": { "type": "string" },
+    "gap_resolutions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "gapId": { "type": "string" },
+          "status": { "type": "string", "enum": ["fixed", "not_fixed"] },
+          "note": { "type": "string" }
+        },
+        "required": ["gapId", "status", "note"]
+      }
+    },
+    "gaps": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "severity": { "type": "string", "enum": ["blocking", "note"] },
+          "title": { "type": "string" },
+          "spec_ref": { "type": "string" },
+          "evidence": { "type": "string" },
+          "fix_hint": { "type": "string" }
+        },
+        "required": ["severity", "title", "spec_ref", "evidence", "fix_hint"]
+      }
+    },
+    "fix_brief": { "type": "string" },
+    "fix_acceptance": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "replan_brief": { "type": "string" }
+  },
+  "required": ["verdict", "summary", "gap_resolutions", "gaps", "fix_brief", "fix_acceptance", "replan_brief"]
+}`
+
+// wfDeltaPlanSchemaJSON 架构师增量补差规划严格结构化输出 Schema（基于当前集成分支追加新特性/单元）
+const wfDeltaPlanSchemaJSON = `{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "summary": { "type": "string" },
+    "architecture_delta": { "type": "string" },
+    "features": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "id": { "type": "string" },
+          "title": { "type": "string" },
+          "summary": { "type": "string" },
+          "dependsOn": { "type": "array", "items": { "type": "string" } }
+        },
+        "required": ["id", "title", "summary", "dependsOn"]
+      }
+    },
+    "units": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "id": { "type": "string" },
+          "featureId": { "type": "string" },
+          "title": { "type": "string" },
+          "brief": { "type": "string" },
+          "acceptance": { "type": "array", "items": { "type": "string" } },
+          "hintPaths": { "type": "array", "items": { "type": "string" } },
+          "dependsOn": { "type": "array", "items": { "type": "string" } },
+          "suggestedTests": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "name": { "type": "string" },
+                "cwd": { "type": "string" },
+                "argv": { "type": "array", "items": { "type": "string" } },
+                "timeoutSeconds": { "type": "integer" }
+              },
+              "required": ["name", "cwd", "argv", "timeoutSeconds"]
+            }
+          }
+        },
+        "required": ["id", "featureId", "title", "brief", "acceptance", "hintPaths", "dependsOn", "suggestedTests"]
+      }
+    }
+  },
+  "required": ["summary", "architecture_delta", "features", "units"]
 }`
 
 // wfGuardianSchemaJSON 流程守护者严格结构化决策 Schema（兼容 Codex / Claude / AGY）
@@ -484,14 +591,22 @@ func buildArchitectGuidancePrompt(task *WorkflowTask, u *WorkflowUnit, req archG
 }
 
 func buildArchitectFinalAcceptancePrompt(task *WorkflowTask, specText, diffStat, diffPatch, integrationTestLog string) string {
+	return buildArchitectFinalAcceptancePromptWithPM(task, specText, diffStat, diffPatch, integrationTestLog, false)
+}
+
+func buildArchitectFinalAcceptancePromptWithPM(task *WorkflowTask, specText, diffStat, diffPatch, integrationTestLog string, pmReviewActive bool) string {
 	var b strings.Builder
+	scopeLine := "1. 逐项核对是否完整满足原始需求、是否存在跨单元集成缺口或遗漏；"
+	if pmReviewActive {
+		scopeLine = "1. 产品经理正在并行对照冻结需求规格做逐条需求复审，请你重点把关**技术与集成层**：跨单元契约一致性、模块衔接、并发/状态机完整性、以及全量集成测试与构建健康度（同时如发现明显核心功能缺口也一并指出）；"
+	}
 	fmt.Fprintf(&b, `你是项目 "%s" 的架构师，所有执行单元均已通过审查并合入集成分支 %s。
 现在进入最后一步「终验合入」：请只读对照最初确认的需求规格、集成分支完整改动和集成测试结果，出具严格的结构化最终验收结论。
 
 要求：
-1. 逐项核对是否完整满足原始需求、是否存在跨单元集成缺口或遗漏；
+%s
 2. 严禁修改代码或执行 git 写操作；
-3. 若满足需求且无阻断缺口，verdict 返回 "approve"；若存在严重集成缺口或未满足核心需求，verdict 返回 "hold" 并在 blockers 中逐项列明原因。
+3. 若满足技术集成验收且无阻断缺口，verdict 返回 "approve"；若存在严重集成缺口、跨单元冲突或未满足核心约束，verdict 返回 "hold" 并在 blockers 中逐项列明原因。
 
 ## 原始确认需求
 %s
@@ -505,8 +620,216 @@ func buildArchitectFinalAcceptancePrompt(task *WorkflowTask, specText, diffStat,
 ## 全量集成测试日志
 %s
 
-请严格按照提供的 JSON Schema 返回验收结论。`, task.Project, task.IntegrationBranch, specText, shortSHA(task.BaseSHA), shortSHA(task.IntegrationSHA), diffStat, diffPatch, integrationTestLog)
+请严格按照提供的 JSON Schema 返回验收结论。`, task.Project, task.IntegrationBranch, scopeLine, specText, shortSHA(task.BaseSHA), shortSHA(task.IntegrationSHA), diffStat, diffPatch, integrationTestLog)
 	return b.String()
+}
+
+type pmReviewPromptInput struct {
+	Round              int
+	MaxRemediations    int
+	RemediationsUsed   int
+	LockedIntSHA       string
+	SpecText           string
+	DiffStat           string
+	DiffPatch          string
+	DeltaDiffStat      string
+	DeltaDiffPatch     string
+	IntegrationTestLog string
+}
+
+func buildPMRequirementsReviewPrompt(task *WorkflowTask, in pmReviewPromptInput) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, `你是项目 "%s" 的产品经理（PM），正在执行开发完成后的「产品需求复审」（第 %d 轮复审，锁定集成分支 %s 提交 %s）。
+当前工作目录是集成分支锁定提交的只读快照，你可以直接使用内置只读工具（Read / Grep / Glob）查证任意源码文件。
+
+严格硬约束：
+1. **绝对只读**：严禁修改任何仓库文件，严禁执行写入、构建、测试或 git 写命令。
+2. **严格以冻结需求规格为准（严禁需求蔓延）**：只核对下方已确认需求规格（01-spec.md）与用户原始需求中**明确承诺交付**的功能点、交互路径和验收标准。严禁借复审之名新增原规格之外的新功能，也不要因主观美化/锦上添花/代码风格打回（非阻断建议最多记为 severity="note"，不得阻断合入）。
+3. **先查证再判缺失（防截断误判）**：下方 Diff 可能因体积被截断；**判定任何功能“缺失”或“实现错误”前，必须用只读工具读取实际源码文件核实**，并在每条 blocking 缺口的 evidence 字段写明查证到的具体文件路径与现状事实。
+4. **严格判定 verdict 分流**：
+   - "approve"：冻结需求规格中的所有核心功能与验收标准均已实现（允许存在非阻断 note，但 blocking 缺口必须为 0）。
+   - "minor_fix"（小任务缺失，直接派程序员快修）：存在 1~数个局部需求缺失或细节偏差，**满足全部条件**：可在单个执行单元内闭环、不改跨模块数据模型/接口契约、不新增外部依赖、无需架构重新拆解。必须在 fix_brief 给出清晰具体的补齐任务单，并在 fix_acceptance 列出可核验的验收条目。
+   - "major_replan"（大需求缺失，走架构师增量拆解）：存在大块核心功能未开发、多模块联动缺失、需要调整数据结构/跨模块接口契约，或需要拆分为多个执行单元并行/串行落地。必须在 replan_brief 概括核心缺失范围供架构师增量规划。
+
+`, task.Project, in.Round, task.IntegrationBranch, shortSHA(in.LockedIntSHA))
+
+	if in.Round >= 2 {
+		b.WriteString("## 第 2+ 轮增量复审硬规则（必须遵守）\n")
+		b.WriteString("1. **已冻结非阻断 note**：请勿再提出新的 note，也不要因旧 note 阻断通过。\n")
+		b.WriteString("2. **只核验上轮未关闭的 blocking 缺口是否已闭环 + 本轮补差改动是否破坏已有验收项**，严禁漫无目的重挖新需求或扩大范围。\n")
+		b.WriteString("3. 请在 `gap_resolutions` 中对下方每一条上轮未关闭的阻断缺口逐一给出 `fixed` 或 `not_fixed` 及查证依据：\n")
+		hasOpen := false
+		for _, g := range task.PMOpenGaps {
+			if g.Status == "open" && g.Severity == "blocking" {
+				hasOpen = true
+				fmt.Fprintf(&b, "   - [%s] %s（规格：%s）— 上轮证据：%s\n", g.ID, g.Title, firstNonEmptyPrompt(g.SpecRef, "原始需求"), g.Evidence)
+			}
+		}
+		if !hasOpen {
+			b.WriteString("   （上轮无未关闭阻断缺口）\n")
+		}
+		b.WriteString("\n")
+	}
+
+	b.WriteString("## 已确认需求规格（01-spec.md，本次复审唯一真值源）\n")
+	specText := strings.TrimSpace(in.SpecText)
+	if clipped, truncated := truncateHeadUTF8(specText, wfMaxPMReviewSpecBytes); truncated {
+		b.WriteString(clipped + "\n...(已截断)...\n\n")
+	} else {
+		b.WriteString(specText + "\n\n")
+	}
+
+	if raw := strings.TrimSpace(task.RawPrompt); raw != "" && raw != specText {
+		b.WriteString("## 用户原始需求（背景参考）\n")
+		if clipped, truncated := truncateHeadUTF8(raw, 8<<10); truncated {
+			b.WriteString(clipped + "\n...(已截断)...\n\n")
+		} else {
+			b.WriteString(raw + "\n\n")
+		}
+	}
+
+	b.WriteString("## 已完成合入的执行单元清单\n")
+	for _, u := range task.Units {
+		tag := ""
+		if u.Source == "pm_minor_fix" {
+			tag = fmt.Sprintf(" [第%d轮复审快修]", u.PMReviewRound)
+		} else if u.Source == "pm_major_replan" {
+			tag = fmt.Sprintf(" [第%d轮复审增量]", u.PMReviewRound)
+		}
+		fmt.Fprintf(&b, "- [%s] %s%s（状态：%s）\n", u.ID, u.Title, tag, u.Status)
+	}
+	b.WriteString("\n")
+
+	if strings.TrimSpace(in.DeltaDiffStat) != "" {
+		b.WriteString("## 本轮补差新增变更（相对上轮复审提交）\n" + in.DeltaDiffStat + "\n")
+		if strings.TrimSpace(in.DeltaDiffPatch) != "" {
+			b.WriteString("```diff\n" + in.DeltaDiffPatch + "\n```\n\n")
+		}
+	}
+
+	b.WriteString(fmt.Sprintf("## 集成分支累计变更总览（%s..%s）\n%s\n", shortSHA(task.BaseSHA), shortSHA(in.LockedIntSHA), in.DiffStat))
+	if strings.TrimSpace(in.DiffPatch) != "" {
+		b.WriteString("\n## 集成分支 Diff 摘要\n```diff\n" + in.DiffPatch + "\n```\n")
+	}
+
+	b.WriteString("\n## 全量集成测试结果\n")
+	testLog := strings.TrimSpace(in.IntegrationTestLog)
+	if testLog == "" {
+		b.WriteString("（未配置自动化测试命令）\n")
+	} else {
+		if clipped, truncated := truncateTailUTF8(testLog, wfMaxReviewerTestLogBytes); truncated {
+			testLog = "...(前文已截断)...\n" + clipped
+		}
+		b.WriteString(testLog + "\n")
+	}
+	b.WriteString("\n请严格按照提供的 JSON Schema 返回产品需求复审结论。")
+	return b.String()
+}
+
+type deltaPlanPromptInput struct {
+	Round            int
+	LockedIntSHA     string
+	SpecText         string
+	ArchText         string
+	DiffStat         string
+	PMSummary        string
+	ReplanBrief      string
+	OpenGaps         []WorkflowPMGap
+	ArchBlockers     []string
+	HumanNote        string
+	ValidationErr    string
+	ExistingFeatIDs  []string
+	ExistingUnitIDs  []string
+	SuggestedFeatID  string
+	SuggestedUnitPre string
+}
+
+func buildArchitectDeltaPlanPrompt(task *WorkflowTask, in deltaPlanPromptInput) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, `你是项目 "%s" 的架构师（Architect）。
+当前任务的所有既有执行单元均已合入集成分支 %s（锁定提交 %s），但在第 %d 轮需求复审/集成验收中发现需要架构级补齐的重大缺失。
+现在请你基于**当前集成分支的真实代码**（你所在的工作目录正是 %s 的锁定快照）执行「增量补差规划」：仅拆解补齐缺失所需的增量执行单元，不要重复实现已完成的功能。
+
+严格硬约束：
+1. **绝对只读**：严禁修改任何代码文件或执行 git 写命令。
+2. **仅增量追加**：不要覆盖或重做已完成单元；新单元将自动从集成分支 %s 最新头拉取 worktree 并反向合入。
+3. **ID 严禁碰撞**：
+   - 所有新特性 ID 与新单元 ID 仅允许 [A-Za-z0-9_-]（首字符为字母或数字，长度<=32，禁止使用 pm/architect/guardian/_integration/snapshots/system 等保留名）。
+   - **严禁复用**已有特性 ID（%s）或已有单元 ID（%s）。
+   - 建议新增特性使用 %q（也可复用已有特性 ID），新增单元建议使用前缀 %q（如 %s1, %s2）。
+4. **控制拆分粒度**：按真实缺失拆分最少必要的清晰单元，明确 dependsOn（可指向同批新单元或已有单元，严禁成环），为每个单元提供完整可执行 brief、acceptance 与 hintPaths。
+
+`, task.Project, task.IntegrationBranch, shortSHA(in.LockedIntSHA), in.Round, shortSHA(in.LockedIntSHA), task.IntegrationBranch,
+		strings.Join(in.ExistingFeatIDs, ", "), strings.Join(in.ExistingUnitIDs, ", "),
+		in.SuggestedFeatID, in.SuggestedUnitPre, in.SuggestedUnitPre, in.SuggestedUnitPre)
+
+	if strings.TrimSpace(in.ValidationErr) != "" {
+		fmt.Fprintf(&b, "## 上一次增量计划校验未通过（请务必修正）\n%s\n\n", in.ValidationErr)
+	}
+
+	b.WriteString("## 需要补齐的缺失清单（本次增量规划的核心目标）\n")
+	if strings.TrimSpace(in.PMSummary) != "" {
+		b.WriteString("PM 复审总结：" + strings.TrimSpace(in.PMSummary) + "\n\n")
+	}
+	if strings.TrimSpace(in.ReplanBrief) != "" {
+		b.WriteString("### PM 重规划说明\n" + strings.TrimSpace(in.ReplanBrief) + "\n\n")
+	}
+	if len(in.OpenGaps) > 0 {
+		b.WriteString("### 未关闭阻断缺口\n")
+		for _, g := range in.OpenGaps {
+			if g.Status == "open" && g.Severity == "blocking" {
+				fmt.Fprintf(&b, "- [%s] %s（规格：%s）\n  - 现状证据：%s\n", g.ID, g.Title, firstNonEmptyPrompt(g.SpecRef, "原始需求"), g.Evidence)
+				if strings.TrimSpace(g.FixHint) != "" {
+					fmt.Fprintf(&b, "  - 建议方向：%s\n", g.FixHint)
+				}
+			}
+		}
+		b.WriteString("\n")
+	}
+	if len(in.ArchBlockers) > 0 {
+		b.WriteString("### 架构终验技术阻断项\n")
+		for _, blk := range in.ArchBlockers {
+			b.WriteString("- " + blk + "\n")
+		}
+		b.WriteString("\n")
+	}
+	if strings.TrimSpace(in.HumanNote) != "" {
+		b.WriteString("### 用户补充指示\n" + strings.TrimSpace(in.HumanNote) + "\n\n")
+	}
+
+	b.WriteString("## 原始确认需求规格（01-spec.md）\n")
+	spec := strings.TrimSpace(in.SpecText)
+	if clipped, truncated := truncateHeadUTF8(spec, wfMaxPMReviewSpecBytes); truncated {
+		b.WriteString(clipped + "\n...(已截断)...\n\n")
+	} else {
+		b.WriteString(spec + "\n\n")
+	}
+
+	if strings.TrimSpace(in.ArchText) != "" {
+		b.WriteString("## 已有架构设计摘要\n")
+		if clipped, truncated := truncateHeadUTF8(in.ArchText, wfMaxDeltaArchBytes); truncated {
+			b.WriteString(clipped + "\n...(已截断)...\n\n")
+		} else {
+			b.WriteString(in.ArchText + "\n\n")
+		}
+	}
+
+	b.WriteString("## 已完成合入的既有单元\n")
+	for _, u := range task.Units {
+		fmt.Fprintf(&b, "- [%s] (%s) %s\n", u.ID, u.FeatureID, u.Title)
+	}
+	b.WriteString("\n## 当前集成分支变更总览\n" + in.DiffStat + "\n")
+	b.WriteString("\n请严格按照提供的 JSON Schema 返回增量补差规划。")
+	return b.String()
+}
+
+func firstNonEmptyPrompt(vals ...string) string {
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
 }
 
 // extractTaggedBlock 从模型文本回复中提取 <tag>...</tag> 内容（也兼容 markdown ```json 围栏兜底）。

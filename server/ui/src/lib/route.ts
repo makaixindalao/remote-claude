@@ -95,12 +95,20 @@ export function useHash() {
   return useSyncExternalStore(subscribe, () => location.hash)
 }
 
+// 拼 tmux 会话名后缀（8 字符以内，短 ID 安全）：
+// OpenCode 的会话 ID 是 ses_<时间戳前缀><随机尾部>，前 8 位几乎只剩 4 位时间戳极易碰撞，取末尾 8 位随机尾；
+// 其余 CLI（UUID 等）保持前 8 位，和后端 ../../agents.go 的 sessionNameToken 一致
+export function sessionNameToken(id: string): string {
+  if (id.startsWith('ses_') && id.length > 8) return id.slice(-8)
+  return id.slice(0, 8)
+}
+
 // 和 scc 同一套会话名：cc-<目录名>，去掉前导点，. 和 : 换成 -（tmux 不收）。codex / grok 是 cx- / gk-
 export function termName(path: string, sessionId?: string, agent: Agent = 'claude') {
   const base = (path.split('/').filter(Boolean).pop() ?? '').replace(/^\.+/, '').replace(/[.:]/g, '-')
   const prefix = termPrefix[agent]
   const name = base ? `${prefix}-${base}` : prefix
-  return sessionId ? `${name}-${sessionId.slice(0, 8)}` : name
+  return sessionId ? `${name}-${sessionNameToken(sessionId)}` : name
 }
 
 // 会话记录页右侧终端面板用的 shell 会话名：sh-<目录名>

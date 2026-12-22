@@ -97,7 +97,7 @@ fi
 case "$NAME" in *[!A-Za-z0-9_-]* | -* | _*) die "名字只能是字母、数字、- 和 _: $NAME" ;; esac
 command -v curl >/dev/null 2>&1 || die "要有 curl"
 command -v tmux >/dev/null 2>&1 || die "这台机器上没有 tmux（对话、终端都跑在 tmux 里）：先装上（brew install tmux / apt install tmux）"
-command -v claude >/dev/null 2>&1 || command -v codex >/dev/null 2>&1 || say "提醒: 没找到 claude / codex，装上以后才能在这台上开对话"
+command -v claude >/dev/null 2>&1 || command -v codex >/dev/null 2>&1 || command -v agy >/dev/null 2>&1 || command -v omp >/dev/null 2>&1 || command -v opencode >/dev/null 2>&1 || say "提醒: 没找到 claude / codex / agy / omp / opencode，装上以后才能在这台上开对话"
 
 # 签名（见 node_auth.go）：HMAC-SHA256(钥匙, "<用途>|<名字>|<时间>|<随机数>")，钥匙本身不上网
 hmac() {

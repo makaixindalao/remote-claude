@@ -241,6 +241,16 @@ func (s *Server) handleCatalog(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		_, _ = w.Write(s.agyCatalogWait(10 * time.Second))
 		return
+	case agentOmp: // 模型表从 omp RPC / 本地配置读，存在状态目录里（见 chat_omp.go）
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		_, _ = w.Write(s.ompCatalogWait(10 * time.Second))
+		return
+	case agentOpencode: // 模型表问 `opencode models` + model.json，存在状态目录里（见 chat_opencode.go）
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		_, _ = w.Write(s.opencodeCatalogWait(10 * time.Second))
+		return
 	default:
 		writeErr(w, http.StatusBadRequest, agentName(agent)+" 没有网页对话")
 		return

@@ -78,6 +78,8 @@ export type WorkflowPresetConfig = {
   maxRollbacks: number
   /** 超限后架构师兜底介入次数上限（单元级），0 表示关闭、超限直接转人工 */
   maxArchInterventions?: number
+  /** 集成测试通过后产品经理需求复审最大自动补差轮次（0 表示关闭，fast 档默认跳过） */
+  maxPmReviewRounds?: number
   requirePlanApproval: boolean
   runBaselineTests: boolean
   setupSteps?: CommandStep[]
@@ -121,6 +123,44 @@ export type IssueResolution = {
   issueId: string
   status: 'fixed' | 'not_fixed'
   note?: string
+}
+
+export type WorkflowPMGap = {
+  id: string
+  severity: 'blocking' | 'note'
+  title: string
+  specRef?: string
+  evidence: string
+  fixHint?: string
+  status?: 'open' | 'fixed' | 'frozen_note' | 'waived'
+  firstRound?: number
+  lastRound?: number
+}
+
+export type PMGapResolution = {
+  gapId: string
+  status: 'fixed' | 'not_fixed'
+  note?: string
+}
+
+export type WorkflowPMReviewRound = {
+  round: number
+  integrationSha: string
+  prevReviewedSha?: string
+  verdict: 'approve' | 'minor_fix' | 'major_replan' | 'skipped' | string
+  summary: string
+  blockingCount: number
+  noteCount: number
+  gaps?: WorkflowPMGap[]
+  resolutions?: PMGapResolution[]
+  fixBrief?: string
+  fixAcceptance?: string[]
+  replanBrief?: string
+  actionTaken?: string
+  spawnedUnitIds?: string[]
+  artifactId?: string
+  createdAt: number
+  finishedAt?: number
 }
 
 export type WorkflowReview = {
@@ -187,6 +227,8 @@ export type WorkflowUnit = {
   suggestedTests?: CommandStep[]
   approvedTests?: CommandStep[]
   devOverride?: RoleEndpoint
+  source?: 'pm_minor_fix' | 'pm_major_replan' | ''
+  pmReviewRound?: number
   status: string
   activeActor: string
   activity?: string
@@ -309,6 +351,18 @@ export type WorkflowTask = {
   architectRunId?: string
   finalVerdict?: 'approve' | 'hold' | ''
   finalSummary?: string
+  finalBlockers?: string[]
+  holdSource?: 'architect' | 'pm_budget' | 'both' | ''
+  pmReviewRound?: number
+  pmRemediationsUsed?: number
+  pmReviewExtraBudget?: number
+  pmReviewVerdict?: 'approve' | 'minor_fix' | 'major_replan' | 'skipped' | 'waived' | ''
+  pmReviewSummary?: string
+  pmReviewArtifactId?: string
+  pmReviewedSha?: string
+  pmOpenGaps?: WorkflowPMGap[]
+  pmReviews?: WorkflowPMReviewRound[]
+  pendingDeltaNote?: string
   cleanupWarning?: string
   planDigest?: string
   roleConfig: WorkflowPresetConfig
@@ -396,6 +450,9 @@ export type WorkflowTaskSummary = {
   guardianActive?: boolean
   guardianInterventions?: number
   guardianLastDecision?: string
+  pmReviewRound?: number
+  pmReviewVerdict?: string
+  holdSource?: string
   features?: WorkflowFeature[]
   units?: WorkflowUnitDigest[]
   createdAt: number
@@ -432,7 +489,8 @@ export const TASK_STATUS_LABEL: Record<string, string> = {
   awaiting_plan_approval: '待审批计划',
   executing: '并行执行中',
   integrating: '集成验证中',
-  final_review: '架构终验中',
+  final_review: '终验复审中',
+  delta_planning: '缺失增量规划中',
   awaiting_merge: '待合入主线',
   merging: '合入主线中',
   completed: '已完成',
@@ -498,9 +556,12 @@ export const WRAP_UP_PLAN_PROMPT =
   '请停止继续大范围扫描，基于目前已完成的代码调研，立即整理架构设计并按格式输出完整方案与 <wf-plan> 规划块。'
 
 export function preferredChannelForTask(task: WorkflowTask): string {
+  if (task.channelActivity?.pm && !task.channelActivity?.architect) return 'pm'
   if (task.channelActivity?.architect) return 'architect'
+  if (task.status === 'paused' && task.pauseKind === 'hold' && task.holdSource === 'pm_budget') return 'pm'
   if (
     task.status === 'planning' ||
+    task.status === 'delta_planning' ||
     task.status === 'awaiting_plan_approval' ||
     task.status === 'integrating' ||
     task.status === 'final_review' ||
@@ -581,15 +642,81 @@ export const GUARDIAN_TRIGGER_LABEL: Record<string, string> = {
   manual: '手动巡检',
 }
 
+export const WORKFLOW_AGENTS: Agent[] = ['claude', 'codex', 'agy', 'omp', 'opencode']
+
+export const OMP_WORKFLOW_EFFORTS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'auto'] as const
+export const STANDARD_WORKFLOW_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'] as const
+
+export function effortLevelsForAgent(agent: Agent): readonly string[] {
+  if (agent === 'omp') return OMP_WORKFLOW_EFFORTS
+  if (agent === 'codex') return STANDARD_WORKFLOW_EFFORTS.filter((e) => e !== 'max')
+  return STANDARD_WORKFLOW_EFFORTS
+}
+
+export function effortsForAgent(agent: Agent): { value: string; label: string }[] {
+  return [
+    { value: '__default__', label: '跟随默认' },
+    ...effortLevelsForAgent(agent).map((v) => ({ value: v, label: v })),
+  ]
+}
+
+export function sanitizeEffortForAgent(agent: Agent, effort: string | undefined, maxFallback = 'xhigh'): string {
+  const e = effort?.trim() ?? ''
+  if (!e) return ''
+  const levels = effortLevelsForAgent(agent)
+  if (levels.includes(e)) return e
+  if (e === 'max' && levels.includes(maxFallback)) return maxFallback
+  return ''
+}
+
+export function readOnlyModeForAgent(agent: Agent): string {
+  switch (agent) {
+    case 'codex':
+      return 'read-only'
+    case 'agy':
+    case 'opencode':
+      return 'plan'
+    case 'omp':
+      return 'always-ask'
+    default:
+      return 'dontAsk'
+  }
+}
+
+export function roleDefaultModeForAgent(agent: Agent, disallowReadOnly?: boolean): string {
+  if (disallowReadOnly) {
+    switch (agent) {
+      case 'codex':
+        return 'approve-for-me'
+      case 'agy':
+        return 'auto'
+      case 'omp':
+        return 'yolo'
+      case 'opencode':
+        return 'build'
+      default:
+        return 'acceptEdits'
+    }
+  }
+  switch (agent) {
+    case 'codex':
+      return 'read-only'
+    case 'omp':
+      return 'always-ask'
+    default:
+      return 'plan'
+  }
+}
+
 export function defaultGuardianConfig(base?: GuardianConfig): GuardianConfig {
+  const agent = base?.role?.agent ?? 'claude'
   return {
     enabled: base?.enabled ?? false,
     role: {
-      agent: base?.role?.agent ?? 'claude',
+      agent,
       model: base?.role?.model ?? '',
-      effort: base?.role?.effort ?? 'medium',
-      permissionMode:
-        base?.role?.agent === 'codex' ? 'read-only' : base?.role?.agent === 'agy' ? 'plan' : 'dontAsk',
+      effort: base?.role?.effort === undefined ? 'medium' : sanitizeEffortForAgent(agent, base.role.effort, 'high'),
+      permissionMode: readOnlyModeForAgent(agent),
     },
     mode: base?.mode === 'diagnose' ? 'diagnose' : 'auto_recover',
     hookWakeup: base?.hookWakeup ?? true,
@@ -621,6 +748,7 @@ export function taskStageProgress(t: Pick<WorkflowTaskSummary, 'status' | 'doneU
   if (t.status === 'completed') return 100
   if (t.status === 'awaiting_merge' || t.status === 'merging') return 95
   if (t.status === 'final_review' || t.status === 'integrating') return 88
+  if (t.status === 'delta_planning') return 80
   if (t.totalUnits > 0) return Math.min(85, 30 + Math.round((t.doneUnits / t.totalUnits) * 55))
   if (t.status === 'awaiting_plan_approval') return 30
   if (t.status === 'planning') return 22
@@ -768,6 +896,14 @@ export const workflowApi = {
   ) => api<WorkflowTask>(`/api/workflows/${encodeURIComponent(id)}/approve-plan`, { method: 'POST', body }),
   control: (id: string, action: 'pause' | 'resume' | 'cancel') =>
     api<WorkflowTask>(`/api/workflows/${encodeURIComponent(id)}/control`, { method: 'POST', body: { action } }),
+  acceptanceAction: (
+    id: string,
+    body: {
+      expectedVersion: number
+      action: 'waive_and_merge' | 'continue_minor_fix' | 'continue_major_replan' | 'reverify'
+      note?: string
+    },
+  ) => api<WorkflowTask>(`/api/workflows/${encodeURIComponent(id)}/acceptance-action`, { method: 'POST', body }),
   mergeMain: (id: string, body: { expectedVersion: number; expectedBaseSha?: string; cleanup: boolean }) =>
     api<WorkflowTask>(`/api/workflows/${encodeURIComponent(id)}/merge-main`, { method: 'POST', body }),
   unitAction: (

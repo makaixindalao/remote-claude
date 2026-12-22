@@ -7,7 +7,7 @@ import { cn } from '@/lib/utils'
 
 // 新对话用哪个 CLI：一排单选，选中的那格底下垫一块带它颜色的底，换的时候滑过去、颜色跟着变。
 // 没有网页对话的（grok）名字后面带个终端的小图标：选它是直接进终端。
-// 装了四个的时候一排放不下（Antigravity 名字长）：窄的地方排成两行两列，宽了再排成一排（看外面那层 @container）。
+// 3 个以内单排；4 个时窄处 2×2、宽处单排；5–6 个时窄处 2 列、宽处 3×2（看外面那层 @container），避免出现孤行。
 // 底块的位置量选中那格算（不按下标算），几行几列都对得上。
 // 键盘照单选组的规矩：Tab 进来停在选中的那格，左右（上下）键换
 export function AgentSwitch({ agents, value, onChange, className }: { agents: Agent[]; value: Agent; onChange: (a: Agent) => void; className?: string }) {
@@ -16,6 +16,7 @@ export function AgentSwitch({ agents, value, onChange, className }: { agents: Ag
   const [box, setBox] = useState<{ x: number; y: number; w: number; h: number } | null>(null)
   const many = agents.length > 3
   const selected = agents[at]
+  const agentsKey = agents.join(',')
   useLayoutEffect(() => {
     const el = ref.current
     if (!el) return
@@ -29,7 +30,7 @@ export function AgentSwitch({ agents, value, onChange, className }: { agents: Ag
     const ro = new ResizeObserver(measure)
     ro.observe(el)
     return () => ro.disconnect()
-  }, [selected, agents.length])
+  }, [selected, agentsKey])
   function onKeyDown(e: KeyboardEvent<HTMLDivElement>) {
     const step = e.key === 'ArrowRight' || e.key === 'ArrowDown' ? 1 : e.key === 'ArrowLeft' || e.key === 'ArrowUp' ? -1 : 0
     if (!step) return
@@ -38,13 +39,14 @@ export function AgentSwitch({ agents, value, onChange, className }: { agents: Ag
     onChange(next)
     e.currentTarget.querySelector<HTMLElement>(`[data-agent="${next}"]`)?.focus()
   }
+  const gridCls = agents.length > 4 ? 'grid-cols-2 @md:grid-cols-3' : agents.length === 4 ? 'grid-cols-2 @lg:grid-cols-4' : ''
   return (
     <div
       ref={ref}
       role="radiogroup"
       aria-label="用哪个 CLI"
       onKeyDown={onKeyDown}
-      className={cn('relative isolate grid rounded-xl bg-muted p-1', many && 'grid-cols-2 @lg:grid-cols-4', className)}
+      className={cn('relative isolate grid rounded-xl bg-muted p-1', gridCls, className)}
       style={{ gridTemplateColumns: many ? undefined : `repeat(${agents.length}, minmax(0, 1fr))`, '--c': agentColor[value] } as CSSProperties}
     >
       {box && (

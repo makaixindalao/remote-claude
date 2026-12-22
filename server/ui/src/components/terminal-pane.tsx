@@ -247,7 +247,6 @@ export function TerminalPane({ session, mode, project, resume, newId, dir, statu
     if (statusOff) q.set('status', 'off')
     if (resume && first) q.set('resume', resume)
     if (newId && (first || forced)) q.set('new', newId)
-    firstRef.current = false
 
     setStatus('connecting')
     const ws = new WebSocket(wsURL(`/ws/term?${q}`))
@@ -267,6 +266,7 @@ export function TerminalPane({ session, mode, project, resume, newId, dir, statu
     window.addEventListener('blur', presence)
     ws.onopen = () => {
       opened = true
+      firstRef.current = false
       setStatus('open')
       ws.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }))
       presence()

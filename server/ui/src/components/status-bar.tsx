@@ -1,7 +1,7 @@
 import { Fragment, useEffect, useState, type ReactNode } from 'react'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip'
 import { useData } from '@/hooks/use-data'
-import { AGENTS, type Agent } from '@/lib/agents'
+import { AGENTS, termPrefix, type Agent } from '@/lib/agents'
 import { api, type RateWindow, type Subagent } from '@/lib/api'
 import { readLocal, writeLocal } from '@/lib/cache'
 import { agentColor } from '@/lib/palette'
@@ -105,11 +105,7 @@ export function activeWindow(w: { pct: number; resetsAt?: number }, now: number)
 // 会话名前缀推断 agent：在 tmux 列表或快照未到达前就能避免闪现错误的 Claude 额度
 function agentFromSession(name?: string): Agent | undefined {
   if (!name) return undefined
-  if (name.startsWith('cx-')) return 'codex'
-  if (name.startsWith('ag-')) return 'agy'
-  if (name.startsWith('gk-')) return 'grok'
-  if (name.startsWith('cc-')) return 'claude'
-  return undefined
+  return AGENTS.find((a) => name.startsWith(`${termPrefix[a]}-`))
 }
 
 const isAgentValue = (v?: string): v is Agent => !!v && (AGENTS as string[]).includes(v)

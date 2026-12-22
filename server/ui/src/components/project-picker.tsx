@@ -46,9 +46,9 @@ export function useRecencyOrder(projects: Project[], fresh: boolean) {
 function AgentCounts({ counts, className }: { counts: Partial<Record<Agent, number>>; className?: string }) {
   const used = AGENTS.filter((a) => counts[a])
   return (
-    <span className={cn('flex shrink-0 items-center gap-2.5', className)} title={used.map((a) => `${agentLabel[a]} ${counts[a]} 个`).join(' · ')}>
+    <span className={cn('flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1', className)} title={used.map((a) => `${agentLabel[a]} ${counts[a]} 个`).join(' · ')}>
       {used.map((a) => (
-        <span key={a} className="flex items-center gap-1 tabular-nums">
+        <span key={a} className="flex shrink-0 items-center gap-1 tabular-nums">
           <AgentMark agent={a} className="size-3.5" />
           <span className="sr-only">{agentLabel[a]}</span>
           {counts[a]}

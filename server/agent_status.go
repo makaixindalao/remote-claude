@@ -416,6 +416,20 @@ func (st *statusStore) dropAsleep(name string) bool {
 
 // codexHeld：别的窗格里的 codex 现在认着的会话（会话 ID）。给 except 这个窗格认会话文件时不能抢它们的
 func (st *statusStore) codexHeld(except string) map[string]bool {
+	return st.agentHeld(agentCodex, except)
+}
+
+// ompHeld：别的窗格里的 omp 现在认着的会话（会话 ID）
+func (st *statusStore) ompHeld(except string) map[string]bool {
+	return st.agentHeld(agentOmp, except)
+}
+
+// opencodeHeld：别的窗格里的 opencode 现在认着的会话（会话 ID）
+func (st *statusStore) opencodeHeld(except string) map[string]bool {
+	return st.agentHeld(agentOpencode, except)
+}
+
+func (st *statusStore) agentHeld(agent, except string) map[string]bool {
 	if st == nil {
 		return nil
 	}
@@ -423,7 +437,7 @@ func (st *statusStore) codexHeld(except string) map[string]bool {
 	defer st.mu.Unlock()
 	out := map[string]bool{}
 	for name, a := range st.m {
-		if name != except && a.Agent == agentCodex && a.SessionID != "" {
+		if name != except && a.Agent == agent && a.SessionID != "" {
 			out[a.SessionID] = true
 		}
 	}
@@ -611,3 +625,19 @@ func (st *statusStore) bySession() map[string]sessionRun {
 }
 
 type sessionRun struct{ Tmux, Status string }
+
+// tmuxForSession：按 CLI 类型与完整 SessionID 精确查正在运行的 tmux 会话名
+func (st *statusStore) tmuxForSession(agent, id string) string {
+	if id == "" {
+		return ""
+	}
+	wantAgent := normAgent(agent)
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	for name, a := range st.m {
+		if a.SessionID == id && (agent == "" || normAgent(a.Agent) == wantAgent) {
+			return name
+		}
+	}
+	return ""
+}

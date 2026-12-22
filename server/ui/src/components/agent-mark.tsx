@@ -5,8 +5,8 @@ import { cn } from '@/lib/utils'
 
 // 各 CLI 的小方块标记：圆角方块铺 agent 的颜色（lib/palette.ts），
 // 中间一个反色的记号。claude 是它的官方标志；codex 是它终端界面顶上那个 >_；grok 是一个带斜杠的圆；
-// agy（Antigravity）是两道往上的折角，下面那道淡一些，像往上升起来留下的影子。
-// 后三个是自己画的几何图形，不是它们的商标
+// agy（Antigravity）是两道往上的折角，下面那道淡一些；omp 是 π 记号；opencode 是双层嵌套方框。
+// 除 claude 外都是自己画的几何图形，不是它们的商标
 export function AgentMark({ agent, className }: { agent: Agent; className?: string }) {
   return (
     <svg viewBox="0 0 32 32" aria-hidden className={cn('size-5 shrink-0', className)}>
@@ -21,6 +21,17 @@ export function AgentMark({ agent, className }: { agent: Agent; className?: stri
             <>
               <path d="m10 15.5 6-6 6 6" />
               <path d="m10 22.5 6-6 6 6" opacity="0.55" />
+            </>
+          ) : agent === 'omp' ? (
+            <>
+              <path d="M9.5 11.5h13" />
+              <path d="M13 11.5v10" />
+              <path d="M19 11.5v7.8c0 1.4.8 2.2 2 2.2" />
+            </>
+          ) : agent === 'opencode' ? (
+            <>
+              <rect x="9.5" y="10" width="13" height="12" rx="1.8" />
+              <rect x="13.5" y="13.8" width="5" height="4.4" rx="0.8" className="fill-primary-foreground stroke-none" opacity="0.65" />
             </>
           ) : (
             <>

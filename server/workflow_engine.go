@@ -60,7 +60,7 @@ type workflowHub struct {
 	git               *wfGitManager
 	factory           wfRunnerFactory
 	slots             *wfSlotPool
-	guardianSlots     *wfSlotPool                         // 守护者专用独立槽位池，彻底隔离业务 MaxConcurrentAgents 饱和死锁
+	guardianSlots     *wfSlotPool // 守护者专用独立槽位池，彻底隔离业务 MaxConcurrentAgents 饱和死锁
 	ws                *wfWSHub
 	stopTerminalFn    func(chatID string) error           // 可注入测试钩子，默认调用 tmux/orca 停止终端会话
 	startTerminalFn   func(o ChatStart) (ChatInfo, error) // 可注入测试钩子，默认调用 s.startChat
@@ -79,22 +79,24 @@ type workflowHub struct {
 	retryBackoffBase         time.Duration
 
 	mu               sync.Mutex
-	taskRoots        map[string]*wfTaskRoot     // taskID -> shared root ctx/cancel
-	unitActive       map[string]*wfUnitHandle   // taskID:unitID -> active runner or takeover-chat handle
-	sessions         map[string]StreamSession   // taskID:channel -> live pipe session
-	sessionMeta      map[string]wfSessionMeta   // taskID:channel -> 实际启动时的 CLI 与规范化权限模式（防跨模式误复用）
-	sessLocks        map[string]*sync.Mutex     // taskID:channel -> singleflight lock
-	channelTurnSems  map[string]chan struct{}   // taskID:channel -> 单频道串行 turn 闸门（保证排队追问在旧轮结束后再检查/重建会话）
-	perms            map[string]wfPermEntry     // permID -> resolver & ownership
-	taskWgs          map[string]*sync.WaitGroup // taskID -> active goroutines
-	taskOps          map[string]string          // taskID -> task-level exclusive op (delete | merge | pause | resume | cancel)
-	taskCancelling   map[string]bool            // taskID -> 已完成停终端并正式提交取消/删除阶段（仅此时才阻断兄弟单元会话启动）
-	unitOps          map[string]string          // taskID:unitID -> unit-level exclusive op (takeover | release_takeover | retry | redesign | force_approve | resume_terminal | send_msg)
-	channelGen       map[string]uint64          // taskID:channel -> 单调递增令牌计数（防旧 turn 退出时误清或覆写新 turn 活动提示）
-	channelTok       map[string]uint64          // taskID:channel -> 当前活跃 turn 令牌；不存在/0 表示空闲
+	taskRoots        map[string]*wfTaskRoot                 // taskID -> shared root ctx/cancel
+	unitActive       map[string]*wfUnitHandle               // taskID:unitID -> active runner or takeover-chat handle
+	sessions         map[string]StreamSession               // taskID:channel -> live pipe session
+	sessionMeta      map[string]wfSessionMeta               // taskID:channel -> 实际启动时的 CLI 与规范化权限模式（防跨模式误复用）
+	sessLocks        map[string]*sync.Mutex                 // taskID:channel -> singleflight lock
+	channelTurnSems  map[string]chan struct{}               // taskID:channel -> 单频道串行 turn 闸门（保证排队追问在旧轮结束后再检查/重建会话）
+	perms            map[string]wfPermEntry                 // permID -> resolver & ownership
+	taskWgs          map[string]*sync.WaitGroup             // taskID -> active goroutines
+	taskOps          map[string]string                      // taskID -> task-level exclusive op (delete | merge | pause | resume | cancel)
+	taskCancelling   map[string]bool                        // taskID -> 已完成停终端并正式提交取消/删除阶段（仅此时才阻断兄弟单元会话启动）
+	unitOps          map[string]string                      // taskID:unitID -> unit-level exclusive op (takeover | release_takeover | retry | redesign | force_approve | resume_terminal | send_msg)
+	channelGen       map[string]uint64                      // taskID:channel -> 单调递增令牌计数（防旧 turn 退出时误清或覆写新 turn 活动提示）
+	channelTok       map[string]uint64                      // taskID:channel -> 当前活跃 turn 令牌；不存在/0 表示空闲
 	channelTurns     map[string]map[*wfChannelTurn]struct{} // taskID:channel -> 当前全部在途/排队非单元角色 turn 集合
 	channelLive      map[string]*wfChannelLive              // taskID:channel -> 当前活跃 turn 心跳与近期工具序列
 	planGen          map[string]uint64                      // taskID -> 单调递增架构规划代次，仅最新代次可提交或标败
+	acceptGen        map[string]uint64                      // taskID -> 单调递增集成/终验/增量规划流水线代次，防止 pause->resume 幽灵提交
+	acceptActive     map[string]*wfUnitHandle               // taskID -> 当前活跃集成/终验/增量规划协程退出句柄
 	guardianRunning  map[string]bool                        // taskID -> 当前是否有守护者巡检在途
 	guardianCancel   map[string]context.CancelFunc          // taskID -> 取消当前在途守护者
 	guardianPending  map[string]*wfGuardianPending          // taskID -> Hook 事件去抖合并队列
@@ -136,6 +138,8 @@ func newWorkflowHub(s *Server) *workflowHub {
 		channelTurns:     map[string]map[*wfChannelTurn]struct{}{},
 		channelLive:      map[string]*wfChannelLive{},
 		planGen:          map[string]uint64{},
+		acceptGen:        map[string]uint64{},
+		acceptActive:     map[string]*wfUnitHandle{},
 		guardianRunning:  map[string]bool{},
 		guardianCancel:   map[string]context.CancelFunc{},
 		guardianPending:  map[string]*wfGuardianPending{},
@@ -306,6 +310,127 @@ func (h *workflowHub) isCurrentPlanGen(taskID string, gen uint64) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return h.planGen[taskID] == gen
+}
+
+func (h *workflowHub) isCurrentAcceptGen(taskID string, gen uint64) bool {
+	if gen == 0 {
+		return true
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.acceptGen[taskID] == gen
+}
+
+// cancelAcceptancePipeline 递增集成/终验/增量规划代次、取消旧协程并等待其退出，杜绝并发操作 _integration worktree 或幽灵提交。
+func (h *workflowHub) cancelAcceptancePipeline(taskID string) error {
+	h.mu.Lock()
+	h.acceptGen[taskID]++
+	ah := h.acceptActive[taskID]
+	timeout := h.cancelUnitTimeout
+	h.mu.Unlock()
+	if ah == nil {
+		return nil
+	}
+	ah.cancel()
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
+	select {
+	case <-ah.done:
+		return nil
+	case <-time.After(timeout):
+		return errors.New("等待当前集成/增量规划执行器退出超时，请稍后重试")
+	}
+}
+
+// prepareAcceptancePipeline 在单一 h.mu 临界区内原子获取/创建存活根上下文、递增 acceptGen 并登记 acceptActive 句柄；
+// underTaskOp=false（如 scheduleUnits）额外校验无在途 taskOps，杜绝在锁外取旧 rootCtx 抢占句柄或遗留孤儿 integrating。
+// 调用方在释放 taskOp / 事务落盘后执行 launch 启动协程；若落盘失败则调用返回的 abort 立即清理句柄。
+func (h *workflowHub) prepareAcceptancePipeline(taskID string, underTaskOp bool) (launch func(label string, fn func(ctx context.Context, gen uint64) bool) bool, abort func(), ok bool) {
+	tok := randHexStr(8)
+	doneCh := make(chan struct{})
+
+	h.mu.Lock()
+	if h.shuttingDown || h.taskCancelling[taskID] || (!underTaskOp && h.taskOps[taskID] != "") || h.acceptActive[taskID] != nil {
+		h.mu.Unlock()
+		return nil, nil, false
+	}
+	root := h.taskRoots[taskID]
+	if root == nil || root.ctx.Err() != nil {
+		rctx, rcancel := context.WithCancel(context.Background())
+		root = &wfTaskRoot{ctx: rctx, cancel: rcancel}
+		h.taskRoots[taskID] = root
+	}
+	actx, cancel := context.WithCancel(root.ctx)
+	h.acceptGen[taskID]++
+	gen := h.acceptGen[taskID]
+	h.acceptActive[taskID] = &wfUnitHandle{token: tok, cancel: cancel, done: doneCh}
+	h.mu.Unlock()
+
+	var cleanOnce sync.Once
+	cleanup := func() {
+		cleanOnce.Do(func() {
+			cancel()
+			h.mu.Lock()
+			if cur := h.acceptActive[taskID]; cur != nil && cur.token == tok {
+				delete(h.acceptActive, taskID)
+			}
+			h.mu.Unlock()
+			close(doneCh)
+		})
+	}
+	var launchOnce sync.Once
+	launch = func(label string, fn func(ctx context.Context, gen uint64) bool) bool {
+		started := false
+		launchOnce.Do(func() {
+			if actx.Err() != nil {
+				cleanup()
+				return
+			}
+			if !h.spawnTaskGoroutine(taskID, "", label, func() {
+				var scheduleAfter bool
+				func() {
+					defer cleanup()
+					scheduleAfter = fn(actx, gen)
+				}()
+				if scheduleAfter {
+					h.scheduleUnits(taskID)
+				}
+			}) {
+				cleanup()
+				return
+			}
+			started = true
+		})
+		return started
+	}
+	return launch, cleanup, true
+}
+
+// broadcastLatestTask 在 appendMsg 之后重读最新持久化快照再广播，防止旧 updated.Messages 覆盖前端刚收到的 msg.append。
+func (h *workflowHub) broadcastLatestTask(taskID string, fallback *WorkflowTask) *WorkflowTask {
+	t := fallback
+	if latest, ok := h.store.get(taskID); ok && latest != nil {
+		t = latest
+	}
+	if t != nil {
+		h.broadcastTask(t)
+	}
+	return t
+}
+
+func lastPMReviewMatchesCurrentHold(t *WorkflowTask) bool {
+	if t == nil || len(t.PMReviews) == 0 {
+		return false
+	}
+	if t.HoldSource != "pm_budget" && t.HoldSource != "both" {
+		return false
+	}
+	last := t.PMReviews[len(t.PMReviews)-1]
+	if last.IntegrationSHA == "" || last.IntegrationSHA != t.IntegrationSHA {
+		return false
+	}
+	return last.ActionTaken == "hold_budget_exhausted" || last.ActionTaken == "hold_arch_blocked"
 }
 
 func (h *workflowHub) activeTaskOp(taskID string) string {
@@ -554,7 +679,11 @@ func (h *workflowHub) stopUnitTerminalChat(chatID string) error {
 		return nil
 	}
 	if a, ok := h.s.status.chat(chatID); ok {
-		if normAgent(a.Agent) == agentCodex && (a.Status == "running" || a.Status == "waiting") {
+		if normAgent(a.Agent) == agentOpencode {
+			if err := h.s.interruptOpencode(chatID); err != nil {
+				return fmt.Errorf("中断接管终端中的 OpenCode 后台轮次失败，为避免双执行器并发写同一 worktree 已阻止交还: %w", err)
+			}
+		} else if normAgent(a.Agent) == agentCodex && (a.Status == "running" || a.Status == "waiting") {
 			_ = h.s.keys(chatID, "Escape")
 			time.Sleep(500 * time.Millisecond)
 		}
@@ -595,6 +724,9 @@ func pauseTaskStateLocked(t *WorkflowTask, reason string, now int64) {
 	t.Status = wfTaskPaused
 	t.ManualPaused = true
 	t.PauseKind = wfPauseManual
+	if t.PMStep == wfPMReview {
+		t.PMStep = wfPMDone
+	}
 	t.WaitingReason = reason
 	quiesceTaskRunsLocked(t, reason, now)
 	if t.Guardian != nil {
@@ -957,11 +1089,14 @@ func (h *workflowHub) recoverOnStart() {
 			changed = true
 		}
 		switch t.Status {
-		case wfTaskPlanning, wfTaskIntegrating, wfTaskFinalReview:
+		case wfTaskPlanning, wfTaskDeltaPlanning, wfTaskIntegrating, wfTaskFinalReview:
 			t.PausedFromStatus = t.Status
 			t.Status = wfTaskPaused
 			t.ManualPaused = false
 			t.PauseKind = wfPauseAbnormal
+			if t.PMStep == wfPMReview {
+				t.PMStep = wfPMDone
+			}
 			t.WaitingReason = "rcweb 重启中断了当前阶段，点击「恢复」可继续执行"
 			changed = true
 			interrupted = true
@@ -1384,8 +1519,13 @@ func (h *workflowHub) getOrStartSession(ctx context.Context, task *WorkflowTask,
 	runID := "run-" + randHexStr(8)
 	nonce := randHexStr(10)
 	transport := "stream-json"
-	if normAgent(ep.Agent) == agentCodex {
+	switch normAgent(ep.Agent) {
+	case agentCodex:
 		transport = "codex-app-server"
+	case agentOmp:
+		transport = "omp-rpc"
+	case agentOpencode:
+		transport = "opencode-json"
 	}
 	run := &WorkflowRun{
 		ID:              runID,
@@ -2185,6 +2325,10 @@ func (h *workflowHub) sendChannelMessageWithMode(taskID, channel, text, mode str
 	if peek.Status == wfTaskMerging {
 		return nil, errors.New("主线合入正在进行中，暂不可发送消息")
 	}
+	if (channel == "architect" && (peek.Status == wfTaskFinalReview || peek.Status == wfTaskDeltaPlanning)) ||
+		(channel == "pm" && peek.Status == wfTaskFinalReview && peek.PMStep == wfPMReview) {
+		return nil, errors.New("当前正在执行只读终验/增量规划，暂不支持对话打断或插话，请等待本轮结果或先暂停任务")
+	}
 	if mode == "replan" && !canReplanTask(peek) {
 		return nil, fmt.Errorf("当前阶段（%s）不可重新规划", peek.Status)
 	}
@@ -2225,6 +2369,10 @@ func (h *workflowHub) sendChannelMessageWithMode(taskID, channel, text, mode str
 	}
 	if task.Status == wfTaskMerging || task.Status == wfTaskCancelled || task.Status == wfTaskCompleted {
 		return nil, errors.New("任务状态已变化，无法发送消息")
+	}
+	if (channel == "architect" && (task.Status == wfTaskFinalReview || task.Status == wfTaskDeltaPlanning)) ||
+		(channel == "pm" && task.Status == wfTaskFinalReview && task.PMStep == wfPMReview) {
+		return nil, errors.New("当前正在执行只读终验/增量规划，暂不支持对话打断或插话，请等待本轮结果或先暂停任务")
 	}
 	if mode == "replan" && !canReplanTask(task) {
 		return nil, fmt.Errorf("当前阶段（%s）不可重新规划", task.Status)
@@ -3036,7 +3184,8 @@ func (h *workflowHub) approvePlan(ctx context.Context, taskID string, req Approv
 // scheduleUnits 依据无上限 DAG 依赖状态派发所有就绪的执行单元（受 MaxConcurrentAgents 信号量节流）。
 func (h *workflowHub) scheduleUnits(taskID string) {
 	var toLaunch []string
-	var startIntegration bool
+	var launchIntegration func(label string, fn func(ctx context.Context, gen uint64) bool) bool
+	var abortIntegration func()
 
 	t, err := h.store.update(taskID, 0, func(t *WorkflowTask) error {
 		if t.Status != wfTaskExecuting || t.ArchivedAt > 0 {
@@ -3052,13 +3201,19 @@ func (h *workflowHub) scheduleUnits(taskID string) {
 			}
 		}
 		if allDone {
-			// 在单一 store 事务内原子认领 executing -> integrating，彻底消除双触发竞态
+			// 在单一 store 事务内原子认领 executing -> integrating 并同步登记 acceptActive 句柄，
+			// 杜绝 pause/resume 看到 integrating 却尚未登记句柄或旧调度用过期 rootCtx 抢占句柄
+			launch, abort, ok := h.prepareAcceptancePipeline(taskID, false)
+			if !ok {
+				return errors.New("acceptance pipeline busy or task op active")
+			}
 			t.Status = wfTaskIntegrating
 			t.ArchitectStep = wfArchAccept
 			t.WaitingReason = ""
 			t.LastError = ""
 			recomputeFeatureStatuses(t)
-			startIntegration = true
+			launchIntegration = launch
+			abortIntegration = abort
 			return nil
 		}
 		for _, u := range t.Units {
@@ -3083,13 +3238,16 @@ func (h *workflowHub) scheduleUnits(taskID string) {
 		return nil
 	})
 	if err != nil || t == nil {
+		if abortIntegration != nil {
+			abortIntegration()
+		}
 		return
 	}
 	h.broadcastTask(t)
 
-	if startIntegration {
-		h.spawnTaskGoroutine(taskID, "", "integration-accept", func() {
-			h.runIntegrationAndAcceptance(taskID)
+	if launchIntegration != nil {
+		launchIntegration("integration-accept", func(ctx context.Context, gen uint64) bool {
+			return h.runIntegrationAndAcceptance(ctx, taskID, gen)
 		})
 		return
 	}
@@ -5084,25 +5242,322 @@ func (h *workflowHub) markUnitBlocked(taskID, unitID string, expectedGen int, st
 // 全量集成测试 + 架构师终验 + 人工合入主线
 // ============================================================================
 
-func (h *workflowHub) runIntegrationAndAcceptance(taskID string) {
+func normalizePMGapTitle(s string) string {
+	s = strings.ToLower(strings.TrimSpace(s))
+	s = strings.Join(strings.Fields(s), " ")
+	return strings.Trim(s, ".,;:!?。，；：！？、\"'“”‘’()（）[]【】")
+}
+
+func hasFeatureSlug(features []*WorkflowFeature, id string) bool {
+	slug := strings.ToLower(strings.TrimSpace(id))
+	if slug == "" {
+		return false
+	}
+	for _, f := range features {
+		if strings.ToLower(strings.TrimSpace(f.ID)) == slug {
+			return true
+		}
+	}
+	return false
+}
+
+func aggregatePMReviewGaps(prev []WorkflowPMGap, doc *PMReviewResultDoc, round int) (merged []WorkflowPMGap, blockingCount, noteCount int) {
+	byID := map[string]*WorkflowPMGap{}
+	order := make([]string, 0, len(prev))
+	nextSeq := 1
+	for _, g := range prev {
+		cp := g
+		if round >= 2 && cp.Severity == "note" && cp.Status == "open" {
+			cp.Status = "frozen_note"
+		}
+		byID[cp.ID] = &cp
+		order = append(order, cp.ID)
+		nextSeq++
+	}
+
+	// 第 2+ 轮：根据 PM 的 gap_resolutions 显式关闭已解决缺口；未显式标为 fixed 的阻断项保守保持 open
+	if round >= 2 && doc != nil {
+		for _, res := range doc.GapResolutions {
+			id := strings.TrimSpace(res.GapID)
+			g, ok := byID[id]
+			if !ok || g.Status != "open" {
+				continue
+			}
+			if res.Status == "fixed" {
+				g.Status = "fixed"
+				g.LastRound = round
+			} else if res.Status == "not_fixed" {
+				g.LastRound = round
+			}
+		}
+	}
+
+	// 仅对未关闭且同严重级别的缺口按归一化标题精确匹配：
+	// 严禁按单汉字模糊合并不同缺口、严禁跨 blocking/note 覆写、严禁复活已 fixed/frozen_note/waived 历史项。
+	if doc != nil {
+		for _, raw := range doc.Gaps {
+			sev := strings.ToLower(strings.TrimSpace(raw.Severity))
+			if sev != "blocking" && sev != "note" {
+				sev = "note"
+			}
+			title := strings.TrimSpace(raw.Title)
+			if title == "" {
+				continue
+			}
+			normTitle := normalizePMGapTitle(title)
+			status := "open"
+			if round >= 2 && sev == "note" {
+				status = "frozen_note"
+			}
+			var matched *WorkflowPMGap
+			if status == "open" && normTitle != "" {
+				for _, id := range order {
+					cand := byID[id]
+					if cand.Status == "open" && cand.Severity == sev && normalizePMGapTitle(cand.Title) == normTitle {
+						matched = cand
+						break
+					}
+				}
+			}
+			if matched != nil {
+				if strings.TrimSpace(raw.Evidence) != "" {
+					matched.Evidence = strings.TrimSpace(raw.Evidence)
+				}
+				if strings.TrimSpace(raw.SpecRef) != "" {
+					matched.SpecRef = strings.TrimSpace(raw.SpecRef)
+				}
+				if strings.TrimSpace(raw.FixHint) != "" {
+					matched.FixHint = strings.TrimSpace(raw.FixHint)
+				}
+				matched.LastRound = round
+				continue
+			}
+			id := fmt.Sprintf("GAP-%03d", nextSeq)
+			nextSeq++
+			cp := WorkflowPMGap{
+				ID:         id,
+				Severity:   sev,
+				Title:      title,
+				SpecRef:    strings.TrimSpace(raw.SpecRef),
+				Evidence:   strings.TrimSpace(raw.Evidence),
+				FixHint:    strings.TrimSpace(raw.FixHint),
+				Status:     status,
+				FirstRound: round,
+				LastRound:  round,
+			}
+			byID[id] = &cp
+			order = append(order, id)
+		}
+	}
+
+	merged = make([]WorkflowPMGap, 0, len(order))
+	for _, id := range order {
+		g := *byID[id]
+		merged = append(merged, g)
+		if g.Status == "open" {
+			if g.Severity == "blocking" {
+				blockingCount++
+			} else {
+				noteCount++
+			}
+		} else if g.Status == "frozen_note" {
+			noteCount++
+		}
+	}
+	return merged, blockingCount, noteCount
+}
+
+func formatPMReviewMarkdown(task *WorkflowTask, round, usedCount, budget int, lockedSHA, effVerdict string, doc *PMReviewResultDoc, merged []WorkflowPMGap, blockingCount, noteCount int, actionDesc string) string {
+	var b strings.Builder
+	verdictLabel := map[string]string{
+		"approve":      "通过（approve）",
+		"minor_fix":    "小任务缺失 · 直派程序员快修（minor_fix）",
+		"major_replan": "大需求缺失 · 交架构师增量拆解（major_replan）",
+	}[effVerdict]
+	if verdictLabel == "" {
+		verdictLabel = effVerdict
+	}
+	fmt.Fprintf(&b, "# 产品经理需求复审结论 · 第 %d 轮（%s）\n\n", round, verdictLabel)
+	fmt.Fprintf(&b, "- 锁定集成提交：`%s`（分支 `%s`）\n", shortSHA(lockedSHA), task.IntegrationBranch)
+	fmt.Fprintf(&b, "- 未关闭阻断缺口：%d 项；非阻断建议：%d 项；自动补差预算：%d/%d\n", blockingCount, noteCount, usedCount, budget)
+	if actionDesc != "" {
+		fmt.Fprintf(&b, "- 本轮处置：%s\n", actionDesc)
+	}
+	b.WriteString("\n## 复审总结\n" + strings.TrimSpace(doc.Summary) + "\n")
+
+	if len(doc.GapResolutions) > 0 {
+		b.WriteString("\n## 上轮缺口复核\n")
+		for _, res := range doc.GapResolutions {
+			fmt.Fprintf(&b, "- `%s`: **%s**", res.GapID, res.Status)
+			if strings.TrimSpace(res.Note) != "" {
+				fmt.Fprintf(&b, " — %s", strings.TrimSpace(res.Note))
+			}
+			b.WriteString("\n")
+		}
+	}
+
+	var openBlocking []WorkflowPMGap
+	var notes []WorkflowPMGap
+	for _, g := range merged {
+		if g.Status == "open" && g.Severity == "blocking" {
+			openBlocking = append(openBlocking, g)
+		} else if g.Severity == "note" {
+			notes = append(notes, g)
+		}
+	}
+	if len(openBlocking) > 0 {
+		b.WriteString("\n## 阻断级需求缺失\n")
+		for _, g := range openBlocking {
+			fmt.Fprintf(&b, "- **[%s] %s**", g.ID, g.Title)
+			if g.SpecRef != "" {
+				fmt.Fprintf(&b, "（规格：%s）", g.SpecRef)
+			}
+			b.WriteString("\n")
+			if g.Evidence != "" {
+				fmt.Fprintf(&b, "  - 查证依据：%s\n", g.Evidence)
+			}
+			if g.FixHint != "" {
+				fmt.Fprintf(&b, "  - 修复提示：%s\n", g.FixHint)
+			}
+		}
+	}
+	if len(notes) > 0 {
+		b.WriteString("\n## 非阻断建议（不阻断合入）\n")
+		for _, g := range notes {
+			fmt.Fprintf(&b, "- [%s] %s", g.ID, g.Title)
+			if g.Evidence != "" {
+				fmt.Fprintf(&b, " — %s", g.Evidence)
+			}
+			b.WriteString("\n")
+		}
+	}
+	if effVerdict == "minor_fix" && strings.TrimSpace(doc.FixBrief) != "" {
+		b.WriteString("\n## 快修任务说明\n" + strings.TrimSpace(doc.FixBrief) + "\n")
+	}
+	if effVerdict == "major_replan" && strings.TrimSpace(doc.ReplanBrief) != "" {
+		b.WriteString("\n## 架构增量拆解说明\n" + strings.TrimSpace(doc.ReplanBrief) + "\n")
+	}
+	return b.String()
+}
+
+func synthesizePMFixUnit(t *WorkflowTask, round int, fixBrief string, fixAcceptance []string, openGaps []WorkflowPMGap, extraNote string) (*WorkflowFeature, *WorkflowUnit) {
+	featSlugs := map[string]bool{}
+	for _, f := range t.Features {
+		featSlugs[strings.ToLower(f.ID)] = true
+	}
+	unitSlugs := map[string]bool{}
+	for _, u := range t.Units {
+		unitSlugs[strings.ToLower(u.ID)] = true
+	}
+
+	featID := nextUniquePlanID(featSlugs, fmt.Sprintf("gap-r%d", round))
+	unitID := nextUniquePlanID(unitSlugs, fmt.Sprintf("pmfix-r%d", round))
+
+	var titleSeed string
+	var openBlocking []WorkflowPMGap
+	for _, g := range openGaps {
+		if g.Status == "open" && g.Severity == "blocking" {
+			openBlocking = append(openBlocking, g)
+			if titleSeed == "" {
+				titleSeed = g.Title
+			}
+		}
+	}
+	if titleSeed == "" {
+		titleSeed = oneLine(firstNonEmpty(fixBrief, extraNote, "需求复审补差"), 36)
+	}
+	unitTitle := fmt.Sprintf("需求复审快修(R%d)：%s", round, oneLine(titleSeed, 36))
+
+	var brief strings.Builder
+	fmt.Fprintf(&brief, "这是第 %d 轮产品经理需求复审发现的小任务缺失，需要基于当前集成分支直接快速补齐（测试与多方审查通过后自动再次提交产品经理复审）。\n\n", round)
+	if strings.TrimSpace(fixBrief) != "" {
+		brief.WriteString("### PM 快修任务单\n" + strings.TrimSpace(fixBrief) + "\n\n")
+	}
+	if len(openBlocking) > 0 {
+		brief.WriteString("### 必须闭环的阻断级需求缺口\n")
+		for _, g := range openBlocking {
+			fmt.Fprintf(&brief, "- [%s] %s", g.ID, g.Title)
+			if g.SpecRef != "" {
+				fmt.Fprintf(&brief, "（规格：%s）", g.SpecRef)
+			}
+			brief.WriteString("\n")
+			if g.Evidence != "" {
+				fmt.Fprintf(&brief, "  - 现状证据：%s\n", g.Evidence)
+			}
+			if g.FixHint != "" {
+				fmt.Fprintf(&brief, "  - 修复提示：%s\n", g.FixHint)
+			}
+		}
+		brief.WriteString("\n")
+	}
+	if strings.TrimSpace(extraNote) != "" {
+		brief.WriteString("### 用户补充指示\n" + strings.TrimSpace(extraNote) + "\n\n")
+	}
+	brief.WriteString("请聚焦补齐上述缺失，保持与既有架构与风格一致，不要顺手重构无关代码。")
+
+	acceptance := make([]string, 0, len(fixAcceptance)+len(openBlocking))
+	for _, a := range fixAcceptance {
+		if a = strings.TrimSpace(a); a != "" {
+			acceptance = append(acceptance, a)
+		}
+	}
+	if len(acceptance) == 0 {
+		for _, g := range openBlocking {
+			acceptance = append(acceptance, fmt.Sprintf("[%s] %s", g.ID, g.Title))
+		}
+	}
+
+	now := time.Now().UnixMilli()
+	feat := &WorkflowFeature{
+		ID:      featID,
+		Seq:     len(t.Features) + 1,
+		Title:   fmt.Sprintf("需求复审补差 · 第 %d 轮", round),
+		Summary: oneLine(firstNonEmpty(fixBrief, titleSeed), 120),
+		Status:  "pending",
+	}
+	unit := &WorkflowUnit{
+		ID:            unitID,
+		FeatureID:     featID,
+		Seq:           len(t.Units) + 1,
+		Title:         unitTitle,
+		Brief:         brief.String(),
+		Acceptance:    acceptance,
+		ApprovedTests: slices.Clone(t.RoleConfig.TestSteps),
+		Source:        "pm_minor_fix",
+		PMReviewRound: round,
+		Status:        wfUnitQueued,
+		ActiveActor:   "none",
+		Generation:    1,
+		Attempt:       1,
+		UpdatedAt:     now,
+	}
+	return feat, unit
+}
+
+func (h *workflowHub) runIntegrationAndAcceptance(ctx context.Context, taskID string, acceptGen uint64) bool {
+	if ctx.Err() != nil || !h.isCurrentAcceptGen(taskID, acceptGen) {
+		return false
+	}
 	task, ok := h.store.get(taskID)
 	if !ok {
-		return
+		return false
 	}
 	if task.Status != wfTaskIntegrating && task.Status != wfTaskFinalReview {
-		return
+		return false
 	}
-	ctx := h.taskContext(taskID)
 
 	intDir, lockedIntSHA, err := h.git.createIntegrationWorktree(ctx, h.s.cfg.Root, task.ProjectPath, task.Project, task.ShortID, task.IntegrationBranch)
-	if ctx.Err() != nil {
-		return
+	if ctx.Err() != nil || !h.isCurrentAcceptGen(taskID, acceptGen) {
+		return false
 	}
 	if err != nil {
-		h.failIntegration(taskID, wfTaskIntegrating, "创建集成验收 worktree 失败: "+err.Error())
-		return
+		h.failIntegration(taskID, wfTaskIntegrating, acceptGen, "创建集成验收 worktree 失败: "+err.Error())
+		return false
 	}
 	t, uerr := h.store.update(taskID, 0, func(t *WorkflowTask) error {
+		if ctx.Err() != nil || !h.isCurrentAcceptGen(taskID, acceptGen) {
+			return errors.New("stale acceptance generation")
+		}
 		if t.Status != wfTaskIntegrating && t.Status != wfTaskFinalReview {
 			return errors.New("task no longer integrating")
 		}
@@ -5112,7 +5567,7 @@ func (h *workflowHub) runIntegrationAndAcceptance(taskID string) {
 		return nil
 	})
 	if uerr != nil || t == nil {
-		return
+		return false
 	}
 	h.broadcastTask(t)
 
@@ -5120,57 +5575,79 @@ func (h *workflowHub) runIntegrationAndAcceptance(taskID string) {
 	testsConfigured := len(t.RoleConfig.TestSteps) > 0
 	if len(t.RoleConfig.SetupSteps) > 0 {
 		ok, logOut, failed := runCommandSteps(ctx, intDir, t.RoleConfig.SetupSteps)
-		if ctx.Err() != nil {
-			return
+		if ctx.Err() != nil || !h.isCurrentAcceptGen(taskID, acceptGen) {
+			return false
 		}
 		art, _ := h.store.writeArtifact(taskID, "test_log", "integration-setup.log", "", 0, "text/plain; charset=utf-8", []byte(logOut))
 		if art != nil {
-			_, _ = h.store.update(taskID, 0, func(t *WorkflowTask) error { t.Artifacts = append(t.Artifacts, art); return nil })
+			_, _ = h.store.update(taskID, 0, func(t *WorkflowTask) error {
+				if ctx.Err() != nil || !h.isCurrentAcceptGen(taskID, acceptGen) {
+					return errors.New("stale acceptance generation")
+				}
+				t.Artifacts = append(t.Artifacts, art)
+				return nil
+			})
 		}
 		if !ok {
-			h.failIntegration(taskID, wfTaskIntegrating, "集成分支环境准备失败: "+failed)
-			return
+			h.failIntegration(taskID, wfTaskIntegrating, acceptGen, "集成分支环境准备失败: "+failed)
+			return false
 		}
 		if driftErr := h.git.verifyTrackedAndHeadUnchanged(ctx, intDir, lockedIntSHA); driftErr != nil {
-			if ctx.Err() != nil {
-				return
+			if ctx.Err() != nil || !h.isCurrentAcceptGen(taskID, acceptGen) {
+				return false
 			}
-			h.failIntegration(taskID, wfTaskIntegrating, "集成环境准备后工作区内容漂移: "+driftErr.Error())
-			return
+			h.failIntegration(taskID, wfTaskIntegrating, acceptGen, "集成环境准备后工作区内容漂移: "+driftErr.Error())
+			return false
 		}
 	}
 	if testsConfigured {
 		ok, logOut, failed := runCommandSteps(ctx, intDir, t.RoleConfig.TestSteps)
-		if ctx.Err() != nil {
-			return
+		if ctx.Err() != nil || !h.isCurrentAcceptGen(taskID, acceptGen) {
+			return false
 		}
 		intLog = logOut
 		art, _ := h.store.writeArtifact(taskID, "test_log", "integration-test.log", "", 0, "text/plain; charset=utf-8", []byte(logOut))
 		if art != nil {
-			_, _ = h.store.update(taskID, 0, func(t *WorkflowTask) error { t.Artifacts = append(t.Artifacts, art); return nil })
+			_, _ = h.store.update(taskID, 0, func(t *WorkflowTask) error {
+				if ctx.Err() != nil || !h.isCurrentAcceptGen(taskID, acceptGen) {
+					return errors.New("stale acceptance generation")
+				}
+				t.Artifacts = append(t.Artifacts, art)
+				return nil
+			})
 		}
 		if !ok {
-			h.failIntegration(taskID, wfTaskIntegrating, fmt.Sprintf("全量集成测试在 %s 失败，已阻止合入主线，请查看集成测试日志后修复", failed))
-			return
+			h.failIntegration(taskID, wfTaskIntegrating, acceptGen, fmt.Sprintf("全量集成测试在 %s 失败，已阻止合入主线，请查看集成测试日志后修复", failed))
+			return false
 		}
 		if driftErr := h.git.verifyTrackedAndHeadUnchanged(ctx, intDir, lockedIntSHA); driftErr != nil {
-			if ctx.Err() != nil {
-				return
+			if ctx.Err() != nil || !h.isCurrentAcceptGen(taskID, acceptGen) {
+				return false
 			}
-			h.failIntegration(taskID, wfTaskIntegrating, "全量集成测试后工作区内容漂移: "+driftErr.Error())
-			return
+			h.failIntegration(taskID, wfTaskIntegrating, acceptGen, "全量集成测试后工作区内容漂移: "+driftErr.Error())
+			return false
 		}
 	}
 
+	pmReviewActive := t.RoleConfig.pmReviewLimitForTier(t.Tier) > 0 || t.PMReviewExtraBudget > 0
+	nextPMRound := t.PMReviewRound + 1
+	pmBudget := t.RoleConfig.pmReviewLimitForTier(t.Tier) + t.PMReviewExtraBudget
+
 	t, uerr = h.store.update(taskID, 0, func(t *WorkflowTask) error {
+		if ctx.Err() != nil || !h.isCurrentAcceptGen(taskID, acceptGen) {
+			return errors.New("stale acceptance generation")
+		}
 		if t.Status != wfTaskIntegrating && t.Status != wfTaskFinalReview {
 			return errors.New("task no longer integrating")
 		}
 		t.Status = wfTaskFinalReview
+		if pmReviewActive {
+			t.PMStep = wfPMReview
+		}
 		return nil
 	})
 	if uerr != nil || t == nil {
-		return
+		return false
 	}
 	h.broadcastTask(t)
 
@@ -5180,58 +5657,152 @@ func (h *workflowHub) runIntegrationAndAcceptance(taskID string) {
 			specText = string(b)
 		}
 	}
-	diffStat, diffPatch, _ := h.git.diffRangeText(ctx, t.ProjectPath, t.BaseSHA, lockedIntSHA, 64<<10)
+	diffStat, diffPatch, _ := h.git.diffRangeText(ctx, t.ProjectPath, t.BaseSHA, lockedIntSHA, wfMaxPMReviewDiffBytes)
+	archDiffPatch := diffPatch
+	if clipped, truncated := truncateHeadUTF8(diffPatch, 64<<10); truncated {
+		archDiffPatch = clipped + "\n...(已截断)..."
+	}
+	var deltaDiffStat, deltaDiffPatch string
+	if pmReviewActive && nextPMRound >= 2 && t.PMReviewedSHA != "" && t.PMReviewedSHA != lockedIntSHA {
+		deltaDiffStat, deltaDiffPatch, _ = h.git.diffRangeText(ctx, t.ProjectPath, t.PMReviewedSHA, lockedIntSHA, 64<<10)
+	}
 
-	// 架构师终验：使用受槽位限制的只读无头结构化 JSON 验收，明确在锁定的集成 worktree 目录运行，绝不复用主工作区规划进程
-	if err := h.slots.acquire(ctx, t.RoleConfig.MaxConcurrentAgents); err != nil {
-		return
+	// 并行执行：架构师（技术集成终验）+ 产品经理（需求复审）；各自独立申请/释放并发槽位，MaxConcurrentAgents=1 也不会死锁。
+	archTok := h.beginChannelActivity(taskID, "architect", "技术集成终验中")
+	defer h.clearChannelActivity(taskID, "architect", archTok)
+	var pmTok uint64
+	if pmReviewActive {
+		pmTok = h.beginChannelActivity(taskID, "pm", fmt.Sprintf("第 %d 轮需求复审中", nextPMRound))
+		defer h.clearChannelActivity(taskID, "pm", pmTok)
 	}
-	accPrompt := buildArchitectFinalAcceptancePrompt(t, specText, diffStat, diffPatch, intLog)
-	var out HeadlessReviewOutput
-	var runErr error
-	for accTry := 1; accTry <= 2; accTry++ {
-		out, runErr = h.factory.RunHeadlessJSON(ctx, HeadlessReviewOpts{
-			WorkDir:       intDir,
-			Endpoint:      t.RoleConfig.Architect,
-			Prompt:        accPrompt,
-			Schema:        finalAcceptanceSchema,
-			Timeout:       wfArchitectHeadlessTimeout,
-			AgyExtraAllow: h.effectiveAgyExtraAllow(t.ID, t),
+
+	accPrompt := buildArchitectFinalAcceptancePromptWithPM(t, specText, diffStat, archDiffPatch, intLog, pmReviewActive)
+	var pmPrompt string
+	if pmReviewActive {
+		pmPrompt = buildPMRequirementsReviewPrompt(t, pmReviewPromptInput{
+			Round:              nextPMRound,
+			MaxRemediations:    pmBudget,
+			RemediationsUsed:   t.PMRemediationsUsed,
+			LockedIntSHA:       lockedIntSHA,
+			SpecText:           specText,
+			DiffStat:           diffStat,
+			DiffPatch:          diffPatch,
+			DeltaDiffStat:      deltaDiffStat,
+			DeltaDiffPatch:     deltaDiffPatch,
+			IntegrationTestLog: intLog,
 		})
-		if runErr == nil || ctx.Err() != nil {
-			break
-		}
-		if _, okRetry := workflowTransientRetryable(t.RoleConfig.Architect.Agent, runErr.Error()); !okRetry || accTry >= 2 {
-			break
-		}
-		if serr := workflowSleepCtx(ctx, h.retryBackoff(accTry)); serr != nil {
-			runErr = serr
-			break
-		}
 	}
-	h.slots.release()
-	if ctx.Err() != nil {
-		return
-	}
-	if runErr != nil {
-		h.failIntegration(taskID, wfTaskFinalReview, "架构师终验出错: "+runErr.Error())
-		return
-	}
-	if driftErr := h.git.verifyTrackedAndHeadUnchanged(ctx, intDir, lockedIntSHA); driftErr != nil {
-		if ctx.Err() != nil {
+
+	var (
+		archOut HeadlessReviewOutput
+		archErr error
+		pmOut   HeadlessReviewOutput
+		pmErr   error
+		wg      sync.WaitGroup
+	)
+	pmStartedAt := time.Now().UnixMilli()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		defer h.clearChannelActivity(taskID, "architect", archTok)
+		defer func() {
+			if r := recover(); r != nil {
+				log.Printf("workflow architect final acceptance panic recovered [task=%s]: %v", taskID, r)
+				archErr = fmt.Errorf("架构师终验内部异常: %v", r)
+			}
+		}()
+		if err := h.slots.acquire(ctx, t.RoleConfig.MaxConcurrentAgents); err != nil {
+			archErr = err
 			return
 		}
-		h.failIntegration(taskID, wfTaskFinalReview, "架构师终验后集成工作区内容漂移: "+driftErr.Error())
-		return
+		defer h.slots.release()
+		for accTry := 1; accTry <= 2; accTry++ {
+			archOut, archErr = h.factory.RunHeadlessJSON(ctx, HeadlessReviewOpts{
+				WorkDir:       intDir,
+				Endpoint:      t.RoleConfig.Architect,
+				Prompt:        accPrompt,
+				Schema:        finalAcceptanceSchema,
+				Timeout:       wfArchitectHeadlessTimeout,
+				AgyExtraAllow: h.effectiveAgyExtraAllow(t.ID, t),
+			})
+			if archErr == nil || ctx.Err() != nil {
+				break
+			}
+			if _, okRetry := workflowTransientRetryable(t.RoleConfig.Architect.Agent, archErr.Error()); !okRetry || accTry >= 2 {
+				break
+			}
+			if serr := workflowSleepCtx(ctx, h.retryBackoff(accTry)); serr != nil {
+				archErr = serr
+				break
+			}
+		}
+	}()
+
+	if pmReviewActive {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer h.clearChannelActivity(taskID, "pm", pmTok)
+			defer func() {
+				if r := recover(); r != nil {
+					log.Printf("workflow pm review panic recovered [task=%s]: %v", taskID, r)
+					pmErr = fmt.Errorf("产品经理需求复审内部异常: %v", r)
+				}
+			}()
+			if err := h.slots.acquire(ctx, t.RoleConfig.MaxConcurrentAgents); err != nil {
+				pmErr = err
+				return
+			}
+			defer h.slots.release()
+			for pmTry := 1; pmTry <= 2; pmTry++ {
+				pmOut, pmErr = h.factory.RunHeadlessJSON(ctx, HeadlessReviewOpts{
+					WorkDir:       intDir,
+					Endpoint:      t.RoleConfig.PM,
+					Prompt:        pmPrompt,
+					Schema:        wfPMReviewSchemaJSON,
+					Timeout:       wfArchitectHeadlessTimeout,
+					AgyExtraAllow: h.effectiveAgyExtraAllow(t.ID, t),
+				})
+				if pmErr == nil || ctx.Err() != nil {
+					break
+				}
+				if _, okRetry := workflowTransientRetryable(t.RoleConfig.PM.Agent, pmErr.Error()); !okRetry || pmTry >= 2 {
+					break
+				}
+				if serr := workflowSleepCtx(ctx, h.retryBackoff(pmTry)); serr != nil {
+					pmErr = serr
+					break
+				}
+			}
+		}()
+	}
+
+	wg.Wait()
+	if ctx.Err() != nil || !h.isCurrentAcceptGen(taskID, acceptGen) {
+		return false
+	}
+	if driftErr := h.git.verifyTrackedAndHeadUnchanged(ctx, intDir, lockedIntSHA); driftErr != nil {
+		if ctx.Err() != nil || !h.isCurrentAcceptGen(taskID, acceptGen) {
+			return false
+		}
+		h.failIntegration(taskID, wfTaskFinalReview, acceptGen, "终验与需求复审后集成工作区内容漂移: "+driftErr.Error())
+		return false
+	}
+
+	// 1. 优先解析并校验架构师终验结论（防止 PM 侧异常吞掉架构师已返回的 hold 技术阻断门禁）
+	if archErr != nil {
+		h.failIntegration(taskID, wfTaskFinalReview, acceptGen, "架构师终验出错: "+archErr.Error())
+		return false
 	}
 	var accDoc FinalAcceptanceDoc
-	if err := json.Unmarshal(out.StructuredOutput, &accDoc); err != nil {
-		h.failIntegration(taskID, wfTaskFinalReview, "解析架构师终验结论 JSON 失败: "+err.Error())
-		return
+	if err := json.Unmarshal(archOut.StructuredOutput, &accDoc); err != nil {
+		h.failIntegration(taskID, wfTaskFinalReview, acceptGen, "解析架构师终验结论 JSON 失败: "+err.Error())
+		return false
 	}
 	if accDoc.Verdict != "approve" && accDoc.Verdict != "hold" {
-		h.failIntegration(taskID, wfTaskFinalReview, fmt.Sprintf("架构师终验返回非法结论 %q，已阻止合入", accDoc.Verdict))
-		return
+		h.failIntegration(taskID, wfTaskFinalReview, acceptGen, fmt.Sprintf("架构师终验返回非法结论 %q，已阻止合入", accDoc.Verdict))
+		return false
 	}
 	cleanBlockers := make([]string, 0, len(accDoc.Blockers))
 	for _, blk := range accDoc.Blockers {
@@ -5241,10 +5812,57 @@ func (h *workflowHub) runIntegrationAndAcceptance(taskID string) {
 	}
 	accDoc.Blockers = cleanBlockers
 	if accDoc.Verdict == "approve" && len(accDoc.Blockers) > 0 {
-		h.failIntegration(taskID, wfTaskFinalReview, fmt.Sprintf("架构师终验结论自相矛盾（verdict=approve 但存在 %d 条阻断项：%s），已阻止合入", len(accDoc.Blockers), strings.Join(accDoc.Blockers, "；")))
-		return
+		h.failIntegration(taskID, wfTaskFinalReview, acceptGen, fmt.Sprintf("架构师终验结论自相矛盾（verdict=approve 但存在 %d 条阻断项：%s），已阻止合入", len(accDoc.Blockers), strings.Join(accDoc.Blockers, "；")))
+		return false
 	}
 
+	// 2. 独立解析与校验 PM 需求复审结论；若架构师已明确 hold，PM 异常仅记为附加说明而绝不将 hold 降级为可自动恢复的 abnormal
+	var (
+		pmDoc        PMReviewResultDoc
+		mergedGaps   []WorkflowPMGap
+		blockingCnt  int
+		noteCnt      int
+		pmEffVerdict = "skipped"
+		pmValid      bool
+		pmFailureMsg string
+		pmRoundRec   *WorkflowPMReviewRound
+		pmArt        *WorkflowArtifact
+		pmMD         string
+	)
+	if pmReviewActive {
+		if pmErr != nil {
+			pmFailureMsg = "产品经理需求复审出错: " + pmErr.Error()
+		} else if err := json.Unmarshal(pmOut.StructuredOutput, &pmDoc); err != nil {
+			pmFailureMsg = "解析产品经理需求复审结论 JSON 失败: " + err.Error()
+		} else {
+			openBlockingIDs := map[string]bool{}
+			for _, g := range t.PMOpenGaps {
+				if g.Status == "open" && g.Severity == "blocking" {
+					openBlockingIDs[g.ID] = true
+				}
+			}
+			if verr := validatePMReviewDoc(&pmDoc, openBlockingIDs, nextPMRound); verr != nil {
+				pmFailureMsg = "产品经理需求复审结论校验失败: " + verr.Error()
+			} else {
+				mergedGaps, blockingCnt, noteCnt = aggregatePMReviewGaps(t.PMOpenGaps, &pmDoc, nextPMRound)
+				if pmDoc.Verdict != "approve" && blockingCnt == 0 {
+					pmFailureMsg = fmt.Sprintf("产品经理需求复审结论自相矛盾（verdict=%s 但聚合后未关闭阻断缺口为 0）", pmDoc.Verdict)
+				} else {
+					pmEffVerdict = pmDoc.Verdict
+					pmValid = true
+				}
+			}
+		}
+		if pmFailureMsg != "" && accDoc.Verdict != "hold" {
+			h.failIntegration(taskID, wfTaskFinalReview, acceptGen, pmFailureMsg)
+			return false
+		}
+	}
+
+	// 3. 准备架构师终验报告（先校验代次，消息在 store.update 落库成功后再追加，并重读最新快照广播）
+	if ctx.Err() != nil || !h.isCurrentAcceptGen(taskID, acceptGen) {
+		return false
+	}
 	var accMD strings.Builder
 	fmt.Fprintf(&accMD, "# 架构师最终验收结论（`%s`）\n\n", accDoc.Verdict)
 	fmt.Fprintf(&accMD, "- 锁定集成提交：`%s`（分支 `%s`）\n", shortSHA(lockedIntSHA), t.IntegrationBranch)
@@ -5260,17 +5878,93 @@ func (h *workflowHub) runIntegrationAndAcceptance(taskID string) {
 			accMD.WriteString("- " + blk + "\n")
 		}
 	}
-	accArt, _ := h.store.writeArtifact(taskID, "acceptance", "99-acceptance.md", "", 0, "text/markdown; charset=utf-8", []byte(accMD.String()))
-	h.appendMsg(taskID, "architect", WorkflowMsg{
-		ID: "a-" + randHexStr(8), Role: "assistant", Author: roleDisplayName(wfRoleArchitect), Agent: normAgent(t.RoleConfig.Architect.Agent), Text: accMD.String(), At: time.Now().UnixMilli(),
-	})
+	accName := "99-acceptance.md"
+	if nextPMRound >= 2 {
+		accName = fmt.Sprintf("99-acceptance-r%d.md", nextPMRound)
+	}
+	accArt, _ := h.store.writeArtifact(taskID, "acceptance", accName, "", nextPMRound, "text/markdown; charset=utf-8", []byte(accMD.String()))
 
+	// 4. 计算综合处置路径并准备 PM 复审报告
+	now := time.Now().UnixMilli()
+	budgetExhausted := pmReviewActive && pmValid && pmEffVerdict != "approve" && t.PMRemediationsUsed >= pmBudget
+	var pmActionTaken, pmActionDesc string
+	if pmReviewActive && pmValid {
+		usedForReport := t.PMRemediationsUsed
+		switch {
+		case accDoc.Verdict == "hold" && pmEffVerdict != "approve":
+			pmActionTaken = "hold_arch_blocked"
+			pmActionDesc = "架构师同时发现技术集成阻断，已暂停等待人工决策或架构增量补差"
+		case pmEffVerdict == "approve":
+			pmActionTaken = "approve"
+			pmActionDesc = "需求复审通过"
+		case budgetExhausted:
+			pmActionTaken = "hold_budget_exhausted"
+			pmActionDesc = fmt.Sprintf("已达自动补差上限（%d 轮），暂停等待人工裁决", pmBudget)
+		case pmEffVerdict == "minor_fix":
+			pmActionTaken = "minor_fix_unit"
+			pmActionDesc = "直派程序员创建快修单元，测试与多方审查通过后再次复审"
+			usedForReport++
+		case pmEffVerdict == "major_replan":
+			pmActionTaken = "major_replan"
+			pmActionDesc = "交架构师基于当前集成分支执行增量补差规划"
+			usedForReport++
+		}
+		pmMD = formatPMReviewMarkdown(t, nextPMRound, usedForReport, pmBudget, lockedIntSHA, pmEffVerdict, &pmDoc, mergedGaps, blockingCnt, noteCnt, pmActionDesc)
+		pmArt, _ = h.store.writeArtifact(taskID, "pm_review", fmt.Sprintf("pm-review-r%d.md", nextPMRound), "", nextPMRound, "text/markdown; charset=utf-8", []byte(pmMD))
+		pmRoundRec = &WorkflowPMReviewRound{
+			Round:           nextPMRound,
+			IntegrationSHA:  lockedIntSHA,
+			PrevReviewedSHA: t.PMReviewedSHA,
+			Verdict:         pmEffVerdict,
+			Summary:         strings.TrimSpace(pmDoc.Summary),
+			BlockingCount:   blockingCnt,
+			NoteCount:       noteCnt,
+			Gaps:            mergedGaps,
+			Resolutions:     pmDoc.GapResolutions,
+			FixBrief:        strings.TrimSpace(pmDoc.FixBrief),
+			FixAcceptance:   pmDoc.FixAcceptance,
+			ReplanBrief:     strings.TrimSpace(pmDoc.ReplanBrief),
+			ActionTaken:     pmActionTaken,
+			CreatedAt:       pmStartedAt,
+			FinishedAt:      now,
+		}
+		if pmArt != nil {
+			pmRoundRec.ArtifactID = pmArt.ID
+		}
+	}
+
+	appendFinalMsgs := func() {
+		h.appendMsg(taskID, "architect", WorkflowMsg{
+			ID: "a-" + randHexStr(8), Role: "assistant", Author: roleDisplayName(wfRoleArchitect), Agent: normAgent(t.RoleConfig.Architect.Agent), Text: accMD.String(), At: time.Now().UnixMilli(),
+		})
+		if pmReviewActive && pmValid && pmMD != "" {
+			h.appendMsg(taskID, "pm", WorkflowMsg{
+				ID: "pmr-" + randHexStr(8), Role: "assistant", Author: roleDisplayName(wfRolePM), Agent: normAgent(t.RoleConfig.PM.Agent), Text: pmMD, At: time.Now().UnixMilli(),
+			})
+		} else if pmReviewActive && pmFailureMsg != "" {
+			h.appendMsg(taskID, "pm", WorkflowMsg{
+				ID: "e-" + randHexStr(8), Role: "system", Text: pmFailureMsg + "（本轮架构师已判定暂缓合入，已优先保留架构师阻断门禁）", IsError: true, At: time.Now().UnixMilli(),
+			})
+		}
+	}
+
+	// 5a. 架构师技术集成阻断（hold）：保守暂停并保留双方完整报告（即使同轮 PM 异常也绝不降级为 abnormal）
 	if accDoc.Verdict == "hold" {
+		holdSource := "architect"
 		reason := "架构师终验建议暂缓合入：" + oneLine(accDoc.Summary, 200)
 		if len(accDoc.Blockers) > 0 {
 			reason += "（阻断项：" + strings.Join(accDoc.Blockers, "；") + "）"
 		}
+		if pmReviewActive && pmValid && pmEffVerdict != "approve" {
+			holdSource = "both"
+			reason += fmt.Sprintf("；同时第 %d 轮 PM 需求复审发现 %d 项阻断缺失", nextPMRound, blockingCnt)
+		} else if pmReviewActive && pmFailureMsg != "" {
+			reason += "；另：" + oneLine(pmFailureMsg, 120)
+		}
 		updated, uerr := h.store.update(taskID, 0, func(t *WorkflowTask) error {
+			if ctx.Err() != nil || !h.isCurrentAcceptGen(taskID, acceptGen) {
+				return errors.New("stale acceptance generation")
+			}
 			if t.Status != wfTaskFinalReview || t.ArchivedAt > 0 {
 				return errors.New("task no longer in final_review")
 			}
@@ -5278,8 +5972,24 @@ func (h *workflowHub) runIntegrationAndAcceptance(taskID string) {
 				t.AcceptArtifactID = accArt.ID
 				t.Artifacts = append(t.Artifacts, accArt)
 			}
+			if pmArt != nil {
+				t.PMReviewArtifactID = pmArt.ID
+				t.Artifacts = append(t.Artifacts, pmArt)
+			}
+			if pmRoundRec != nil {
+				t.PMReviewRound = nextPMRound
+				t.PMReviewedSHA = lockedIntSHA
+				t.PMReviewVerdict = pmEffVerdict
+				t.PMReviewSummary = strings.TrimSpace(pmDoc.Summary)
+				t.PMOpenGaps = mergedGaps
+				t.PMReviews = append(t.PMReviews, pmRoundRec)
+			}
 			t.FinalVerdict = "hold"
 			t.FinalSummary = accDoc.Summary
+			t.FinalBlockers = accDoc.Blockers
+			t.HoldSource = holdSource
+			t.DeltaAttachToLastPMReview = false
+			t.PMStep = wfPMDone
 			t.PausedFromStatus = wfTaskFinalReview
 			t.Status = wfTaskPaused
 			t.ManualPaused = false
@@ -5289,56 +5999,544 @@ func (h *workflowHub) runIntegrationAndAcceptance(taskID string) {
 			return nil
 		})
 		if uerr == nil && updated != nil {
-			h.broadcastTask(updated)
-			h.notifyWorkflow(updated, "waiting", "", "架构师终验建议暂缓合入 · "+updated.Title, reason, "accept:hold:"+lockedIntSHA)
+			appendFinalMsgs()
+			updated = h.broadcastLatestTask(taskID, updated)
+			h.notifyWorkflow(updated, "waiting", "", "终验建议暂缓合入 · "+updated.Title, reason, "accept:hold:"+lockedIntSHA)
 		}
-		return
+		return false
 	}
 
-	// approve：查询当前主线实时 HEAD，供前端检测主线是否已前进
-	curBaseSHA, _ := h.git.refSHA(ctx, t.ProjectPath, t.BaseBranch)
-	if curBaseSHA == "" {
-		curBaseSHA = t.BaseSHA
+	// 5b. 架构师通过 且 PM 复审通过（或已跳过）→ 进入 awaiting_merge
+	if !pmReviewActive || pmEffVerdict == "approve" {
+		curBaseSHA, _ := h.git.refSHA(ctx, t.ProjectPath, t.BaseBranch)
+		if curBaseSHA == "" {
+			curBaseSHA = t.BaseSHA
+		}
+		testNote := "全量集成测试"
+		if !testsConfigured {
+			testNote = "代码审阅（未配置自动化测试）"
+		}
+		pmNote := ""
+		if pmReviewActive {
+			pmNote = fmt.Sprintf("与第 %d 轮 PM 需求复审", nextPMRound)
+		}
+		updated, uerr := h.store.update(taskID, 0, func(t *WorkflowTask) error {
+			if ctx.Err() != nil || !h.isCurrentAcceptGen(taskID, acceptGen) {
+				return errors.New("stale acceptance generation")
+			}
+			if t.Status != wfTaskFinalReview || t.ArchivedAt > 0 {
+				return errors.New("task no longer in final_review")
+			}
+			if accArt != nil {
+				t.AcceptArtifactID = accArt.ID
+				t.Artifacts = append(t.Artifacts, accArt)
+			}
+			if pmArt != nil {
+				t.PMReviewArtifactID = pmArt.ID
+				t.Artifacts = append(t.Artifacts, pmArt)
+			}
+			if pmRoundRec != nil {
+				t.PMReviewRound = nextPMRound
+				t.PMReviewedSHA = lockedIntSHA
+				t.PMReviewVerdict = "approve"
+				t.PMReviewSummary = strings.TrimSpace(pmDoc.Summary)
+				t.PMOpenGaps = mergedGaps
+				t.PMReviews = append(t.PMReviews, pmRoundRec)
+			} else if t.PMReviewVerdict == "" {
+				t.PMReviewVerdict = "skipped"
+			}
+			t.IntegrationSHA = lockedIntSHA
+			t.CurrentBaseSHA = curBaseSHA
+			t.FinalVerdict = "approve"
+			t.FinalSummary = accDoc.Summary
+			t.FinalBlockers = nil
+			t.HoldSource = ""
+			t.DeltaAttachToLastPMReview = false
+			t.ArchitectStep = wfArchDone
+			t.PMStep = wfPMDone
+			t.Status = wfTaskAwaitingMerge
+			t.PausedFromStatus = ""
+			t.PauseKind = ""
+			t.ManualPaused = false
+			t.LastError = ""
+			t.WaitingReason = fmt.Sprintf("全部 %d 个单元已通过%s、架构师终验%s，请确认合入 %s", len(t.Units), testNote, pmNote, t.BaseBranch)
+			return nil
+		})
+		if uerr == nil && updated != nil {
+			appendFinalMsgs()
+			updated = h.broadcastLatestTask(taskID, updated)
+			h.notifyWorkflow(updated, "waiting", "", "终验与需求复审通过待合入主线 · "+updated.Title, updated.WaitingReason, "gate:merge:"+lockedIntSHA)
+		}
+		return false
 	}
-	testNote := "全量集成测试"
-	if !testsConfigured {
-		testNote = "代码审阅（未配置自动化测试）"
+
+	// 5c. PM 需求复审发现阻断缺口，但自动补差轮次已达上限 → 止损暂停等待人工裁决
+	if budgetExhausted {
+		reason := fmt.Sprintf("第 %d 轮 PM 需求复审仍发现 %d 项阻断缺失（已达自动补差上限 %d 轮），请人工选择继续补差或忽略并放行合入", nextPMRound, blockingCnt, pmBudget)
+		updated, uerr := h.store.update(taskID, 0, func(t *WorkflowTask) error {
+			if ctx.Err() != nil || !h.isCurrentAcceptGen(taskID, acceptGen) {
+				return errors.New("stale acceptance generation")
+			}
+			if t.Status != wfTaskFinalReview || t.ArchivedAt > 0 {
+				return errors.New("task no longer in final_review")
+			}
+			if accArt != nil {
+				t.AcceptArtifactID = accArt.ID
+				t.Artifacts = append(t.Artifacts, accArt)
+			}
+			if pmArt != nil {
+				t.PMReviewArtifactID = pmArt.ID
+				t.Artifacts = append(t.Artifacts, pmArt)
+			}
+			if pmRoundRec != nil {
+				t.PMReviewRound = nextPMRound
+				t.PMReviewedSHA = lockedIntSHA
+				t.PMReviewVerdict = pmEffVerdict
+				t.PMReviewSummary = strings.TrimSpace(pmDoc.Summary)
+				t.PMOpenGaps = mergedGaps
+				t.PMReviews = append(t.PMReviews, pmRoundRec)
+			}
+			t.FinalVerdict = "hold"
+			t.FinalSummary = accDoc.Summary
+			t.FinalBlockers = nil
+			t.HoldSource = "pm_budget"
+			t.DeltaAttachToLastPMReview = false
+			t.PMStep = wfPMDone
+			t.PausedFromStatus = wfTaskFinalReview
+			t.Status = wfTaskPaused
+			t.ManualPaused = false
+			t.PauseKind = wfPauseHold
+			t.LastError = reason
+			t.WaitingReason = reason
+			return nil
+		})
+		if uerr == nil && updated != nil {
+			appendFinalMsgs()
+			updated = h.broadcastLatestTask(taskID, updated)
+			h.notifyWorkflow(updated, "waiting", "", "需求复审达轮次上限待人工裁决 · "+updated.Title, reason, "accept:pm_budget:"+lockedIntSHA)
+		}
+		return false
 	}
+
+	// 5d. PM 判小任务缺失（minor_fix）→ 引擎直接合成 1 个快修单元并回到 executing 走完「编码 -> 测试 -> 多方审查 -> 合并 -> 复审」
+	if pmEffVerdict == "minor_fix" {
+		var spawnedUnitID string
+		updated, uerr := h.store.update(taskID, 0, func(t *WorkflowTask) error {
+			if ctx.Err() != nil || !h.isCurrentAcceptGen(taskID, acceptGen) {
+				return errors.New("stale acceptance generation")
+			}
+			if t.Status != wfTaskFinalReview || t.ArchivedAt > 0 {
+				return errors.New("task no longer in final_review")
+			}
+			if accArt != nil {
+				t.AcceptArtifactID = accArt.ID
+				t.Artifacts = append(t.Artifacts, accArt)
+			}
+			if pmArt != nil {
+				t.PMReviewArtifactID = pmArt.ID
+				t.Artifacts = append(t.Artifacts, pmArt)
+			}
+			feat, unit := synthesizePMFixUnit(t, nextPMRound, pmDoc.FixBrief, pmDoc.FixAcceptance, mergedGaps, "")
+			spawnedUnitID = unit.ID
+			t.Features = append(t.Features, feat)
+			t.Units = append(t.Units, unit)
+			if pmRoundRec != nil {
+				pmRoundRec.SpawnedUnitIDs = []string{unit.ID}
+				t.PMReviews = append(t.PMReviews, pmRoundRec)
+			}
+			t.PMReviewRound = nextPMRound
+			t.PMRemediationsUsed++
+			t.PMReviewedSHA = lockedIntSHA
+			t.PMReviewVerdict = "minor_fix"
+			t.PMReviewSummary = strings.TrimSpace(pmDoc.Summary)
+			t.PMOpenGaps = mergedGaps
+			t.FinalVerdict = ""
+			t.FinalSummary = accDoc.Summary
+			t.FinalBlockers = nil
+			t.HoldSource = ""
+			t.DeltaAttachToLastPMReview = false
+			t.PMStep = wfPMDone
+			t.ArchitectStep = wfArchMonitor
+			t.Status = wfTaskExecuting
+			t.PausedFromStatus = ""
+			t.PauseKind = ""
+			t.ManualPaused = false
+			t.WaitingReason = ""
+			t.LastError = ""
+			recomputeFeatureStatuses(t)
+			return nil
+		})
+		if uerr != nil || updated == nil {
+			return false
+		}
+		appendFinalMsgs()
+		h.appendMsg(taskID, "pm", WorkflowMsg{
+			ID: "sys-" + randHexStr(8), Role: "system", Text: fmt.Sprintf("已自动创建快修单元 %s 派遣程序员补齐，测试与多方审查通过后将自动再次进入需求复审。", spawnedUnitID), At: time.Now().UnixMilli(),
+		})
+		h.broadcastLatestTask(taskID, updated)
+		return true
+	}
+
+	// 5e. PM 判大需求缺失（major_replan）→ 原子切换至 delta_planning 并执行架构师增量补差规划
 	updated, uerr := h.store.update(taskID, 0, func(t *WorkflowTask) error {
-		if t.Status != wfTaskFinalReview {
+		if ctx.Err() != nil || !h.isCurrentAcceptGen(taskID, acceptGen) {
+			return errors.New("stale acceptance generation")
+		}
+		if t.Status != wfTaskFinalReview || t.ArchivedAt > 0 {
 			return errors.New("task no longer in final_review")
 		}
 		if accArt != nil {
 			t.AcceptArtifactID = accArt.ID
 			t.Artifacts = append(t.Artifacts, accArt)
 		}
-		t.IntegrationSHA = lockedIntSHA
-		t.CurrentBaseSHA = curBaseSHA
-		t.FinalVerdict = "approve"
+		if pmArt != nil {
+			t.PMReviewArtifactID = pmArt.ID
+			t.Artifacts = append(t.Artifacts, pmArt)
+		}
+		if pmRoundRec != nil {
+			t.PMReviews = append(t.PMReviews, pmRoundRec)
+		}
+		t.PMReviewRound = nextPMRound
+		t.PMRemediationsUsed++
+		t.PMReviewedSHA = lockedIntSHA
+		t.PMReviewVerdict = "major_replan"
+		t.PMReviewSummary = strings.TrimSpace(pmDoc.Summary)
+		t.PMOpenGaps = mergedGaps
+		t.FinalVerdict = ""
 		t.FinalSummary = accDoc.Summary
-		t.ArchitectStep = wfArchDone
-		t.Status = wfTaskAwaitingMerge
+		t.FinalBlockers = nil
+		t.HoldSource = ""
+		t.PendingDeltaNote = ""
+		t.DeltaAttachToLastPMReview = true
+		t.PMStep = wfPMDone
+		t.ArchitectStep = wfArchDesign
+		t.Status = wfTaskDeltaPlanning
 		t.PausedFromStatus = ""
 		t.PauseKind = ""
 		t.ManualPaused = false
+		t.WaitingReason = ""
 		t.LastError = ""
-		t.WaitingReason = fmt.Sprintf("全部 %d 个单元已通过%s与架构师终验，请确认合入 %s", len(t.Units), testNote, t.BaseBranch)
 		return nil
 	})
-	if uerr == nil && updated != nil {
-		h.broadcastTask(updated)
-		h.notifyWorkflow(updated, "waiting", "", "终验通过待合入主线 · "+updated.Title, updated.WaitingReason, "gate:merge:"+lockedIntSHA)
+	if uerr != nil || updated == nil {
+		return false
 	}
+	appendFinalMsgs()
+	h.appendMsg(taskID, "pm", WorkflowMsg{
+		ID: "sys-" + randHexStr(8), Role: "system", Text: fmt.Sprintf("第 %d 轮需求复审发现大块需求缺失，已自动移交架构师基于集成分支执行增量补差规划。", nextPMRound), At: time.Now().UnixMilli(),
+	})
+	h.broadcastLatestTask(taskID, updated)
+	return h.runArchitectDeltaPlanning(ctx, taskID, acceptGen)
 }
 
-func (h *workflowHub) failIntegration(taskID, pausedFrom, reason string) {
+// runArchitectDeltaPlanning 架构师基于当前集成分支锁定快照执行增量补差规划，保留历史已完成单元并追加新单元自动执行。
+func (h *workflowHub) runArchitectDeltaPlanning(ctx context.Context, taskID string, acceptGen uint64) bool {
+	if ctx.Err() != nil || !h.isCurrentAcceptGen(taskID, acceptGen) {
+		return false
+	}
+	task, ok := h.store.get(taskID)
+	if !ok || task.Status != wfTaskDeltaPlanning || task.ArchivedAt > 0 {
+		return false
+	}
+	attachPM := task.DeltaAttachToLastPMReview
+	round := max(task.PMReviewRound, 1)
+
+	archTok := h.beginChannelActivity(taskID, "architect", fmt.Sprintf("第 %d 轮缺失增量规划中", round))
+	defer h.clearChannelActivity(taskID, "architect", archTok)
+
+	intDir, lockedIntSHA, err := h.git.createIntegrationWorktree(ctx, h.s.cfg.Root, task.ProjectPath, task.Project, task.ShortID, task.IntegrationBranch)
+	if ctx.Err() != nil || !h.isCurrentAcceptGen(taskID, acceptGen) {
+		return false
+	}
+	if err != nil {
+		h.failDeltaPlanning(taskID, acceptGen, "创建增量规划只读 worktree 失败: "+err.Error())
+		return false
+	}
+
+	specText := task.SpecSummary
+	if task.SpecArtifactID != "" {
+		if b, rerr := h.store.readArtifact(taskID, task.SpecArtifactID); rerr == nil {
+			specText = string(b)
+		}
+	}
+	archText := ""
+	if task.ArchArtifactID != "" {
+		if b, rerr := h.store.readArtifact(taskID, task.ArchArtifactID); rerr == nil {
+			archText = string(b)
+		}
+	}
+	diffStat, _, _ := h.git.diffRangeText(ctx, task.ProjectPath, task.BaseSHA, lockedIntSHA, 16<<10)
+
+	existingFeatIDs := make([]string, 0, len(task.Features))
+	featSlugs := map[string]bool{}
+	for _, f := range task.Features {
+		existingFeatIDs = append(existingFeatIDs, f.ID)
+		featSlugs[strings.ToLower(f.ID)] = true
+	}
+	existingUnitIDs := make([]string, 0, len(task.Units))
+	for _, u := range task.Units {
+		existingUnitIDs = append(existingUnitIDs, u.ID)
+	}
+	fallbackFeatID := nextUniquePlanID(featSlugs, fmt.Sprintf("gap-r%d", round))
+	suggestedUnitPre := fmt.Sprintf("gap%d-u", round)
+
+	var pmSummary, replanBrief string
+	var openGaps []WorkflowPMGap
+	if attachPM {
+		pmSummary = task.PMReviewSummary
+		openGaps = task.PMOpenGaps
+		if len(task.PMReviews) > 0 {
+			replanBrief = task.PMReviews[len(task.PMReviews)-1].ReplanBrief
+		}
+	}
+
+	var deltaPlan DeltaPlanDoc
+	var lastValErr string
+	for attempt := 1; attempt <= 2; attempt++ {
+		if ctx.Err() != nil || !h.isCurrentAcceptGen(taskID, acceptGen) {
+			return false
+		}
+		prompt := buildArchitectDeltaPlanPrompt(task, deltaPlanPromptInput{
+			Round:            round,
+			LockedIntSHA:     lockedIntSHA,
+			SpecText:         specText,
+			ArchText:         archText,
+			DiffStat:         diffStat,
+			PMSummary:        pmSummary,
+			ReplanBrief:      replanBrief,
+			OpenGaps:         openGaps,
+			ArchBlockers:     task.FinalBlockers,
+			HumanNote:        task.PendingDeltaNote,
+			ValidationErr:    lastValErr,
+			ExistingFeatIDs:  existingFeatIDs,
+			ExistingUnitIDs:  existingUnitIDs,
+			SuggestedFeatID:  fallbackFeatID,
+			SuggestedUnitPre: suggestedUnitPre,
+		})
+
+		var out HeadlessReviewOutput
+		var runErr error
+		if err := h.slots.acquire(ctx, task.RoleConfig.MaxConcurrentAgents); err != nil {
+			return false
+		}
+		func() {
+			defer h.slots.release()
+			for try := 1; try <= 2; try++ {
+				out, runErr = h.factory.RunHeadlessJSON(ctx, HeadlessReviewOpts{
+					WorkDir:       intDir,
+					Endpoint:      task.RoleConfig.Architect,
+					Prompt:        prompt,
+					Schema:        wfDeltaPlanSchemaJSON,
+					Timeout:       wfArchitectHeadlessTimeout,
+					AgyExtraAllow: h.effectiveAgyExtraAllow(task.ID, task),
+				})
+				if runErr == nil || ctx.Err() != nil {
+					break
+				}
+				if _, okRetry := workflowTransientRetryable(task.RoleConfig.Architect.Agent, runErr.Error()); !okRetry || try >= 2 {
+					break
+				}
+				if serr := workflowSleepCtx(ctx, h.retryBackoff(try)); serr != nil {
+					runErr = serr
+					break
+				}
+			}
+		}()
+		if ctx.Err() != nil || !h.isCurrentAcceptGen(taskID, acceptGen) {
+			return false
+		}
+		if runErr != nil {
+			h.failDeltaPlanning(taskID, acceptGen, "架构师增量补差规划出错: "+runErr.Error())
+			return false
+		}
+		if driftErr := h.git.verifyTrackedAndHeadUnchanged(ctx, intDir, lockedIntSHA); driftErr != nil {
+			if ctx.Err() != nil || !h.isCurrentAcceptGen(taskID, acceptGen) {
+				return false
+			}
+			h.failDeltaPlanning(taskID, acceptGen, "架构师增量规划后集成工作区内容漂移: "+driftErr.Error())
+			return false
+		}
+
+		var cand DeltaPlanDoc
+		if err := json.Unmarshal(out.StructuredOutput, &cand); err != nil {
+			lastValErr = "增量规划 JSON 解析失败: " + err.Error()
+			continue
+		}
+		if err := validateDeltaPlanDAG(task.Features, task.Units, &cand, fallbackFeatID); err != nil {
+			lastValErr = err.Error()
+			continue
+		}
+		deltaPlan = cand
+		lastValErr = ""
+		break
+	}
+	if ctx.Err() != nil || !h.isCurrentAcceptGen(taskID, acceptGen) {
+		return false
+	}
+	if lastValErr != "" {
+		h.failDeltaPlanning(taskID, acceptGen, "架构师增量补差计划校验失败: "+lastValErr)
+		return false
+	}
+
+	planBytes, _ := json.MarshalIndent(deltaPlan, "", "  ")
+	deltaPlanArt, _ := h.store.writeArtifact(taskID, "delta_plan", fmt.Sprintf("delta-plan-r%d.json", round), "", round, "application/json", planBytes)
+	var deltaArchArt, mergedArchArt *WorkflowArtifact
+	if strings.TrimSpace(deltaPlan.ArchitectureDelta) != "" {
+		deltaArchArt, _ = h.store.writeArtifact(taskID, "delta_arch", fmt.Sprintf("delta-arch-r%d.md", round), "", round, "text/markdown; charset=utf-8", []byte(deltaPlan.ArchitectureDelta))
+		combinedArch := strings.TrimSpace(archText)
+		if combinedArch != "" {
+			combinedArch += fmt.Sprintf("\n\n---\n\n## 第 %d 轮需求复审增量架构补充\n\n%s\n", round, strings.TrimSpace(deltaPlan.ArchitectureDelta))
+		} else {
+			combinedArch = strings.TrimSpace(deltaPlan.ArchitectureDelta)
+		}
+		mergedArchArt, _ = h.store.writeArtifact(taskID, "arch", fmt.Sprintf("02-arch-r%d.md", round), "", round, "text/markdown; charset=utf-8", []byte(combinedArch))
+	}
+
+	var msgMD strings.Builder
+	if attachPM {
+		fmt.Fprintf(&msgMD, "# 架构师增量补差规划（第 %d 轮复审）\n\n", round)
+	} else {
+		msgMD.WriteString("# 架构师增量补差规划（技术集成阻断修复）\n\n")
+	}
+	if strings.TrimSpace(deltaPlan.Summary) != "" {
+		msgMD.WriteString(strings.TrimSpace(deltaPlan.Summary) + "\n\n")
+	}
+	fmt.Fprintf(&msgMD, "基于集成分支 `%s`（`%s`）追加 **%d 个增量单元**：\n", task.IntegrationBranch, shortSHA(lockedIntSHA), len(deltaPlan.Units))
+	for _, u := range deltaPlan.Units {
+		fmt.Fprintf(&msgMD, "- `%s`（特性 `%s`）：%s\n", u.ID, u.FeatureID, u.Title)
+	}
+
+	now := time.Now().UnixMilli()
+	updated, uerr := h.store.update(taskID, 0, func(t *WorkflowTask) error {
+		if ctx.Err() != nil || !h.isCurrentAcceptGen(taskID, acceptGen) {
+			return errors.New("stale delta planning generation")
+		}
+		if t.Status != wfTaskDeltaPlanning || t.ArchivedAt > 0 {
+			return errors.New("task no longer in delta_planning")
+		}
+		// 事务内再次校验防并发追加碰撞
+		if err := validateDeltaPlanDAG(t.Features, t.Units, &deltaPlan, fallbackFeatID); err != nil {
+			return err
+		}
+		if deltaPlanArt != nil {
+			t.Artifacts = append(t.Artifacts, deltaPlanArt)
+		}
+		if deltaArchArt != nil {
+			t.Artifacts = append(t.Artifacts, deltaArchArt)
+		}
+		if mergedArchArt != nil {
+			t.ArchArtifactID = mergedArchArt.ID
+			t.Artifacts = append(t.Artifacts, mergedArchArt)
+		}
+
+		// 先追加模型显式声明的特性，再仅当所有已有及本批特性均未包含 fallbackFeatID（大小写无关）时才补充兜底特性
+		for _, f := range deltaPlan.Features {
+			t.Features = append(t.Features, &WorkflowFeature{
+				ID:        f.ID,
+				Seq:       len(t.Features) + 1,
+				Title:     f.Title,
+				Summary:   f.Summary,
+				DependsOn: f.DependsOn,
+				Status:    "pending",
+			})
+		}
+		needFallbackFeat := false
+		for _, u := range deltaPlan.Units {
+			if strings.EqualFold(u.FeatureID, fallbackFeatID) {
+				needFallbackFeat = true
+				break
+			}
+		}
+		if needFallbackFeat && !hasFeatureSlug(t.Features, fallbackFeatID) {
+			fallbackTitle := fmt.Sprintf("需求复审增量 · 第 %d 轮", round)
+			if !t.DeltaAttachToLastPMReview {
+				fallbackTitle = "技术集成补差"
+			}
+			t.Features = append(t.Features, &WorkflowFeature{
+				ID:      fallbackFeatID,
+				Seq:     len(t.Features) + 1,
+				Title:   fallbackTitle,
+				Summary: oneLine(deltaPlan.Summary, 120),
+				Status:  "pending",
+			})
+		}
+
+		unitSource := ""
+		unitPMRound := 0
+		if t.DeltaAttachToLastPMReview {
+			unitSource = "pm_major_replan"
+			unitPMRound = round
+		}
+		spawned := make([]string, 0, len(deltaPlan.Units))
+		for _, u := range deltaPlan.Units {
+			spawned = append(spawned, u.ID)
+			t.Units = append(t.Units, &WorkflowUnit{
+				ID:             u.ID,
+				FeatureID:      u.FeatureID,
+				Seq:            len(t.Units) + 1,
+				Title:          u.Title,
+				Brief:          u.Brief,
+				Acceptance:     u.Acceptance,
+				HintPaths:      u.HintPaths,
+				DependsOn:      u.DependsOn,
+				SuggestedTests: u.SuggestedTests,
+				ApprovedTests:  slices.Clone(t.RoleConfig.TestSteps),
+				Source:         unitSource,
+				PMReviewRound:  unitPMRound,
+				Status:         wfUnitQueued,
+				ActiveActor:    "none",
+				Generation:     1,
+				Attempt:        1,
+				UpdatedAt:      now,
+			})
+		}
+		if t.DeltaAttachToLastPMReview && len(t.PMReviews) > 0 {
+			last := t.PMReviews[len(t.PMReviews)-1]
+			last.SpawnedUnitIDs = append(last.SpawnedUnitIDs, spawned...)
+		}
+		t.IntegrationSHA = lockedIntSHA
+		t.PendingDeltaNote = ""
+		t.DeltaAttachToLastPMReview = false
+		t.FinalVerdict = ""
+		t.FinalBlockers = nil
+		t.HoldSource = ""
+		t.ArchitectStep = wfArchMonitor
+		t.PMStep = wfPMDone
+		t.Status = wfTaskExecuting
+		t.PausedFromStatus = ""
+		t.PauseKind = ""
+		t.ManualPaused = false
+		t.WaitingReason = ""
+		t.LastError = ""
+		recomputeFeatureStatuses(t)
+		return nil
+	})
+	if uerr != nil || updated == nil {
+		if uerr != nil && ctx.Err() == nil && h.isCurrentAcceptGen(taskID, acceptGen) {
+			h.failDeltaPlanning(taskID, acceptGen, "提交增量补差计划失败: "+uerr.Error())
+		}
+		return false
+	}
+	h.appendMsg(taskID, "architect", WorkflowMsg{
+		ID: "dp-" + randHexStr(8), Role: "assistant", Author: roleDisplayName(wfRoleArchitect), Agent: normAgent(task.RoleConfig.Architect.Agent), Text: msgMD.String(), At: time.Now().UnixMilli(),
+	})
+	h.broadcastLatestTask(taskID, updated)
+	return true
+}
+
+func (h *workflowHub) failDeltaPlanning(taskID string, acceptGen uint64, reason string) {
+	if !h.isCurrentAcceptGen(taskID, acceptGen) {
+		return
+	}
 	var updated bool
 	t, err := h.store.update(taskID, 0, func(t *WorkflowTask) error {
-		// 严格要求任务仍处于集成或终验阶段，绝不让迟到错误覆盖用户已提交的手动暂停/取消/归档
-		if (t.Status != wfTaskIntegrating && t.Status != wfTaskFinalReview) || t.ArchivedAt > 0 {
+		if !h.isCurrentAcceptGen(taskID, acceptGen) {
 			return nil
 		}
-		t.PausedFromStatus = pausedFrom
+		if t.Status != wfTaskDeltaPlanning || t.ArchivedAt > 0 {
+			return nil
+		}
+		t.PausedFromStatus = wfTaskDeltaPlanning
 		t.Status = wfTaskPaused
 		t.ManualPaused = false
 		t.PauseKind = wfPauseAbnormal
@@ -5347,24 +6545,322 @@ func (h *workflowHub) failIntegration(taskID, pausedFrom, reason string) {
 		updated = true
 		return nil
 	})
-	if !updated {
+	if err != nil || !updated || t == nil {
 		return
 	}
 	h.appendMsg(taskID, "architect", WorkflowMsg{
 		ID: "e-" + randHexStr(8), Role: "system", Text: reason, IsError: true, At: time.Now().UnixMilli(),
 	})
-	if err == nil && t != nil {
-		h.broadcastTask(t)
-		if h.guardianAutoHandlesEvent(t) {
-			h.triggerGuardianHook(taskID, "hook:task_paused", "architect", guardianSignal{
-				Kind:    "task_paused",
-				Target:  "architect",
-				Summary: fmt.Sprintf("集成/终验阶段（%s）异常暂停：%s", pausedFrom, oneLine(reason, 180)),
-				SigKey:  "int_paused:" + pausedFrom + ":" + oneLine(reason, 80),
-			})
-		} else {
-			h.notifyWorkflow(t, "error", "", "集成验证失败 · "+t.Title, reason, "int_fail:"+oneLine(reason, 60))
+	t = h.broadcastLatestTask(taskID, t)
+	if h.guardianAutoHandlesEvent(t) {
+		h.triggerGuardianHook(taskID, "hook:task_paused", "architect", guardianSignal{
+			Kind:    "task_paused",
+			Target:  "architect",
+			Summary: "增量补差规划阶段异常暂停：" + oneLine(reason, 180),
+			SigKey:  "delta_plan_paused:" + oneLine(reason, 80),
+		})
+	} else {
+		h.notifyWorkflow(t, "error", "", "架构增量补差规划出错 · "+t.Title, reason, "delta_plan_fail:"+oneLine(reason, 60))
+	}
+}
+
+type AcceptanceActionReq struct {
+	ExpectedVersion int64  `json:"expectedVersion"`
+	Action          string `json:"action"` // waive_and_merge | continue_minor_fix | continue_major_replan | reverify
+	Note            string `json:"note,omitempty"`
+}
+
+// acceptanceAction 处理终验/需求复审暂停（PauseKind == hold）时的人工裁决动作。
+func (h *workflowHub) acceptanceAction(ctx context.Context, taskID string, req AcceptanceActionReq) (*WorkflowTask, error) {
+	switch req.Action {
+	case "waive_and_merge", "continue_minor_fix", "continue_major_replan", "reverify":
+	default:
+		return nil, fmt.Errorf("未知验收裁决动作: %s", req.Action)
+	}
+	if req.ExpectedVersion <= 0 {
+		return nil, errors.New("缺少 expectedVersion，请刷新页面后重试")
+	}
+	if err := h.beginTaskOp(taskID, "acceptance_action"); err != nil {
+		return nil, err
+	}
+	released := false
+	release := func() {
+		if !released {
+			released = true
+			h.endTaskOp(taskID)
 		}
+	}
+	defer release()
+
+	snap, ok := h.store.get(taskID)
+	if !ok {
+		return nil, os.ErrNotExist
+	}
+	if snap.ArchivedAt > 0 {
+		return nil, errTaskArchived
+	}
+	if snap.Status != wfTaskPaused || snap.PauseKind != wfPauseHold {
+		return nil, fmt.Errorf("当前任务状态（%s/%s）不处于终验待裁决暂停态", snap.Status, snap.PauseKind)
+	}
+
+	switch req.Action {
+	case "waive_and_merge":
+		if snap.HoldSource != "pm_budget" {
+			return nil, errors.New("仅在架构师终验已通过、PM 需求复审达上限暂停时才允许忽略并放行合入；架构师技术阻断请先修复或重新验证")
+		}
+		if snap.IntegrationBranch == "" || snap.IntegrationSHA == "" {
+			return nil, errors.New("缺少已锁定的集成分支提交，无法放行合入")
+		}
+		curBaseSHA, _ := h.git.refSHA(ctx, snap.ProjectPath, snap.BaseBranch)
+		if curBaseSHA == "" {
+			curBaseSHA = snap.BaseSHA
+		}
+		var waivedCount int
+		updated, err := h.store.update(taskID, req.ExpectedVersion, func(t *WorkflowTask) error {
+			if t.ArchivedAt > 0 {
+				return errTaskArchived
+			}
+			if t.Status != wfTaskPaused || t.PauseKind != wfPauseHold || t.HoldSource != "pm_budget" {
+				return errors.New("任务状态已变更，无法放行合入")
+			}
+			for _, u := range t.Units {
+				if u.Status != wfUnitDone {
+					return fmt.Errorf("执行单元 %s 尚未完成（%s），无法放行合入", u.ID, u.Status)
+				}
+			}
+			for i := range t.PMOpenGaps {
+				if t.PMOpenGaps[i].Status == "open" {
+					t.PMOpenGaps[i].Status = "waived"
+					waivedCount++
+				}
+			}
+			if len(t.PMReviews) > 0 {
+				t.PMReviews[len(t.PMReviews)-1].ActionTaken = "waived_by_human"
+			}
+			t.CurrentBaseSHA = curBaseSHA
+			t.PMReviewVerdict = "waived"
+			t.FinalVerdict = "approve"
+			t.FinalBlockers = nil
+			t.HoldSource = ""
+			t.ArchitectStep = wfArchDone
+			t.PMStep = wfPMDone
+			t.Status = wfTaskAwaitingMerge
+			t.PausedFromStatus = ""
+			t.PauseKind = ""
+			t.ManualPaused = false
+			t.LastError = ""
+			t.WaitingReason = fmt.Sprintf("架构师终验已通过（人工已忽略剩余 %d 项 PM 需求复审缺口），请确认合入 %s", waivedCount, t.BaseBranch)
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		h.appendMsg(taskID, "pm", WorkflowMsg{
+			ID: "sys-" + randHexStr(8), Role: "system", Text: fmt.Sprintf("用户已人工忽略剩余 %d 项需求复审缺口并放行进入主线合入确认。", waivedCount), At: time.Now().UnixMilli(),
+		})
+		release()
+		updated = h.broadcastLatestTask(taskID, updated)
+		return updated, nil
+
+	case "continue_minor_fix":
+		// 严格正向白名单：仅 pm_budget 允许直派程序员快修；架构师技术阻断或双重阻断（both）须走架构增量补差或重新集成验证
+		if snap.HoldSource != "pm_budget" {
+			return nil, errors.New("仅在架构师终验已通过、PM 需求复审达上限暂停时才允许直派程序员快修；含架构师技术阻断请使用「交架构师增量补差」")
+		}
+		if snap.IntegrationBranch == "" {
+			return nil, errors.New("缺少集成分支，无法创建补差单元")
+		}
+		var spawnedID string
+		updated, err := h.store.update(taskID, req.ExpectedVersion, func(t *WorkflowTask) error {
+			if t.ArchivedAt > 0 {
+				return errTaskArchived
+			}
+			if t.Status != wfTaskPaused || t.PauseKind != wfPauseHold || t.HoldSource != "pm_budget" {
+				return errors.New("任务状态已变更，无法创建快修单元")
+			}
+			round := max(t.PMReviewRound, 1)
+			var lastBrief string
+			var lastAcc []string
+			if len(t.PMReviews) > 0 {
+				last := t.PMReviews[len(t.PMReviews)-1]
+				lastBrief = last.FixBrief
+				if lastBrief == "" {
+					lastBrief = last.ReplanBrief
+				}
+				lastAcc = last.FixAcceptance
+			}
+			feat, unit := synthesizePMFixUnit(t, round, lastBrief, lastAcc, t.PMOpenGaps, req.Note)
+			spawnedID = unit.ID
+			t.Features = append(t.Features, feat)
+			t.Units = append(t.Units, unit)
+			if len(t.PMReviews) > 0 {
+				last := t.PMReviews[len(t.PMReviews)-1]
+				last.ActionTaken = "minor_fix_unit"
+				last.SpawnedUnitIDs = append(last.SpawnedUnitIDs, unit.ID)
+			}
+			t.PMReviewExtraBudget++
+			t.PMRemediationsUsed++
+			t.FinalVerdict = ""
+			t.FinalBlockers = nil
+			t.HoldSource = ""
+			t.ArchitectStep = wfArchMonitor
+			t.PMStep = wfPMDone
+			t.Status = wfTaskExecuting
+			t.PausedFromStatus = ""
+			t.PauseKind = ""
+			t.ManualPaused = false
+			t.WaitingReason = ""
+			t.LastError = ""
+			recomputeFeatureStatuses(t)
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		h.appendMsg(taskID, "pm", WorkflowMsg{
+			ID: "sys-" + randHexStr(8), Role: "system", Text: fmt.Sprintf("用户已授权追加 1 轮补差，创建快修单元 %s 派遣程序员修复。", spawnedID), At: time.Now().UnixMilli(),
+		})
+		release()
+		h.ensureWatchdog()
+		h.broadcastLatestTask(taskID, updated)
+		h.scheduleUnits(taskID)
+		latest, _ := h.store.get(taskID)
+		return latest, nil
+
+	case "continue_major_replan":
+		if snap.IntegrationBranch == "" {
+			return nil, errors.New("缺少集成分支，无法执行增量补差规划")
+		}
+		if cerr := h.cancelAcceptancePipeline(taskID); cerr != nil {
+			return nil, cerr
+		}
+		updated, err := h.store.update(taskID, req.ExpectedVersion, func(t *WorkflowTask) error {
+			if t.ArchivedAt > 0 {
+				return errTaskArchived
+			}
+			if t.Status != wfTaskPaused || t.PauseKind != wfPauseHold {
+				return errors.New("任务状态已变更，无法启动增量补差规划")
+			}
+			attachPM := lastPMReviewMatchesCurrentHold(t)
+			t.DeltaAttachToLastPMReview = attachPM
+			if attachPM {
+				t.PMReviewExtraBudget++
+				t.PMRemediationsUsed++
+				t.PMReviews[len(t.PMReviews)-1].ActionTaken = "major_replan"
+			}
+			t.PendingDeltaNote = strings.TrimSpace(req.Note)
+			t.FinalVerdict = ""
+			t.HoldSource = ""
+			t.ArchitectStep = wfArchDesign
+			t.PMStep = wfPMDone
+			t.Status = wfTaskDeltaPlanning
+			t.PausedFromStatus = ""
+			t.PauseKind = ""
+			t.ManualPaused = false
+			t.WaitingReason = ""
+			t.LastError = ""
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		h.appendMsg(taskID, "architect", WorkflowMsg{
+			ID: "sys-" + randHexStr(8), Role: "system", Text: "用户已授权追加 1 轮增量补差，移交架构师基于当前集成分支拆解补齐方案。", At: time.Now().UnixMilli(),
+		})
+		launchDelta, _, _ := h.prepareAcceptancePipeline(taskID, true)
+		release()
+		h.ensureWatchdog()
+		updated = h.broadcastLatestTask(taskID, updated)
+		if launchDelta != nil {
+			launchDelta("delta-plan", func(ctx context.Context, gen uint64) bool {
+				return h.runArchitectDeltaPlanning(ctx, taskID, gen)
+			})
+		}
+		return updated, nil
+
+	case "reverify":
+		if cerr := h.cancelAcceptancePipeline(taskID); cerr != nil {
+			return nil, cerr
+		}
+		updated, err := h.store.update(taskID, req.ExpectedVersion, func(t *WorkflowTask) error {
+			if t.ArchivedAt > 0 {
+				return errTaskArchived
+			}
+			if t.Status != wfTaskPaused || t.PauseKind != wfPauseHold {
+				return errors.New("任务状态已变更，无法重新验证")
+			}
+			t.Status = wfTaskIntegrating
+			t.ArchitectStep = wfArchAccept
+			t.PMStep = wfPMDone
+			t.DeltaAttachToLastPMReview = false
+			t.FinalVerdict = ""
+			t.FinalBlockers = nil
+			t.HoldSource = ""
+			t.PausedFromStatus = ""
+			t.PauseKind = ""
+			t.ManualPaused = false
+			t.WaitingReason = ""
+			t.LastError = ""
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		launchInt, _, _ := h.prepareAcceptancePipeline(taskID, true)
+		release()
+		h.ensureWatchdog()
+		h.broadcastTask(updated)
+		if launchInt != nil {
+			launchInt("reverify-integrate", func(ctx context.Context, gen uint64) bool {
+				return h.runIntegrationAndAcceptance(ctx, taskID, gen)
+			})
+		}
+		return updated, nil
+	}
+	return nil, errors.New("未处理的验收裁决动作")
+}
+
+func (h *workflowHub) failIntegration(taskID, pausedFrom string, acceptGen uint64, reason string) {
+	if !h.isCurrentAcceptGen(taskID, acceptGen) {
+		return
+	}
+	var updated bool
+	t, err := h.store.update(taskID, 0, func(t *WorkflowTask) error {
+		if !h.isCurrentAcceptGen(taskID, acceptGen) {
+			return nil
+		}
+		// 严格要求任务仍处于集成或终验阶段，绝不让迟到错误覆盖用户已提交的手动暂停/取消/归档
+		if (t.Status != wfTaskIntegrating && t.Status != wfTaskFinalReview) || t.ArchivedAt > 0 {
+			return nil
+		}
+		t.PausedFromStatus = pausedFrom
+		t.Status = wfTaskPaused
+		t.ManualPaused = false
+		t.PauseKind = wfPauseAbnormal
+		if t.PMStep == wfPMReview {
+			t.PMStep = wfPMDone
+		}
+		t.LastError = reason
+		t.WaitingReason = reason
+		updated = true
+		return nil
+	})
+	if err != nil || !updated || t == nil {
+		return
+	}
+	h.appendMsg(taskID, "architect", WorkflowMsg{
+		ID: "e-" + randHexStr(8), Role: "system", Text: reason, IsError: true, At: time.Now().UnixMilli(),
+	})
+	t = h.broadcastLatestTask(taskID, t)
+	if h.guardianAutoHandlesEvent(t) {
+		h.triggerGuardianHook(taskID, "hook:task_paused", "architect", guardianSignal{
+			Kind:    "task_paused",
+			Target:  "architect",
+			Summary: fmt.Sprintf("集成/终验阶段（%s）异常暂停：%s", pausedFrom, oneLine(reason, 180)),
+			SigKey:  "int_paused:" + pausedFrom + ":" + oneLine(reason, 80),
+		})
+	} else {
+		h.notifyWorkflow(t, "error", "", "集成验证失败 · "+t.Title, reason, "int_fail:"+oneLine(reason, 60))
 	}
 }
 
@@ -5390,6 +6886,9 @@ func (h *workflowHub) mergeMain(ctx context.Context, taskID string, req MergeMai
 		}
 		if t.FinalVerdict == "hold" {
 			return errors.New("架构师终验结论为暂缓合入，拒绝合入主线")
+		}
+		if t.PMReviewVerdict == "minor_fix" || t.PMReviewVerdict == "major_replan" {
+			return errors.New("产品经理需求复审尚未通过，拒绝合入主线")
 		}
 		if t.IntegrationBranch == "" || t.IntegrationSHA == "" {
 			return errors.New("当前任务缺少已锁定的集成分支或终验提交")
@@ -5532,6 +7031,10 @@ func (h *workflowHub) controlTask(taskID, action string) (*WorkflowTask, error) 
 		if snap.Status == wfTaskCompleted || snap.Status == wfTaskCancelled || snap.Status == wfTaskFailed || snap.Status == wfTaskMerging {
 			return nil, fmt.Errorf("当前任务状态 %s 无法暂停", snap.Status)
 		}
+		// 已处于终验/复审人工裁决门禁（wfPauseHold）时幂等返回，绝不覆写为 manual 导致裁决按钮消失
+		if snap.Status == wfTaskPaused && snap.PauseKind == wfPauseHold {
+			return snap, nil
+		}
 		// 进入暂停取消阶段，防止在途会话注册逃逸，再取消活跃执行器并落库 paused
 		h.markTaskCancelling(taskID)
 		h.cancelActiveForTask(taskID)
@@ -5542,6 +7045,9 @@ func (h *workflowHub) controlTask(taskID, action string) (*WorkflowTask, error) 
 			if t.Status == wfTaskCompleted || t.Status == wfTaskCancelled || t.Status == wfTaskFailed || t.Status == wfTaskMerging {
 				return fmt.Errorf("当前任务状态 %s 无法暂停", t.Status)
 			}
+			if t.Status == wfTaskPaused && t.PauseKind == wfPauseHold {
+				return nil
+			}
 			pauseTaskStateLocked(t, "已由用户手动暂停", time.Now().UnixMilli())
 			return nil
 		})
@@ -5551,27 +7057,34 @@ func (h *workflowHub) controlTask(taskID, action string) (*WorkflowTask, error) 
 		return t, err
 
 	case "resume":
-		// 在 taskOps="resume" 独占保护下：先停止已绑定接管终端并等待所有未完成单元的残留 unitActive 句柄退出（含 queued/waiting_dependencies），防止 scheduleUnits 漏调度
+		// 在 taskOps="resume" 独占保护下：先校验快照确处于暂停态，再排干旧验收/增量规划协程及全部未完成单元句柄，
+		// 彻底消除「快照非暂停跳过等待 → 事务读到刚落盘的 paused → startAcceptancePipeline 撞旧句柄丢执行器」竞态。
 		stoppedTerms := map[string]bool{}
-		if snap, ok := h.store.get(taskID); ok {
-			if snap.ArchivedAt > 0 {
-				return nil, errTaskArchived
-			}
-			if snap.Status == wfTaskPaused || snap.Status == wfTaskPausing {
-				for _, u := range snap.Units {
-					if u.TerminalChatID != "" {
-						if serr := h.stopUnitTerminalChat(u.TerminalChatID); serr != nil {
-							return nil, serr
-						}
-						stoppedTerms[u.TerminalChatID] = true
-					}
-					if u.Status != wfUnitDone && u.Status != wfUnitCancelled {
-						if cerr := h.cancelUnit(taskID, u.ID); cerr != nil {
-							return nil, cerr
-						}
-						h.closeSession(taskID, u.ID)
-					}
+		snap, ok := h.store.get(taskID)
+		if !ok {
+			return nil, os.ErrNotExist
+		}
+		if snap.ArchivedAt > 0 {
+			return nil, errTaskArchived
+		}
+		if snap.Status != wfTaskPaused && snap.Status != wfTaskPausing {
+			return nil, fmt.Errorf("当前任务状态 %s 不需要恢复", snap.Status)
+		}
+		if cerr := h.cancelAcceptancePipeline(taskID); cerr != nil {
+			return nil, cerr
+		}
+		for _, u := range snap.Units {
+			if u.TerminalChatID != "" {
+				if serr := h.stopUnitTerminalChat(u.TerminalChatID); serr != nil {
+					return nil, serr
 				}
+				stoppedTerms[u.TerminalChatID] = true
+			}
+			if u.Status != wfUnitDone && u.Status != wfUnitCancelled {
+				if cerr := h.cancelUnit(taskID, u.ID); cerr != nil {
+					return nil, cerr
+				}
+				h.closeSession(taskID, u.ID)
 			}
 		}
 		var nextAction string
@@ -5609,7 +7122,16 @@ func (h *workflowHub) controlTask(taskID, action string) (*WorkflowTask, error) 
 			case wfTaskIntegrating, wfTaskFinalReview:
 				t.Status = wfTaskIntegrating
 				t.FinalVerdict = ""
+				t.FinalBlockers = nil
+				t.HoldSource = ""
 				nextAction = "integrate"
+				return nil
+			case wfTaskDeltaPlanning:
+				t.Status = wfTaskDeltaPlanning
+				t.FinalVerdict = ""
+				t.HoldSource = ""
+				t.ArchitectStep = wfArchDesign
+				nextAction = "delta_plan"
 				return nil
 			}
 
@@ -5692,15 +7214,28 @@ func (h *workflowHub) controlTask(taskID, action string) (*WorkflowTask, error) 
 			}
 			return t, nil
 		}
+		// 同步登记验收/增量规划执行句柄（仍在 taskOps="resume" 独占保护内）再释放锁，彻底消除释放锁与启动协程之间的并发劫持窗口
+		var launchAccept func(label string, fn func(ctx context.Context, gen uint64) bool) bool
+		if nextAction == "integrate" || nextAction == "delta_plan" {
+			launchAccept, _, _ = h.prepareAcceptancePipeline(taskID, true)
+		}
 		// 释放 taskOps="resume" 后再广播并调度后台执行器
 		releaseTaskOp()
 		h.ensureWatchdog()
 		h.broadcastTask(t)
 		switch nextAction {
 		case "integrate":
-			h.spawnTaskGoroutine(taskID, "", "resume-integrate", func() {
-				h.runIntegrationAndAcceptance(taskID)
-			})
+			if launchAccept != nil {
+				launchAccept("resume-integrate", func(ctx context.Context, gen uint64) bool {
+					return h.runIntegrationAndAcceptance(ctx, taskID, gen)
+				})
+			}
+		case "delta_plan":
+			if launchAccept != nil {
+				launchAccept("resume-delta-plan", func(ctx context.Context, gen uint64) bool {
+					return h.runArchitectDeltaPlanning(ctx, taskID, gen)
+				})
+			}
 		case "schedule":
 			h.scheduleUnits(taskID)
 		}
@@ -5749,6 +7284,9 @@ func (h *workflowHub) controlTask(taskID, action string) (*WorkflowTask, error) 
 			t.PausedFromStatus = ""
 			t.PauseKind = ""
 			t.ManualPaused = false
+			if t.PMStep == wfPMReview {
+				t.PMStep = wfPMDone
+			}
 			t.WaitingReason = ""
 			t.ChannelActivity = nil
 			t.ChannelStartedAt = nil
@@ -5794,10 +7332,14 @@ func (h *workflowHub) cancelActiveForTask(taskID string) {
 	h.mu.Lock()
 	h.clearAllChannelActivityLocked(taskID)
 	h.planGen[taskID]++
+	h.acceptGen[taskID]++
 	var cancels []context.CancelFunc
 	if root, ok := h.taskRoots[taskID]; ok {
 		cancels = append(cancels, root.cancel)
 		delete(h.taskRoots, taskID)
+	}
+	if ah := h.acceptActive[taskID]; ah != nil {
+		cancels = append(cancels, ah.cancel)
 	}
 	prefix := taskID + ":"
 	// 仅触发取消而不提前删除 unitActive 句柄：保留占位直至旧执行器真正退出（defer 删除或 cancelUnit 等待 done 后清理），

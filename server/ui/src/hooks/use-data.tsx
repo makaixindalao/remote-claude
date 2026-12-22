@@ -66,7 +66,14 @@ type Data = {
 const DataContext = createContext<Data | null>(null)
 
 // 删除的确认框里那句：挪去了哪、还会连带什么
-const trashHome: Record<Agent, string> = { claude: '~/.claude', codex: '~/.codex', grok: '~/.grok', agy: '~/.gemini/antigravity-cli' }
+const trashHome: Record<Agent, string> = {
+  claude: '~/.claude',
+  codex: '~/.codex',
+  grok: '~/.grok',
+  agy: '~/.gemini/antigravity-cli',
+  omp: '~/.omp/agent',
+  opencode: '~/.local/share/opencode',
+}
 const trashNote = (agent: Agent) => `${trashHome[agent]}/.rcweb-trash/，还能找回来${agent === 'claude' ? '；rcsync 会把删除同步到另一端' : ''}。`
 const expandedKey = () => hostKey('rcweb.expanded')
 

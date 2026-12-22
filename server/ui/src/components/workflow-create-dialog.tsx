@@ -391,6 +391,16 @@ export function WorkflowCreateDialog({ open, onOpenChange, defaultProject }: Pro
                     {enabledReviewers.length > 0 ? enabledReviewers.map((r) => r.name).join(' · ') : '未启用审查员'}
                   </span>
                 </div>
+                <div className="flex items-center gap-1.5 text-muted-foreground">
+                  <span className="w-12 shrink-0">复审</span>
+                  <span className="truncate text-foreground tabular-nums">
+                    {tier === 'fast'
+                      ? '快速档默认跳过 PM 需求复审'
+                      : (preset.maxPmReviewRounds ?? 2) > 0
+                        ? `PM 需求复审 · 最多自动补差 ${preset.maxPmReviewRounds ?? 2} 轮`
+                        : '已关闭 PM 需求复审'}
+                  </span>
+                </div>
                 {guardian.enabled && (
                   <div className="flex items-center gap-1.5 text-muted-foreground sm:col-span-2">
                     <span className="w-12 shrink-0">守护</span>

@@ -378,6 +378,29 @@ func (s *Server) handleWorkflowMergeMain(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, task)
 }
 
+func (s *Server) handleWorkflowAcceptanceAction(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var req AcceptanceActionReq
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求格式不对")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	task, err := s.workflows.acceptanceAction(ctx, id, req)
+	if err != nil {
+		code := http.StatusBadRequest
+		if errors.Is(err, os.ErrNotExist) {
+			code = http.StatusNotFound
+		} else if strings.Contains(err.Error(), "期望版本") {
+			code = http.StatusConflict
+		}
+		writeErr(w, code, err.Error())
+		return
+	}
+	writeJSON(w, task)
+}
+
 func (s *Server) handleWorkflowUnitAction(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	unitID := r.PathValue("unitId")

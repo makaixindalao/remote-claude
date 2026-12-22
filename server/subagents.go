@@ -11,7 +11,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -587,13 +586,19 @@ func (s *Server) writeCodexAgent(w http.ResponseWriter, r *http.Request, session
 }
 
 // writeAgent：?tool=<派它的 tool_use id>（或 agent=<agentId>）给一页（before= 往上翻）；再带 ids= 就是取那几个工具的全文
-func (s *Server) writeAgent(w http.ResponseWriter, r *http.Request, sessionFile, cwd string) {
-	if strings.HasSuffix(sessionFile, ".db") {
+func (s *Server) writeAgent(w http.ResponseWriter, r *http.Request, agent, sessionID, sessionFile, cwd string) {
+	switch normAgent(agent) {
+	case agentAgy:
 		s.writeAgyAgent(w, r, sessionFile, cwd) // agy 的子代理各是一个会话库
 		return
-	}
-	if codexRolloutRe.MatchString(filepath.Base(sessionFile)) {
+	case agentCodex:
 		s.writeCodexAgent(w, r, sessionFile, cwd) // codex 的子代理各是一份 rollout
+		return
+	case agentOmp:
+		s.writeOmpAgent(w, r, sessionFile, cwd)
+		return
+	case agentOpencode:
+		s.writeOpencodeAgent(w, r, sessionID, sessionFile, cwd)
 		return
 	}
 	q := r.URL.Query()
@@ -621,12 +626,12 @@ func (s *Server) writeAgent(w http.ResponseWriter, r *http.Request, sessionFile,
 	writeJSON(w, map[string]any{"agentId": id, "page": pageOf(entries, 0, before, limit)})
 }
 
-// subagentParam：要看哪个子代理（agent=）。会话记录页的查询串里本来就带着 agent=claude / agy（是哪种 CLI 的会话），
+// subagentParam：要看哪个子代理（agent=）。会话记录页的查询串里本来就带着 agent=claude / agy / omp / opencode（是哪种 CLI 的会话），
 // 那个不算：取最后一个不是 CLI 名字的
 func subagentParam(q url.Values) string {
 	vals := q["agent"]
 	for i := len(vals) - 1; i >= 0; i-- {
-		if v := vals[i]; v != "" && !slices.Contains([]string{agentClaude, agentCodex, agentGrok, agentAgy}, v) {
+		if v := vals[i]; v != "" && !validAgent(v) {
 			return v
 		}
 	}
@@ -640,10 +645,10 @@ func (s *Server) handleChatAgent(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "没有这个对话")
 		return
 	}
-	s.writeAgent(w, r, s.transcriptPath(a), a.Cwd)
+	s.writeAgent(w, r, a.Agent, a.SessionID, s.transcriptPath(a), a.Cwd)
 }
 
-// GET /api/session/agent?project=&id=&tool=&agent=（会话记录页；claude 的子代理文件、agy 的子代理会话库，agent 不写是 claude）
+// GET /api/session/agent?project=&id=&tool=&agent=（会话记录页；agent 不写是 claude）
 func (s *Server) handleSessionAgent(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	path, ok := s.projectPath(q.Get("project"))
@@ -652,11 +657,8 @@ func (s *Server) handleSessionAgent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	kind := agentClaude
-	switch normAgent(q.Get("agent")) {
-	case agentAgy:
-		kind = agentAgy
-	case agentCodex:
-		kind = agentCodex
+	if a := normAgent(q.Get("agent")); validAgent(a) {
+		kind = a
 	}
 	info, ok := s.findSession(path, kind, q.Get("id"))
 	if !ok {
@@ -667,5 +669,5 @@ func (s *Server) handleSessionAgent(w http.ResponseWriter, r *http.Request) {
 	if !isDir(cwd) || !underDir(path, cwd) {
 		cwd = path
 	}
-	s.writeAgent(w, r, info.path, cwd)
+	s.writeAgent(w, r, info.Agent, info.ID, info.path, cwd)
 }

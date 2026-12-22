@@ -28,8 +28,10 @@ func normalizeWorkflowPermissionMode(agent, mode string, headlessReviewer bool) 
 			switch agent {
 			case agentCodex:
 				return "read-only", nil
-			case agentAgy:
+			case agentAgy, agentOpencode:
 				return "plan", nil
+			case agentOmp:
+				return "always-ask", nil
 			default:
 				return "dontAsk", nil
 			}
@@ -57,27 +59,47 @@ func normalizeWorkflowPermissionMode(agent, mode string, headlessReviewer bool) 
 		}
 	case agentCodex:
 		switch mode {
-		case "auto", "acceptEdits", "accept-edits":
+		case "auto", "acceptEdits", "accept-edits", "write", "build":
 			return "approve-for-me", nil
-		case "bypassPermissions":
+		case "bypassPermissions", "yolo":
 			return "full-access", nil
 		case "plan":
 			return "read-only", nil
-		case "default":
+		case "default", "always-ask", "always-ask-cached":
 			return "ask-for-approval", nil
 		}
 	case agentClaude:
 		switch mode {
-		case "accept-edits":
+		case "accept-edits", "write":
 			return "acceptEdits", nil
 		case "read-only":
 			return "plan", nil
-		case "full-access":
+		case "full-access", "yolo":
 			return "bypassPermissions", nil
-		case "ask-for-approval":
+		case "ask-for-approval", "always-ask", "build":
 			return "default", nil
-		case "approve-for-me":
+		case "approve-for-me", "always-ask-cached":
 			return "auto", nil
+		}
+	case agentOmp:
+		switch mode {
+		case "bypassPermissions", "full-access":
+			return "yolo", nil
+		case "acceptEdits", "accept-edits", "auto", "build":
+			return "write", nil
+		case "approve-for-me":
+			return "always-ask-cached", nil
+		case "default", "ask-for-approval", "read-only", "plan", "dontAsk":
+			return "always-ask", nil
+		}
+	case agentOpencode:
+		switch mode {
+		case "bypassPermissions", "full-access", "yolo":
+			return "auto", nil
+		case "read-only", "dontAsk":
+			return "plan", nil
+		case "default", "acceptEdits", "accept-edits", "ask-for-approval", "approve-for-me", "write", "always-ask", "always-ask-cached":
+			return "build", nil
 		}
 	}
 	return "", fmt.Errorf("CLI %q 不支持权限模式 %q", agent, mode)
@@ -125,6 +147,7 @@ const (
 	wfTaskExecuting            = "executing"
 	wfTaskIntegrating          = "integrating"
 	wfTaskFinalReview          = "final_review"
+	wfTaskDeltaPlanning        = "delta_planning"
 	wfTaskAwaitingMerge        = "awaiting_merge"
 	wfTaskMerging              = "merging"
 	wfTaskCompleted            = "completed"
@@ -146,12 +169,13 @@ const (
 	wfArchDone       = "done"
 )
 
-// PM 预设 4 步
+// PM 预设步进（需求沟通 4 步 + 最终需求复审）
 const (
 	wfPMClarify = "clarify"
 	wfPMAlign   = "align"
 	wfPMSpec    = "spec"
 	wfPMConfirm = "confirm"
+	wfPMReview  = "review"
 	wfPMDone    = "done"
 )
 
@@ -279,7 +303,7 @@ func (g *GuardianConfig) normalize() error {
 		g.Role.Agent = def.Role.Agent
 	}
 	if !chatAgent(g.Role.Agent) {
-		return fmt.Errorf("守护者角色不支持 CLI %q（仅支持 claude / codex / agy）", g.Role.Agent)
+		return fmt.Errorf("守护者角色不支持 CLI %q（仅支持 claude / codex / agy / omp / opencode）", g.Role.Agent)
 	}
 	if g.Role.Model != "" && !modelRe.MatchString(g.Role.Model) {
 		return fmt.Errorf("守护者模型名 %q 不合法", g.Role.Model)
@@ -291,12 +315,17 @@ func (g *GuardianConfig) normalize() error {
 	if g.Role.Agent == agentCodex && g.Role.Effort == "max" {
 		return errors.New("Codex 守护者不支持 effort=max，请改用 high 或 xhigh")
 	}
+	if normAgent(g.Role.Agent) == agentOmp && g.Role.Effort == "max" {
+		return errors.New("OMP 守护者不支持 effort=max，请改用 high 或 xhigh")
+	}
 	// 守护者强制严格只读，绝不提升为写权限
 	switch normAgent(g.Role.Agent) {
 	case agentCodex:
 		g.Role.PermissionMode = "read-only"
-	case agentAgy:
+	case agentAgy, agentOpencode:
 		g.Role.PermissionMode = "plan"
+	case agentOmp:
+		g.Role.PermissionMode = "always-ask"
 	default:
 		g.Role.PermissionMode = "dontAsk"
 	}
@@ -357,21 +386,23 @@ func (g *GuardianConfig) normalize() error {
 
 // WorkflowPresetConfig 全局或项目级 4 角色 + 可选守护者默认配置
 type WorkflowPresetConfig struct {
-	PM                  RoleEndpoint   `json:"pm"`
-	Architect           RoleEndpoint   `json:"architect"`
-	Developer           RoleEndpoint   `json:"developer"`
-	Reviewers           []ReviewerSlot `json:"reviewers"`
+	PM                  RoleEndpoint    `json:"pm"`
+	Architect           RoleEndpoint    `json:"architect"`
+	Developer           RoleEndpoint    `json:"developer"`
+	Reviewers           []ReviewerSlot  `json:"reviewers"`
 	Guardian            *GuardianConfig `json:"guardian,omitempty"`
-	MaxConcurrentAgents int            `json:"maxConcurrentAgents"` // 活跃 CLI 进程节流上限，不限制任务规模
-	MaxFixRounds        int            `json:"maxFixRounds"`
-	MaxRollbacks        int            `json:"maxRollbacks"`
+	MaxConcurrentAgents int             `json:"maxConcurrentAgents"` // 活跃 CLI 进程节流上限，不限制任务规模
+	MaxFixRounds        int             `json:"maxFixRounds"`
+	MaxRollbacks        int             `json:"maxRollbacks"`
 	// MaxArchInterventions 超出修复轮次/测试失败预算或触发防发散止损时，由架构师兜底诊断指导并自动续修的次数上限（单元级，跨 attempt 累计）。
 	// 指针区分「未配置」（旧预设与旧任务，按默认值启用）与显式 0（关闭兜底，超限直接转人工）。
-	MaxArchInterventions *int         `json:"maxArchInterventions,omitempty"`
-	RequirePlanApproval bool           `json:"requirePlanApproval"`
-	RunBaselineTests    bool           `json:"runBaselineTests"`
-	SetupSteps          []CommandStep  `json:"setupSteps,omitempty"`
-	TestSteps           []CommandStep  `json:"testSteps,omitempty"`
+	MaxArchInterventions *int `json:"maxArchInterventions,omitempty"`
+	// MaxPMReviewRounds 全量集成测试通过后，产品经理需求复审最大自动打回补差轮次上限（0 表示关闭；nil 按默认值启用；fast 档默认跳过）。
+	MaxPMReviewRounds   *int          `json:"maxPmReviewRounds,omitempty"`
+	RequirePlanApproval bool          `json:"requirePlanApproval"`
+	RunBaselineTests    bool          `json:"runBaselineTests"`
+	SetupSteps          []CommandStep `json:"setupSteps,omitempty"`
+	TestSteps           []CommandStep `json:"testSteps,omitempty"`
 }
 
 // clone 深拷贝预设及嵌套切片，避免并发读写共享底层数组或 map 元素指针
@@ -403,6 +434,10 @@ func (c WorkflowPresetConfig) clone() WorkflowPresetConfig {
 		n := *c.MaxArchInterventions
 		out.MaxArchInterventions = &n
 	}
+	if c.MaxPMReviewRounds != nil {
+		n := *c.MaxPMReviewRounds
+		out.MaxPMReviewRounds = &n
+	}
 	return out
 }
 
@@ -418,6 +453,8 @@ func (c WorkflowPresetConfig) guardianConfig() GuardianConfig {
 const (
 	wfDefaultArchInterventions = 3
 	wfMaxArchInterventions     = 10
+	wfDefaultPMReviewRounds    = 2
+	wfMaxPMReviewRounds        = 5
 )
 
 // archInterventionLimit 返回单元可用的架构师兜底介入次数；未配置时按默认值启用，0 表示关闭。
@@ -426,6 +463,22 @@ func (c WorkflowPresetConfig) archInterventionLimit() int {
 		return wfDefaultArchInterventions
 	}
 	return min(max(*c.MaxArchInterventions, 0), wfMaxArchInterventions)
+}
+
+// pmReviewLimit 返回配置的产品需求复审最大自动补差轮次；未配置时按默认值启用，0 表示关闭。
+func (c WorkflowPresetConfig) pmReviewLimit() int {
+	if c.MaxPMReviewRounds == nil {
+		return wfDefaultPMReviewRounds
+	}
+	return min(max(*c.MaxPMReviewRounds, 0), wfMaxPMReviewRounds)
+}
+
+// pmReviewLimitForTier 返回指定研发档位下实际生效的产品需求复审轮次（fast 档默认跳过）。
+func (c WorkflowPresetConfig) pmReviewLimitForTier(tier string) int {
+	if tier == wfTierFast {
+		return 0
+	}
+	return c.pmReviewLimit()
 }
 
 func defaultWorkflowPreset() WorkflowPresetConfig {
@@ -483,13 +536,14 @@ func defaultWorkflowPreset() WorkflowPresetConfig {
 				},
 			},
 		},
-		Guardian:            func() *GuardianConfig { g := defaultGuardianConfig(); return &g }(),
-		MaxConcurrentAgents: 4,
-		MaxFixRounds:        3,
-		MaxRollbacks:        1,
+		Guardian:             func() *GuardianConfig { g := defaultGuardianConfig(); return &g }(),
+		MaxConcurrentAgents:  4,
+		MaxFixRounds:         3,
+		MaxRollbacks:         1,
 		MaxArchInterventions: func() *int { n := wfDefaultArchInterventions; return &n }(),
-		RequirePlanApproval: true,
-		RunBaselineTests:    false,
+		MaxPMReviewRounds:    func() *int { n := wfDefaultPMReviewRounds; return &n }(),
+		RequirePlanApproval:  true,
+		RunBaselineTests:     false,
 	}
 }
 
@@ -500,7 +554,7 @@ func (c *WorkflowPresetConfig) normalize() error {
 			r.Agent = fallback.Agent
 		}
 		if !chatAgent(r.Agent) {
-			return fmt.Errorf("工作流角色不支持 CLI %q（仅支持 claude / codex / agy）", r.Agent)
+			return fmt.Errorf("工作流角色不支持 CLI %q（仅支持 claude / codex / agy / omp / opencode）", r.Agent)
 		}
 		if r.Model != "" && !modelRe.MatchString(r.Model) {
 			return fmt.Errorf("模型名 %q 不合法", r.Model)
@@ -510,6 +564,9 @@ func (c *WorkflowPresetConfig) normalize() error {
 		}
 		if r.Agent == agentCodex && r.Effort == "max" {
 			return errors.New("Codex 不支持 effort=max，请改用 high 或 xhigh")
+		}
+		if normAgent(r.Agent) == agentOmp && r.Effort == "max" {
+			return errors.New("OMP 不支持 effort=max，请改用 high 或 xhigh")
 		}
 		if r.PermissionMode == "" {
 			r.PermissionMode = fallback.PermissionMode
@@ -575,6 +632,8 @@ func (c *WorkflowPresetConfig) normalize() error {
 	}
 	archLimit := c.archInterventionLimit()
 	c.MaxArchInterventions = &archLimit
+	pmRevLimit := c.pmReviewLimit()
+	c.MaxPMReviewRounds = &pmRevLimit
 	if c.Guardian == nil {
 		g := defaultGuardianConfig()
 		c.Guardian = &g
@@ -623,59 +682,72 @@ func (c WorkflowPresetConfig) enabledReviewers() []ReviewerSlot {
 
 // WorkflowTask 完整任务快照（持久化到 state.json，并直接作为 WebSocket 首帧快照下发）
 type WorkflowTask struct {
-	ID                 string               `json:"id"`
-	ShortID            string               `json:"shortId"`
-	Version            int64                `json:"version"`               // 乐观并发业务控制版本，所有写操作校验 expectedVersion
-	MetaVersion        int64                `json:"metaVersion,omitempty"` // 非门禁元信息（守护者运行态）单调递增版本，防旧 HTTP 快照覆盖新 WS 状态
-	Project            string               `json:"project"`
-	ProjectPath        string               `json:"projectPath"`
-	Title              string               `json:"title"`
-	RawPrompt          string               `json:"rawPrompt"`
-	Tier               string               `json:"tier"`   // auto | fast | standard | parallel
-	Status             string               `json:"status"` // wfTask*
-	PausedFromStatus   string               `json:"pausedFromStatus,omitempty"`
-	ManualPaused       bool                 `json:"manualPaused,omitempty"` // 用户手动暂停或归档暂停；守护者绝不自动恢复手动暂停任务
-	PauseKind          string               `json:"pauseKind,omitempty"`    // manual | hold | abnormal；空串（升级前旧任务）保守视为非异常暂停，禁止守护者自动恢复
-	BaseBranch         string               `json:"baseBranch"`
-	BaseSHA            string               `json:"baseSha"`
-	CurrentBaseSHA     string               `json:"currentBaseSha,omitempty"`     // 主线实时 HEAD（供合入门禁检查主线是否前进）
-	IntegrationBranch  string               `json:"integrationBranch,omitempty"`  // wf/<short>/main
-	IntegrationSHA     string               `json:"integrationSha,omitempty"`     // 当前集成分支头
-	IntegrationWorkDir string               `json:"integrationWorkDir,omitempty"` // 集成验收 worktree
-	PMStep             string               `json:"pmStep"`                       // clarify | align | spec | confirm | done
-	PMRunID            string               `json:"pmRunId,omitempty"`
-	PMSessionID        string               `json:"pmSessionId,omitempty"`
-	ArchitectStep      string               `json:"architectStep"` // pending | understand | design | dispatch | monitor | accept | done
-	ArchitectRunID     string               `json:"architectRunId,omitempty"`
-	ArchitectSessionID string               `json:"architectSessionId,omitempty"`
-	FinalVerdict       string               `json:"finalVerdict,omitempty"` // approve | hold
-	FinalSummary       string               `json:"finalSummary,omitempty"`
-	CleanupWarning     string               `json:"cleanupWarning,omitempty"`
-	PlanDigest         string               `json:"planDigest,omitempty"` // 计划审批幂等校验摘要
-	RoleConfig         WorkflowPresetConfig `json:"roleConfig"`
-	SpecSummary        string               `json:"specSummary,omitempty"`
-	SpecArtifactID     string               `json:"specArtifactId,omitempty"`
-	ArchArtifactID     string               `json:"archArtifactId,omitempty"`
-	PlanArtifactID     string               `json:"planArtifactId,omitempty"`
-	AcceptArtifactID   string               `json:"acceptArtifactId,omitempty"`
-	SuggestedTier      string               `json:"suggestedTier,omitempty"`
-	WaitingReason      string               `json:"waitingReason,omitempty"`
-	LastError          string               `json:"lastError,omitempty"`
+	ID                  string                   `json:"id"`
+	ShortID             string                   `json:"shortId"`
+	Version             int64                    `json:"version"`               // 乐观并发业务控制版本，所有写操作校验 expectedVersion
+	MetaVersion         int64                    `json:"metaVersion,omitempty"` // 非门禁元信息（守护者运行态）单调递增版本，防旧 HTTP 快照覆盖新 WS 状态
+	Project             string                   `json:"project"`
+	ProjectPath         string                   `json:"projectPath"`
+	Title               string                   `json:"title"`
+	RawPrompt           string                   `json:"rawPrompt"`
+	Tier                string                   `json:"tier"`   // auto | fast | standard | parallel
+	Status              string                   `json:"status"` // wfTask*
+	PausedFromStatus    string                   `json:"pausedFromStatus,omitempty"`
+	ManualPaused        bool                     `json:"manualPaused,omitempty"` // 用户手动暂停或归档暂停；守护者绝不自动恢复手动暂停任务
+	PauseKind           string                   `json:"pauseKind,omitempty"`    // manual | hold | abnormal；空串（升级前旧任务）保守视为非异常暂停，禁止守护者自动恢复
+	BaseBranch          string                   `json:"baseBranch"`
+	BaseSHA             string                   `json:"baseSha"`
+	CurrentBaseSHA      string                   `json:"currentBaseSha,omitempty"`     // 主线实时 HEAD（供合入门禁检查主线是否前进）
+	IntegrationBranch   string                   `json:"integrationBranch,omitempty"`  // wf/<short>/main
+	IntegrationSHA      string                   `json:"integrationSha,omitempty"`     // 当前集成分支头
+	IntegrationWorkDir  string                   `json:"integrationWorkDir,omitempty"` // 集成验收 worktree
+	PMStep              string                   `json:"pmStep"`                       // clarify | align | spec | confirm | done
+	PMRunID             string                   `json:"pmRunId,omitempty"`
+	PMSessionID         string                   `json:"pmSessionId,omitempty"`
+	ArchitectStep       string                   `json:"architectStep"` // pending | understand | design | dispatch | monitor | accept | done
+	ArchitectRunID      string                   `json:"architectRunId,omitempty"`
+	ArchitectSessionID  string                   `json:"architectSessionId,omitempty"`
+	FinalVerdict        string                   `json:"finalVerdict,omitempty"` // approve | hold
+	FinalSummary        string                   `json:"finalSummary,omitempty"`
+	FinalBlockers       []string                 `json:"finalBlockers,omitempty"`
+	HoldSource          string                   `json:"holdSource,omitempty"` // architect | pm_budget | both
+	PMReviewRound       int                      `json:"pmReviewRound,omitempty"`
+	PMRemediationsUsed  int                      `json:"pmRemediationsUsed,omitempty"`
+	PMReviewExtraBudget int                      `json:"pmReviewExtraBudget,omitempty"`
+	PMReviewVerdict     string                   `json:"pmReviewVerdict,omitempty"` // approve | minor_fix | major_replan | skipped | waived
+	PMReviewSummary     string                   `json:"pmReviewSummary,omitempty"`
+	PMReviewArtifactID  string                   `json:"pmReviewArtifactId,omitempty"`
+	PMReviewedSHA       string                   `json:"pmReviewedSha,omitempty"`
+	PMOpenGaps          []WorkflowPMGap          `json:"pmOpenGaps,omitempty"`
+	PMReviews                 []*WorkflowPMReviewRound `json:"pmReviews,omitempty"`
+	PendingDeltaNote          string                   `json:"pendingDeltaNote,omitempty"`
+	DeltaAttachToLastPMReview bool                     `json:"deltaAttachToLastPmReview,omitempty"`
+	CleanupWarning            string                   `json:"cleanupWarning,omitempty"`
+	PlanDigest          string                   `json:"planDigest,omitempty"` // 计划审批幂等校验摘要
+	RoleConfig          WorkflowPresetConfig     `json:"roleConfig"`
+	SpecSummary         string                   `json:"specSummary,omitempty"`
+	SpecArtifactID      string                   `json:"specArtifactId,omitempty"`
+	ArchArtifactID      string                   `json:"archArtifactId,omitempty"`
+	PlanArtifactID      string                   `json:"planArtifactId,omitempty"`
+	AcceptArtifactID    string                   `json:"acceptArtifactId,omitempty"`
+	SuggestedTier       string                   `json:"suggestedTier,omitempty"`
+	WaitingReason       string                   `json:"waitingReason,omitempty"`
+	LastError           string                   `json:"lastError,omitempty"`
 
-	Features    []*WorkflowFeature       `json:"features"`
-	Units       []*WorkflowUnit          `json:"units"`
-	Runs        []*WorkflowRun           `json:"runs"`
-	Artifacts   []*WorkflowArtifact      `json:"artifacts"`
-	Messages         map[string][]WorkflowMsg      `json:"messages"`                   // key = channel ("pm" | "architect" | unitID)
-	ChannelActivity  map[string]string             `json:"channelActivity,omitempty"`  // key = channel；仅该频道正在执行 turn 时存在
-	ChannelStartedAt map[string]int64              `json:"channelStartedAt,omitempty"` // key = channel；该频道当前活跃 turn 的开始时间(ms)
+	Features             []*WorkflowFeature            `json:"features"`
+	Units                []*WorkflowUnit               `json:"units"`
+	Runs                 []*WorkflowRun                `json:"runs"`
+	Artifacts            []*WorkflowArtifact           `json:"artifacts"`
+	Messages             map[string][]WorkflowMsg      `json:"messages"`                       // key = channel ("pm" | "architect" | unitID)
+	ChannelActivity      map[string]string             `json:"channelActivity,omitempty"`      // key = channel；仅该频道正在执行 turn 时存在
+	ChannelStartedAt     map[string]int64              `json:"channelStartedAt,omitempty"`     // key = channel；该频道当前活跃 turn 的开始时间(ms)
 	ChannelSubagents     map[string][]WorkflowSubagent `json:"channelSubagents,omitempty"`     // key = channel ("pm" | "architect")；非单元角色派生的原生子代理
 	Permissions          []*WorkflowPermissionReq      `json:"permissions,omitempty"`          // 待处理的结构化权限审批请求
 	TempAgyAllowCommands []string                      `json:"tempAgyAllowCommands,omitempty"` // 仅本次任务有效的 AGY 临时放行命令前缀
 	Guardian             *WorkflowGuardianState        `json:"guardian,omitempty"`             // 可选流程守护者运行态与审计日志
 
-	CreatedAt int64 `json:"createdAt"`
-	UpdatedAt int64 `json:"updatedAt"`
+	CreatedAt  int64 `json:"createdAt"`
+	UpdatedAt  int64 `json:"updatedAt"`
 	ArchivedAt int64 `json:"archivedAt,omitempty"`
 }
 
@@ -702,10 +774,10 @@ type WorkflowGuardianState struct {
 type WorkflowGuardianEvent struct {
 	ID              string `json:"id"`
 	At              int64  `json:"at"`
-	Trigger         string `json:"trigger"`                  // hook:unit_blocked | hook:task_paused | hook:idle_stall | hook:tool_loop | hook:restart_interrupted | timer | manual
-	Signal          string `json:"signal"`                   // 捕获到的阻塞/停滞信号摘要
-	Decision        string `json:"decision"`                 // noop_wait | nudge_channel | retry_unit | resume_task | escalate_human | error | skipped
-	Target          string `json:"target,omitempty"`         // unitID | architect | pm | task
+	Trigger         string `json:"trigger"`          // hook:unit_blocked | hook:task_paused | hook:idle_stall | hook:tool_loop | hook:restart_interrupted | timer | manual
+	Signal          string `json:"signal"`           // 捕获到的阻塞/停滞信号摘要
+	Decision        string `json:"decision"`         // noop_wait | nudge_channel | retry_unit | resume_task | escalate_human | error | skipped
+	Target          string `json:"target,omitempty"` // unitID | architect | pm | task
 	Diagnosis       string `json:"diagnosis"`
 	ActionNote      string `json:"actionNote,omitempty"`
 	RecommendedStep string `json:"recommendedStep,omitempty"`
@@ -725,53 +797,55 @@ type WorkflowFeature struct {
 
 // WorkflowUnit 独立执行/审查单元（不设数量上限；同一时刻程序员与审查员严格互斥）
 type WorkflowUnit struct {
-	ID                string              `json:"id"`
-	FeatureID         string              `json:"featureId"`
-	Seq               int                 `json:"seq"`
-	Title             string              `json:"title"`
-	Brief             string              `json:"brief"`
-	Acceptance        []string            `json:"acceptance,omitempty"`
-	HintPaths         []string            `json:"hintPaths,omitempty"` // 软提示，非硬锁
-	DependsOn         []string            `json:"dependsOn,omitempty"` // 依赖的其他 unit ID
-	SuggestedTests    []CommandStep       `json:"suggestedTests,omitempty"`
-	ApprovedTests     []CommandStep       `json:"approvedTests,omitempty"` // 经人工审批后可执行
-	DevOverride       *RoleEndpoint       `json:"devOverride,omitempty"`
-	Status            string              `json:"status"`           // wfUnit*
-	ActiveActor       string              `json:"activeActor"`      // none | developer | tester | reviewer | architect | system | human
-	Activity          string              `json:"activity,omitempty"`
-	HumanTakeover     bool                `json:"humanTakeover,omitempty"` // 人工接管解锁输入
-	TerminalChatID    string              `json:"terminalChatId,omitempty"` // 逃生舱转入 tmux 后的会话名
-	Generation        int                 `json:"generation"`
-	Attempt           int                 `json:"attempt"`
-	CurrentRound      int                 `json:"currentRound"`
-	ReviewRound       int                 `json:"reviewRound"` // 实际完成多方审查的轮次数（超时/测试失败不计入）
-	FixCount          int                 `json:"fixCount"`
-	ExtraFixBudget    int                 `json:"extraFixBudget,omitempty"` // 人工点击重试后授予的额外修复轮次预算
-	RollbackCount     int                 `json:"rollbackCount"`
-	ArchInterventions int                 `json:"archInterventions,omitempty"` // 已使用的架构师兜底介入次数（单元级，跨 attempt 累计）
-	SetupDone          bool                `json:"setupDone,omitempty"`
-	BaselineDone       bool                `json:"baselineDone,omitempty"`
-	NeedsHumanDecision bool                `json:"needsHumanDecision,omitempty"` // 预算/防震荡/架构师兜底耗尽等明确需人工裁决的止损标记，守护者严禁自动重试续发预算
-	FailedPhase        string              `json:"failedPhase,omitempty"`        // setup | coding | testing | reviewing | merging
-	PendingFeedback   string              `json:"pendingFeedback,omitempty"` // 持久化待投递给下一轮程序员的指导/重设方案/冲突提示
-	BaseSHA           string              `json:"baseSha,omitempty"`          // 本单元起点 SHA
-	CheckpointSHA     string              `json:"checkpointSha,omitempty"`    // 本 attempt 回滚基线 SHA
-	CandidateSHA      string              `json:"candidateSha,omitempty"`     // 本轮提交锁定 SHA
-	PrevReviewedSHA   string              `json:"prevReviewedSha,omitempty"`  // 上轮审查过的 SHA
-	WorktreePath      string              `json:"worktreePath,omitempty"`
-	BranchName        string              `json:"branchName,omitempty"`
-	ActiveRunID       string              `json:"activeRunId,omitempty"`
-	DevSessionID      string              `json:"devSessionId,omitempty"`
-	NativeSubagents   []WorkflowSubagent  `json:"nativeSubagents,omitempty"` // Developer 内部派生的原生子代理
-	ConflictFiles     []string            `json:"conflictFiles,omitempty"`
-	SupersededAttempt []WorkflowAttempt   `json:"supersededAttempts,omitempty"` // 无损保留的失败 attempt 现场
-	Rounds            []*WorkflowRound    `json:"rounds,omitempty"`
-	OpenIssues        []WorkflowIssue     `json:"openIssues,omitempty"`
-	LastError         string              `json:"lastError,omitempty"`
-	WaitingReason     string              `json:"waitingReason,omitempty"`
-	StartedAt         int64               `json:"startedAt,omitempty"`
-	FinishedAt        int64               `json:"finishedAt,omitempty"`
-	UpdatedAt         int64               `json:"updatedAt"`
+	ID                 string             `json:"id"`
+	FeatureID          string             `json:"featureId"`
+	Seq                int                `json:"seq"`
+	Title              string             `json:"title"`
+	Brief              string             `json:"brief"`
+	Acceptance         []string           `json:"acceptance,omitempty"`
+	HintPaths          []string           `json:"hintPaths,omitempty"` // 软提示，非硬锁
+	DependsOn          []string           `json:"dependsOn,omitempty"` // 依赖的其他 unit ID
+	SuggestedTests     []CommandStep      `json:"suggestedTests,omitempty"`
+	ApprovedTests      []CommandStep      `json:"approvedTests,omitempty"` // 经人工审批后可执行
+	DevOverride        *RoleEndpoint      `json:"devOverride,omitempty"`
+	Source             string             `json:"source,omitempty"`        // ""(初始计划) | pm_minor_fix | pm_major_replan
+	PMReviewRound      int                `json:"pmReviewRound,omitempty"` // 触发本补差单元的 PM 需求复审轮次
+	Status             string             `json:"status"`                  // wfUnit*
+	ActiveActor        string             `json:"activeActor"`             // none | developer | tester | reviewer | architect | system | human
+	Activity           string             `json:"activity,omitempty"`
+	HumanTakeover      bool               `json:"humanTakeover,omitempty"`  // 人工接管解锁输入
+	TerminalChatID     string             `json:"terminalChatId,omitempty"` // 逃生舱转入 tmux 后的会话名
+	Generation         int                `json:"generation"`
+	Attempt            int                `json:"attempt"`
+	CurrentRound       int                `json:"currentRound"`
+	ReviewRound        int                `json:"reviewRound"` // 实际完成多方审查的轮次数（超时/测试失败不计入）
+	FixCount           int                `json:"fixCount"`
+	ExtraFixBudget     int                `json:"extraFixBudget,omitempty"` // 人工点击重试后授予的额外修复轮次预算
+	RollbackCount      int                `json:"rollbackCount"`
+	ArchInterventions  int                `json:"archInterventions,omitempty"` // 已使用的架构师兜底介入次数（单元级，跨 attempt 累计）
+	SetupDone          bool               `json:"setupDone,omitempty"`
+	BaselineDone       bool               `json:"baselineDone,omitempty"`
+	NeedsHumanDecision bool               `json:"needsHumanDecision,omitempty"` // 预算/防震荡/架构师兜底耗尽等明确需人工裁决的止损标记，守护者严禁自动重试续发预算
+	FailedPhase        string             `json:"failedPhase,omitempty"`        // setup | coding | testing | reviewing | merging
+	PendingFeedback    string             `json:"pendingFeedback,omitempty"`    // 持久化待投递给下一轮程序员的指导/重设方案/冲突提示
+	BaseSHA            string             `json:"baseSha,omitempty"`            // 本单元起点 SHA
+	CheckpointSHA      string             `json:"checkpointSha,omitempty"`      // 本 attempt 回滚基线 SHA
+	CandidateSHA       string             `json:"candidateSha,omitempty"`       // 本轮提交锁定 SHA
+	PrevReviewedSHA    string             `json:"prevReviewedSha,omitempty"`    // 上轮审查过的 SHA
+	WorktreePath       string             `json:"worktreePath,omitempty"`
+	BranchName         string             `json:"branchName,omitempty"`
+	ActiveRunID        string             `json:"activeRunId,omitempty"`
+	DevSessionID       string             `json:"devSessionId,omitempty"`
+	NativeSubagents    []WorkflowSubagent `json:"nativeSubagents,omitempty"` // Developer 内部派生的原生子代理
+	ConflictFiles      []string           `json:"conflictFiles,omitempty"`
+	SupersededAttempt  []WorkflowAttempt  `json:"supersededAttempts,omitempty"` // 无损保留的失败 attempt 现场
+	Rounds             []*WorkflowRound   `json:"rounds,omitempty"`
+	OpenIssues         []WorkflowIssue    `json:"openIssues,omitempty"`
+	LastError          string             `json:"lastError,omitempty"`
+	WaitingReason      string             `json:"waitingReason,omitempty"`
+	StartedAt          int64              `json:"startedAt,omitempty"`
+	FinishedAt         int64              `json:"finishedAt,omitempty"`
+	UpdatedAt          int64              `json:"updatedAt"`
 }
 
 // WorkflowAttempt 记录被止损重设后保留下来的失败现场（绝不 reset --hard 销毁）
@@ -820,36 +894,36 @@ type WorkflowRound struct {
 
 // WorkflowReview 单个审查槽位在一轮中的独立审查记录
 type WorkflowReview struct {
-	ID             string          `json:"id"`
-	SlotID         string          `json:"slotId"`
-	SlotName       string          `json:"slotName"`
-	Agent          string          `json:"agent"`
-	Model          string          `json:"model,omitempty"`
-	Effort         string          `json:"effort,omitempty"`
-	CandidateSHA   string          `json:"candidateSha"`
-	Status         string          `json:"status"` // queued | running | done | error
-	Verdict        string          `json:"verdict,omitempty"` // approve | request_changes | rollback_and_redesign
-	ScopeNote      string          `json:"scopeNote,omitempty"`
-	RedesignPlan   string          `json:"redesignPlan,omitempty"`
-	Issues         []WorkflowIssue `json:"issues,omitempty"`
+	ID               string            `json:"id"`
+	SlotID           string            `json:"slotId"`
+	SlotName         string            `json:"slotName"`
+	Agent            string            `json:"agent"`
+	Model            string            `json:"model,omitempty"`
+	Effort           string            `json:"effort,omitempty"`
+	CandidateSHA     string            `json:"candidateSha"`
+	Status           string            `json:"status"`            // queued | running | done | error
+	Verdict          string            `json:"verdict,omitempty"` // approve | request_changes | rollback_and_redesign
+	ScopeNote        string            `json:"scopeNote,omitempty"`
+	RedesignPlan     string            `json:"redesignPlan,omitempty"`
+	Issues           []WorkflowIssue   `json:"issues,omitempty"`
 	IssueResolutions []IssueResolution `json:"issueResolutions,omitempty"`
-	LogArtifactID  string          `json:"logArtifactId,omitempty"`
-	Error          string          `json:"error,omitempty"`
-	StartedAt      int64           `json:"startedAt,omitempty"`
-	FinishedAt     int64           `json:"finishedAt,omitempty"`
+	LogArtifactID    string            `json:"logArtifactId,omitempty"`
+	Error            string            `json:"error,omitempty"`
+	StartedAt        int64             `json:"startedAt,omitempty"`
+	FinishedAt       int64             `json:"finishedAt,omitempty"`
 }
 
 // WorkflowIssue 带稳定 ID 的审查问题，用于跨轮核验 fixed/not_fixed 与防震荡判定
 type WorkflowIssue struct {
-	ID         string   `json:"id"`                 // 稳定 ID，如 ISS-001
-	Severity   string   `json:"severity"`           // P0 | P1 | P2
+	ID         string   `json:"id"`       // 稳定 ID，如 ISS-001
+	Severity   string   `json:"severity"` // P0 | P1 | P2
 	File       string   `json:"file"`
 	Line       int      `json:"line,omitempty"`
 	Title      string   `json:"title"`
 	Evidence   string   `json:"evidence"`
 	FixHint    string   `json:"fixHint,omitempty"`
-	Sources    []string `json:"sources,omitempty"`  // 提出该问题的审查员 SlotName 列表
-	Status     string   `json:"status,omitempty"`   // open | fixed | frozen_p2 | waived
+	Sources    []string `json:"sources,omitempty"` // 提出该问题的审查员 SlotName 列表
+	Status     string   `json:"status,omitempty"`  // open | fixed | frozen_p2 | waived
 	FirstRound int      `json:"firstRound,omitempty"`
 	LastRound  int      `json:"lastRound,omitempty"`
 }
@@ -858,6 +932,46 @@ type IssueResolution struct {
 	IssueID string `json:"issueId"`
 	Status  string `json:"status"` // fixed | not_fixed
 	Note    string `json:"note,omitempty"`
+}
+
+// WorkflowPMGap 产品经理需求复审发现的单个缺口或备注（带稳定 ID，用于第 2+ 轮增量核验）
+type WorkflowPMGap struct {
+	ID         string `json:"id"`       // 稳定 ID，如 GAP-001
+	Severity   string `json:"severity"` // blocking | note
+	Title      string `json:"title"`
+	SpecRef    string `json:"specRef,omitempty"` // 对应 01-spec.md 条目/章节
+	Evidence   string `json:"evidence"`          // 只读查证后的代码/文件依据
+	FixHint    string `json:"fixHint,omitempty"`
+	Status     string `json:"status,omitempty"` // open | fixed | frozen_note | waived
+	FirstRound int    `json:"firstRound,omitempty"`
+	LastRound  int    `json:"lastRound,omitempty"`
+}
+
+type PMGapResolution struct {
+	GapID  string `json:"gapId"`
+	Status string `json:"status"` // fixed | not_fixed
+	Note   string `json:"note,omitempty"`
+}
+
+// WorkflowPMReviewRound 单轮产品经理需求复审快照与处置记录
+type WorkflowPMReviewRound struct {
+	Round           int               `json:"round"`
+	IntegrationSHA  string            `json:"integrationSha"`
+	PrevReviewedSHA string            `json:"prevReviewedSha,omitempty"`
+	Verdict         string            `json:"verdict"` // approve | minor_fix | major_replan | skipped
+	Summary         string            `json:"summary"`
+	BlockingCount   int               `json:"blockingCount"`
+	NoteCount       int               `json:"noteCount"`
+	Gaps            []WorkflowPMGap   `json:"gaps,omitempty"`
+	Resolutions     []PMGapResolution `json:"resolutions,omitempty"`
+	FixBrief        string            `json:"fixBrief,omitempty"`
+	FixAcceptance   []string          `json:"fixAcceptance,omitempty"`
+	ReplanBrief     string            `json:"replanBrief,omitempty"`
+	ActionTaken     string            `json:"actionTaken,omitempty"` // approve | minor_fix_unit | major_replan | hold_budget_exhausted | hold_arch_blocked | waived_by_human
+	SpawnedUnitIDs  []string          `json:"spawnedUnitIds,omitempty"`
+	ArtifactID      string            `json:"artifactId,omitempty"`
+	CreatedAt       int64             `json:"createdAt"`
+	FinishedAt      int64             `json:"finishedAt,omitempty"`
 }
 
 // WorkflowRun 单次 CLI 执行身份（支持重启恢复与幂等防重）
@@ -899,7 +1013,7 @@ type WorkflowArtifact struct {
 // WorkflowMsg 统一流式对话消息（左侧对话与检验舱直接渲染）
 type WorkflowMsg struct {
 	ID        string `json:"id"`
-	Role      string `json:"role"`      // user | assistant | tool | system | thinking
+	Role      string `json:"role"` // user | assistant | tool | system | thinking
 	Author    string `json:"author,omitempty"`
 	Agent     string `json:"agent,omitempty"`
 	ToolName  string `json:"toolName,omitempty"`
@@ -937,42 +1051,45 @@ type WorkflowEvent struct {
 
 // WorkflowTaskSummary 列表页、L1 总览看板与无边画布使用的轻量摘要
 type WorkflowTaskSummary struct {
-	ID                 string               `json:"id"`
-	ShortID            string               `json:"shortId"`
-	Version            int64                `json:"version"`
-	MetaVersion        int64                `json:"metaVersion,omitempty"`
-	Project            string               `json:"project"`
-	Title              string               `json:"title"`
-	Tier               string               `json:"tier"`
-	Status             string               `json:"status"`
-	PMStep             string               `json:"pmStep"`
-	ArchitectStep      string               `json:"architectStep"`
-	BaseBranch         string               `json:"baseBranch"`
-	IntegrationBranch  string               `json:"integrationBranch,omitempty"`
-	WaitingReason      string               `json:"waitingReason,omitempty"`
-	WaitingCount       int                  `json:"waitingCount"`
-	ActiveUnits        int                  `json:"activeUnits"`
-	ReviewingUnits     int                  `json:"reviewingUnits"`
-	DoneUnits          int                  `json:"doneUnits"`
-	TotalUnits         int                  `json:"totalUnits"`
-	FeatureCount       int                  `json:"featureCount"`
-	PendingPermissions int                  `json:"pendingPermissions"`
-	ActiveChannel      string               `json:"activeChannel,omitempty"`
-	LiveActivity       string               `json:"liveActivity,omitempty"`
-	LiveNote           string               `json:"liveNote,omitempty"`
-	ActiveStartedAt    int64                `json:"activeStartedAt,omitempty"`
-	LastActivityAt     int64                `json:"lastActivityAt,omitempty"`
+	ID                    string               `json:"id"`
+	ShortID               string               `json:"shortId"`
+	Version               int64                `json:"version"`
+	MetaVersion           int64                `json:"metaVersion,omitempty"`
+	Project               string               `json:"project"`
+	Title                 string               `json:"title"`
+	Tier                  string               `json:"tier"`
+	Status                string               `json:"status"`
+	PMStep                string               `json:"pmStep"`
+	ArchitectStep         string               `json:"architectStep"`
+	BaseBranch            string               `json:"baseBranch"`
+	IntegrationBranch     string               `json:"integrationBranch,omitempty"`
+	WaitingReason         string               `json:"waitingReason,omitempty"`
+	WaitingCount          int                  `json:"waitingCount"`
+	ActiveUnits           int                  `json:"activeUnits"`
+	ReviewingUnits        int                  `json:"reviewingUnits"`
+	DoneUnits             int                  `json:"doneUnits"`
+	TotalUnits            int                  `json:"totalUnits"`
+	FeatureCount          int                  `json:"featureCount"`
+	PendingPermissions    int                  `json:"pendingPermissions"`
+	ActiveChannel         string               `json:"activeChannel,omitempty"`
+	LiveActivity          string               `json:"liveActivity,omitempty"`
+	LiveNote              string               `json:"liveNote,omitempty"`
+	ActiveStartedAt       int64                `json:"activeStartedAt,omitempty"`
+	LastActivityAt        int64                `json:"lastActivityAt,omitempty"`
 	ActiveToolCount       int                  `json:"activeToolCount,omitempty"`
 	ActiveSubagents       int                  `json:"activeSubagents,omitempty"`
 	GuardianEnabled       bool                 `json:"guardianEnabled,omitempty"`
 	GuardianActive        bool                 `json:"guardianActive,omitempty"`
 	GuardianInterventions int                  `json:"guardianInterventions,omitempty"`
 	GuardianLastDecision  string               `json:"guardianLastDecision,omitempty"`
+	PMReviewRound         int                  `json:"pmReviewRound,omitempty"`
+	PMReviewVerdict       string               `json:"pmReviewVerdict,omitempty"`
+	HoldSource            string               `json:"holdSource,omitempty"`
 	Features              []*WorkflowFeature   `json:"features,omitempty"`
-	Units              []WorkflowUnitDigest `json:"units,omitempty"`
-	CreatedAt          int64                `json:"createdAt"`
-	UpdatedAt          int64                `json:"updatedAt"`
-	ArchivedAt         int64                `json:"archivedAt,omitempty"`
+	Units                 []WorkflowUnitDigest `json:"units,omitempty"`
+	CreatedAt             int64                `json:"createdAt"`
+	UpdatedAt             int64                `json:"updatedAt"`
+	ArchivedAt            int64                `json:"archivedAt,omitempty"`
 }
 
 // WorkflowUnitDigest L1 全局画布近景展示用的轻量单元摘要
@@ -1021,9 +1138,9 @@ func (t *WorkflowTask) summary() WorkflowTaskSummary {
 		WaitingReason:      t.WaitingReason,
 		TotalUnits:         len(t.Units),
 		FeatureCount:       len(t.Features),
-		PendingPermissions:    len(t.Permissions),
-		GuardianEnabled:       t.RoleConfig.Guardian != nil && t.RoleConfig.Guardian.Enabled,
-		GuardianActive:        t.Guardian != nil && t.Guardian.Active,
+		PendingPermissions: len(t.Permissions),
+		GuardianEnabled:    t.RoleConfig.Guardian != nil && t.RoleConfig.Guardian.Enabled,
+		GuardianActive:     t.Guardian != nil && t.Guardian.Active,
 		GuardianInterventions: func() int {
 			if t.Guardian == nil {
 				return 0
@@ -1036,13 +1153,17 @@ func (t *WorkflowTask) summary() WorkflowTaskSummary {
 			}
 			return t.Guardian.LastDecision
 		}(),
-		Features:              t.Features,
-		CreatedAt:          t.CreatedAt,
-		UpdatedAt:          t.UpdatedAt,
-		ArchivedAt:         t.ArchivedAt,
+		PMReviewRound:   t.PMReviewRound,
+		PMReviewVerdict: t.PMReviewVerdict,
+		HoldSource:      t.HoldSource,
+		Features:        t.Features,
+		CreatedAt:       t.CreatedAt,
+		UpdatedAt:       t.UpdatedAt,
+		ArchivedAt:      t.ArchivedAt,
 	}
 	if t.ArchivedAt == 0 {
-		if t.Status == wfTaskAwaitingConfirm || t.Status == wfTaskAwaitingPlanApproval || t.Status == wfTaskAwaitingMerge {
+		if t.Status == wfTaskAwaitingConfirm || t.Status == wfTaskAwaitingPlanApproval || t.Status == wfTaskAwaitingMerge ||
+			(t.Status == wfTaskPaused && t.PauseKind == wfPauseHold) {
 			s.WaitingCount++
 		}
 		s.WaitingCount += len(t.Permissions)
@@ -1121,8 +1242,14 @@ func (t *WorkflowTask) fillSummaryLive(s *WorkflowTaskSummary) {
 	}
 	activeCh := ""
 	switch t.Status {
-	case wfTaskPlanning, wfTaskIntegrating, wfTaskFinalReview, wfTaskAwaitingPlanApproval, wfTaskAwaitingMerge:
+	case wfTaskPlanning, wfTaskDeltaPlanning, wfTaskIntegrating, wfTaskAwaitingPlanApproval, wfTaskAwaitingMerge:
 		activeCh = "architect"
+	case wfTaskFinalReview:
+		if t.ChannelActivity["pm"] != "" && t.ChannelActivity["architect"] == "" {
+			activeCh = "pm"
+		} else {
+			activeCh = "architect"
+		}
 	case wfTaskIntake, wfTaskAwaitingConfirm:
 		activeCh = "pm"
 	}
@@ -1154,7 +1281,7 @@ func (t *WorkflowTask) fillSummaryLive(s *WorkflowTaskSummary) {
 	} else if u := t.findUnit(activeCh); u != nil && strings.TrimSpace(u.Activity) != "" {
 		s.LiveActivity = strings.TrimSpace(u.Activity)
 	}
-	if s.LiveActivity != "" || t.Status == wfTaskIntake || t.Status == wfTaskPlanning || t.Status == wfTaskIntegrating || t.Status == wfTaskFinalReview {
+	if s.LiveActivity != "" || t.Status == wfTaskIntake || t.Status == wfTaskPlanning || t.Status == wfTaskDeltaPlanning || t.Status == wfTaskIntegrating || t.Status == wfTaskFinalReview {
 		s.ActiveStartedAt = t.channelActiveStartedAt(activeCh)
 	}
 	if msgs := t.Messages[activeCh]; len(msgs) > 0 {
@@ -1424,6 +1551,300 @@ type FinalAcceptanceDoc struct {
 	Verdict  string   `json:"verdict"` // approve | hold
 	Summary  string   `json:"summary"`
 	Blockers []string `json:"blockers"`
+}
+
+// PMReviewResultDoc 产品经理无头只读需求复审结构化结论
+type PMReviewResultDoc struct {
+	Verdict        string            `json:"verdict"` // approve | minor_fix | major_replan
+	Summary        string            `json:"summary"`
+	GapResolutions []PMGapResolution `json:"gap_resolutions"`
+	Gaps           []struct {
+		Severity string `json:"severity"` // blocking | note
+		Title    string `json:"title"`
+		SpecRef  string `json:"spec_ref"`
+		Evidence string `json:"evidence"`
+		FixHint  string `json:"fix_hint"`
+	} `json:"gaps"`
+	FixBrief      string   `json:"fix_brief"`
+	FixAcceptance []string `json:"fix_acceptance"`
+	ReplanBrief   string   `json:"replan_brief"`
+}
+
+// DeltaPlanDoc 架构师增量补差规划结构化输出（基于当前集成分支追加新特性与新单元）
+type DeltaPlanDoc struct {
+	Summary           string `json:"summary"`
+	ArchitectureDelta string `json:"architecture_delta"`
+	Features          []struct {
+		ID        string   `json:"id"`
+		Title     string   `json:"title"`
+		Summary   string   `json:"summary,omitempty"`
+		DependsOn []string `json:"dependsOn,omitempty"`
+	} `json:"features"`
+	Units []struct {
+		ID             string        `json:"id"`
+		FeatureID      string        `json:"featureId"`
+		Title          string        `json:"title"`
+		Brief          string        `json:"brief"`
+		Acceptance     []string      `json:"acceptance,omitempty"`
+		HintPaths      []string      `json:"hintPaths,omitempty"`
+		DependsOn      []string      `json:"dependsOn,omitempty"`
+		SuggestedTests []CommandStep `json:"suggestedTests,omitempty"`
+	} `json:"units"`
+}
+
+func validatePMReviewDoc(doc *PMReviewResultDoc, openBlockingIDs map[string]bool, round int) error {
+	if doc == nil {
+		return errors.New("PM 需求复审结果为空")
+	}
+	switch doc.Verdict {
+	case "approve", "minor_fix", "major_replan":
+	default:
+		return fmt.Errorf("非法 PM 需求复审 verdict: %q", doc.Verdict)
+	}
+	if doc.Gaps == nil {
+		return errors.New("PM 需求复审结果缺少必填字段 gaps 数组")
+	}
+	hasNewBlocking := false
+	for i, g := range doc.Gaps {
+		sev := strings.ToLower(strings.TrimSpace(g.Severity))
+		if sev != "blocking" && sev != "note" {
+			return fmt.Errorf("PM 复审 gap #%d severity 非法: %q", i+1, g.Severity)
+		}
+		if strings.TrimSpace(g.Title) == "" {
+			return fmt.Errorf("PM 复审 gap #%d 缺少 title", i+1)
+		}
+		if sev == "blocking" {
+			hasNewBlocking = true
+			if strings.TrimSpace(g.Evidence) == "" {
+				return fmt.Errorf("PM 复审阻断缺口 #%d (%s) 缺少只读查证后的 evidence 依据", i+1, g.Title)
+			}
+		}
+	}
+	fixedIDs := map[string]bool{}
+	seenResIDs := map[string]bool{}
+	hasValidNotFixed := false
+	for _, r := range doc.GapResolutions {
+		id := strings.TrimSpace(r.GapID)
+		if id == "" {
+			return errors.New("PM 复审 gap_resolutions 存在空 gapId")
+		}
+		if seenResIDs[id] {
+			return fmt.Errorf("PM 复审 gap_resolutions 中 gapId %q 重复出现（禁止对同一缺口同时给出多条结论）", id)
+		}
+		seenResIDs[id] = true
+		switch r.Status {
+		case "fixed":
+			fixedIDs[id] = true
+		case "not_fixed":
+			if openBlockingIDs[id] {
+				hasValidNotFixed = true
+			}
+		default:
+			return fmt.Errorf("PM 复审 gap_resolutions 状态非法: %q", r.Status)
+		}
+	}
+	unclosedPrior := 0
+	if round >= 2 {
+		for id := range openBlockingIDs {
+			if !fixedIDs[id] {
+				unclosedPrior++
+			}
+		}
+	}
+	if doc.Verdict == "approve" {
+		if hasNewBlocking {
+			return errors.New("PM 复审结论自相矛盾（verdict=approve 但仍列出新的 blocking 缺口）")
+		}
+		if hasValidNotFixed || unclosedPrior > 0 {
+			return fmt.Errorf("PM 复审结论自相矛盾（verdict=approve 但仍有 %d 条上轮阻断缺口未在 gap_resolutions 中确认为 fixed）", max(unclosedPrior, 1))
+		}
+		return nil
+	}
+	if !hasNewBlocking && !hasValidNotFixed && unclosedPrior == 0 {
+		return fmt.Errorf("PM 复审 verdict=%s 但未提供任何 blocking 缺口或未关闭的上轮缺口", doc.Verdict)
+	}
+	return nil
+}
+
+// validateDeltaPlanDAG 校验增量补差规划：新特性/新单元不得与已有 ID 碰撞、遵循安全 ID 规则且新单元 DAG 无环。
+func validateDeltaPlanDAG(existingFeatures []*WorkflowFeature, existingUnits []*WorkflowUnit, plan *DeltaPlanDoc, fallbackFeatID string) error {
+	if plan == nil || len(plan.Units) == 0 {
+		return errors.New("增量补差计划至少需要 1 个执行单元")
+	}
+	existingFeatSet := map[string]bool{}
+	existingFeatSlug := map[string]bool{}
+	for _, f := range existingFeatures {
+		existingFeatSet[f.ID] = true
+		existingFeatSlug[strings.ToLower(f.ID)] = true
+	}
+	existingUnitSet := map[string]bool{}
+	existingUnitSlug := map[string]bool{}
+	for _, u := range existingUnits {
+		existingUnitSet[u.ID] = true
+		existingUnitSlug[strings.ToLower(u.ID)] = true
+	}
+
+	newFeatSet := map[string]bool{}
+	newFeatSlug := map[string]bool{}
+	newFeatBySlug := map[string]string{}
+	for i := range plan.Features {
+		f := &plan.Features[i]
+		id := strings.TrimSpace(f.ID)
+		if id == "" {
+			return fmt.Errorf("增量特性 #%d 缺少 id", i+1)
+		}
+		if !wfPlanIDRe.MatchString(id) || wfReservedPlanIDs[strings.ToLower(id)] {
+			return fmt.Errorf("增量特性 id 不合法或使用了保留名: %q", id)
+		}
+		slug := strings.ToLower(id)
+		if existingFeatSlug[slug] || newFeatSlug[slug] {
+			return fmt.Errorf("增量特性 id 与已有或同批特性冲突: %s", id)
+		}
+		f.ID = id
+		f.Title = strings.TrimSpace(f.Title)
+		if f.Title == "" {
+			f.Title = id
+		}
+		newFeatSet[id] = true
+		newFeatSlug[slug] = true
+		newFeatBySlug[slug] = id
+	}
+
+	newUnitDeps := map[string][]string{}
+	newUnitSlug := map[string]bool{}
+	for i := range plan.Units {
+		u := &plan.Units[i]
+		id := strings.TrimSpace(u.ID)
+		if id == "" {
+			return fmt.Errorf("增量执行单元 #%d 缺少 id", i+1)
+		}
+		if !wfPlanIDRe.MatchString(id) || wfReservedPlanIDs[strings.ToLower(id)] {
+			return fmt.Errorf("增量执行单元 id 不合法或使用了保留名: %q", id)
+		}
+		slug := strings.ToLower(id)
+		if existingUnitSlug[slug] || newUnitSlug[slug] {
+			return fmt.Errorf("增量执行单元 id 与已有或同批单元冲突: %s", id)
+		}
+		fid := strings.TrimSpace(u.FeatureID)
+		if fid == "" {
+			if len(plan.Features) > 0 {
+				fid = plan.Features[0].ID
+			} else {
+				fid = fallbackFeatID
+			}
+		} else if canon, ok := newFeatBySlug[strings.ToLower(fid)]; ok {
+			fid = canon
+		}
+		if !newFeatSet[fid] && !existingFeatSet[fid] && fid != fallbackFeatID {
+			return fmt.Errorf("增量执行单元 %s 引用了不存在的特性 %s", id, fid)
+		}
+		u.ID = id
+		u.FeatureID = fid
+		u.Title = strings.TrimSpace(u.Title)
+		if u.Title == "" {
+			u.Title = id
+		}
+		u.Brief = strings.TrimSpace(u.Brief)
+		if u.Brief == "" {
+			return fmt.Errorf("增量执行单元 %s 缺少任务说明 brief", id)
+		}
+		cleanedDeps := make([]string, 0, len(u.DependsOn))
+		seenDep := make(map[string]bool, len(u.DependsOn))
+		for _, d := range u.DependsOn {
+			d = strings.TrimSpace(d)
+			if d != "" && !seenDep[d] {
+				seenDep[d] = true
+				cleanedDeps = append(cleanedDeps, d)
+			}
+		}
+		u.DependsOn = cleanedDeps
+		if len(u.SuggestedTests) > 0 {
+			cleanedTests := make([]CommandStep, 0, len(u.SuggestedTests))
+			for _, st := range u.SuggestedTests {
+				if len(st.Argv) == 0 {
+					continue
+				}
+				argv := make([]string, 0, len(st.Argv))
+				for _, a := range st.Argv {
+					if a = strings.TrimSpace(a); a != "" {
+						argv = append(argv, a)
+					}
+				}
+				if len(argv) == 0 {
+					continue
+				}
+				st.Argv = argv
+				st.Name = strings.TrimSpace(st.Name)
+				if st.Name == "" {
+					st.Name = argv[0]
+				}
+				cleanedTests = append(cleanedTests, st)
+			}
+			u.SuggestedTests = cleanedTests
+		}
+		newUnitDeps[id] = cleanedDeps
+		newUnitSlug[slug] = true
+	}
+	for id, deps := range newUnitDeps {
+		for _, dep := range deps {
+			if dep == id {
+				return fmt.Errorf("增量执行单元 %s 不能依赖自身", id)
+			}
+			if _, okNew := newUnitDeps[dep]; !okNew && !existingUnitSet[dep] {
+				return fmt.Errorf("增量执行单元 %s 依赖了不存在的单元 %s", id, dep)
+			}
+		}
+	}
+	// 新单元之间环检测（已有单元已完成，不参与成环）
+	color := map[string]int{}
+	var dfs func(string) error
+	dfs = func(u string) error {
+		color[u] = 1
+		for _, dep := range newUnitDeps[u] {
+			if _, isNew := newUnitDeps[dep]; !isNew {
+				continue
+			}
+			if color[dep] == 1 {
+				return fmt.Errorf("增量执行单元依赖存在循环: %s -> %s", u, dep)
+			}
+			if color[dep] == 0 {
+				if err := dfs(dep); err != nil {
+					return err
+				}
+			}
+		}
+		color[u] = 2
+		return nil
+	}
+	for id := range newUnitDeps {
+		if color[id] == 0 {
+			if err := dfs(id); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// nextUniquePlanID 生成保证满足 wfPlanIDRe 且不与已有集合（大小写无关）碰撞的短 ID。
+func nextUniquePlanID(existingSlugs map[string]bool, base string) string {
+	cand := wfSanitizeSlug(base)
+	if cand == "" || !wfPlanIDRe.MatchString(cand) || wfReservedPlanIDs[strings.ToLower(cand)] {
+		cand = "gap1"
+	}
+	if len(cand) > 26 {
+		cand = cand[:26]
+	}
+	if !existingSlugs[strings.ToLower(cand)] && !wfReservedPlanIDs[strings.ToLower(cand)] {
+		return cand
+	}
+	for i := 2; i < 1000; i++ {
+		next := fmt.Sprintf("%s-%d", cand, i)
+		if !existingSlugs[strings.ToLower(next)] && !wfReservedPlanIDs[strings.ToLower(next)] {
+			return next
+		}
+	}
+	return fmt.Sprintf("g-%s", randHexStr(4))
 }
 
 func validateReviewResultDoc(doc *ReviewResultDoc) error {

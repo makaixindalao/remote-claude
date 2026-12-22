@@ -108,6 +108,10 @@ func (f *realWfRunnerFactory) StartStream(ctx context.Context, opts StreamStartO
 		return startAgyStreamSession(ctx, f.s.agentBin(agentAgy), opts)
 	case agentCodex:
 		return startCodexAppServerSession(ctx, f.s.agentBin(agentCodex), opts)
+	case agentOmp:
+		return startOmpRpcSession(ctx, f.s, f.s.agentBin(agentOmp), opts)
+	case agentOpencode:
+		return startOpencodeStreamSession(ctx, f.s, f.s.agentBin(agentOpencode), opts)
 	default:
 		return nil, fmt.Errorf("不支持的工作流 CLI: %s", opts.Endpoint.Agent)
 	}
@@ -121,6 +125,10 @@ func (f *realWfRunnerFactory) RunHeadlessJSON(ctx context.Context, opts Headless
 		return runAgyHeadlessJSON(ctx, f.s.agentBin(agentAgy), opts)
 	case agentCodex:
 		return runCodexHeadlessJSON(ctx, f.s.agentBin(agentCodex), opts)
+	case agentOmp:
+		return runOmpHeadlessJSON(ctx, f.s, f.s.agentBin(agentOmp), opts)
+	case agentOpencode:
+		return runOpencodeHeadlessJSON(ctx, f.s, f.s.agentBin(agentOpencode), opts)
 	default:
 		return HeadlessReviewOutput{}, fmt.Errorf("不支持的审查 CLI: %s", opts.Endpoint.Agent)
 	}
@@ -129,6 +137,14 @@ func (f *realWfRunnerFactory) RunHeadlessJSON(ctx context.Context, opts Headless
 // cleanChildEnv 复用项目既有 childEnv()：彻底剔除 RCWEB_* 机密与会话标记，再补上非交互沙箱标志。
 func cleanChildEnv() []string {
 	return childEnv("IS_SANDBOX=1", "GIT_TERMINAL_PROMPT=0")
+}
+
+// cleanAgentChildEnv 在 cleanChildEnv 基础上附加目标 CLI 的原生数据目录环境变量（如 OMP_AGENT_DIR / XDG_DATA_HOME）。
+func cleanAgentChildEnv(s *Server, agent string) []string {
+	if s != nil {
+		return s.agentChildEnv(agent, "IS_SANDBOX=1", "GIT_TERMINAL_PROMPT=0")
+	}
+	return cleanChildEnv()
 }
 
 // terminateStreamProc 优雅终止并确定性回收常驻流式子进程组（绝不使用延迟 timer 避免 PID 复用误杀）。
@@ -1152,7 +1168,7 @@ type agyHeredoc struct {
 }
 
 // agyParseHeredocDelim 从 `<<` 或 `<<-` 之后的位置读取 heredoc 分隔符，返回分隔符文本、消耗后的结束索引与是否合法。
-// 合法的空串分隔符（如 `<<''`、`<<""`）返回 ("", end, true)；缺失分隔符或引号/转义未闭合返回 ("", end, false)。
+// 合法的空串分隔符（如 `<<”`、`<<""`）返回 ("", end, true)；缺失分隔符或引号/转义未闭合返回 ("", end, false)。
 func agyParseHeredocDelim(cmd string, start int) (delim string, end int, ok bool) {
 	i := start
 	for i < len(cmd) && (cmd[i] == ' ' || cmd[i] == '\t') {

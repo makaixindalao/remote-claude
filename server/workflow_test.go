@@ -54,6 +54,18 @@ func extractPromptToken(text, prefix, suffix string) string {
 }
 
 func mockApproveHeadlessJSON(opts HeadlessReviewOpts) HeadlessReviewOutput {
+	if opts.Schema == wfPMReviewSchemaJSON || strings.Contains(opts.Prompt, "产品需求复审") {
+		b, _ := json.Marshal(map[string]any{
+			"verdict":         "approve",
+			"summary":         "需求复审通过，全部冻结需求均已实现",
+			"gap_resolutions": []any{},
+			"gaps":            []any{},
+			"fix_brief":       "",
+			"fix_acceptance":  []string{},
+			"replan_brief":    "",
+		})
+		return HeadlessReviewOutput{RawLog: "pm review ok", StructuredOutput: b}
+	}
 	if strings.Contains(opts.Prompt, "终验合入") {
 		b, _ := json.Marshal(map[string]any{
 			"verdict":  "approve",
@@ -1129,7 +1141,7 @@ func TestWorkflowRound2Hardening_PermissionsActionsAndVerdicts(t *testing.T) {
 	}
 	if err := validateReviewResultDoc(&ReviewResultDoc{
 		Verdict: "request_changes",
-		Issues:  make([]struct {
+		Issues: make([]struct {
 			Severity string `json:"severity"`
 			File     string `json:"file"`
 			Line     int    `json:"line,omitempty"`
@@ -1142,7 +1154,7 @@ func TestWorkflowRound2Hardening_PermissionsActionsAndVerdicts(t *testing.T) {
 	}
 	if err := validateReviewResultDoc(&ReviewResultDoc{
 		Verdict: "rollback_and_redesign",
-		Issues:  make([]struct {
+		Issues: make([]struct {
 			Severity string `json:"severity"`
 			File     string `json:"file"`
 			Line     int    `json:"line,omitempty"`
@@ -3124,8 +3136,8 @@ func TestWorkflowPartialReviewerErrorPreservesFeedbackOnTakeoverRelease(t *testi
 			}, nil
 		},
 		onHeadless: func(ctx context.Context, opts HeadlessReviewOpts) (HeadlessReviewOutput, error) {
-			if strings.Contains(opts.Prompt, "终验合入") {
-				return HeadlessReviewOutput{StructuredOutput: json.RawMessage(`{"verdict":"approve","summary":"ok","blockers":[]}`)}, nil
+			if opts.Schema == wfPMReviewSchemaJSON || strings.Contains(opts.Prompt, "终验合入") {
+				return mockApproveHeadlessJSON(opts), nil
 			}
 			// 第 1 轮审查：AGY 异常，Codex 报出 P0（未导出 BoardPersist）
 			if agyShouldFail.Load() {

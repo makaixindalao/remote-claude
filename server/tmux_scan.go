@@ -29,23 +29,106 @@ func procAgent(pid int) (agent string, cli bool) {
 	return agentOfArgs(procComm(pid), procArgs(pid))
 }
 
+// wrapperScriptAgent：从 node / bun 运行的脚本路径精确识别 CLI（避免误把 /srv/opencode-ui/index.js、omp-tools 等项目脚本认成 CLI）
+func wrapperScriptAgent(script string) string {
+	p := filepath.ToSlash(strings.TrimSpace(script))
+	if p == "" || strings.HasPrefix(p, "-") {
+		return ""
+	}
+	base := filepath.Base(p)
+	stem := base
+	for _, ext := range []string{".js", ".mjs", ".cjs", ".ts"} {
+		if trimmed, ok := strings.CutSuffix(stem, ext); ok {
+			stem = trimmed
+			break
+		}
+	}
+	switch stem {
+	case agentClaude, agentCodex, agentGrok, agentOmp, agentOpencode:
+		return stem
+	}
+	// 仅在 node_modules 目录下按精确包名段识别（例如 .../node_modules/@oh-my-pi/pi-coding-agent/...）
+	if idx := strings.Index(p, "/node_modules/"); idx >= 0 {
+		segs := strings.Split(p[idx+len("/node_modules/"):], "/")
+		for i, seg := range segs {
+			switch seg {
+			case "@oh-my-pi", "oh-my-pi", "pi-coding-agent":
+				return agentOmp
+			case "opencode", "opencode-ai":
+				return agentOpencode
+			case "@openai":
+				if i+1 < len(segs) && segs[i+1] == "codex" {
+					return agentCodex
+				}
+			case "codex":
+				return agentCodex
+			case "@anthropic-ai":
+				if i+1 < len(segs) && (segs[i+1] == "claude-code" || segs[i+1] == "claude") {
+					return agentClaude
+				}
+			case "grok":
+				return agentGrok
+			}
+		}
+	}
+	return ""
+}
+
+// firstPositionalArg：跳过已知选项及其参数值，取出第一个位置参数（子命令）
+func firstPositionalArg(args []string, valueFlags map[string]bool) string {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			if i+1 < len(args) {
+				return args[i+1]
+			}
+			return ""
+		}
+		if strings.HasPrefix(a, "-") {
+			if strings.Contains(a, "=") {
+				continue
+			}
+			if valueFlags[a] {
+				i++
+			}
+			continue
+		}
+		return a
+	}
+	return ""
+}
+
+var ompValueFlags = map[string]bool{
+	"-m": true, "--model": true, "--thinking": true, "--approval-mode": true, "--mode": true,
+	"-r": true, "--resume": true, "--session": true, "--session-dir": true, "--tools": true,
+	"--provider": true, "--api-key": true, "--system-prompt": true, "--append-system-prompt": true,
+	"--output-schema": true, "--export": true, "--max-cost": true, "--max-turns": true,
+	"-C": true, "--cwd": true, "--dir": true, "--config": true, "-e": true, "--extension": true,
+	"--skill": true, "--models": true, "--smol": true, "--slow": true, "--plan": true,
+}
+
+var opencodeValueFlags = map[string]bool{
+	"--server": true, "-s": true, "--session": true, "-p": true, "--prompt": true,
+	"--completions": true, "--log-level": true, "-m": true, "--model": true,
+	"--agent": true, "--variant": true, "--dir": true, "--title": true,
+	"--port": true, "--hostname": true, "-f": true, "--file": true, "--format": true,
+}
+
 func agentOfArgs(comm string, args []string) (agent string, cli bool) {
 	if len(args) == 0 {
 		return "", false
 	}
 	names := []string{comm, filepath.Base(args[0])}
 	rest := args[1:]
-	// npm 装的是 node 跑脚本：按脚本所在的包认（…/@openai/codex/bin/codex.js）
+	// npm / bun 装的是 node / bun 跑脚本：按脚本基名或 node_modules 包名精确识别
 	if n := names[1]; (n == "node" || n == "bun") && len(rest) > 0 {
-		for _, a := range []string{agentClaude, agentCodex, agentGrok} {
-			if strings.Contains(rest[0], "/"+a) {
-				names = append(names, a)
-			}
+		if a := wrapperScriptAgent(rest[0]); a != "" {
+			names = append(names, a)
 		}
 		rest = rest[1:]
 	}
 	for _, n := range names {
-		if n == agentClaude || n == agentCodex || n == agentGrok || n == agentAgy {
+		if validAgent(n) {
 			agent = n
 			break
 		}
@@ -76,6 +159,40 @@ func agentOfArgs(comm string, args []string) (agent string, cli bool) {
 			if i == 0 && !strings.HasPrefix(a, "-") {
 				return "", true
 			}
+		}
+	}
+	// omp 的非交互模式（--print / -p / --mode json|rpc|acp|text / --export）与管理子命令不是 TUI 对话
+	if agent == agentOmp {
+		for i, a := range rest {
+			if a == "-p" || a == "--print" || a == "--export" || a == "--version" || a == "-v" || a == "--help" || a == "-h" {
+				return "", true
+			}
+			if v, ok := strings.CutPrefix(a, "--mode="); ok {
+				if v != "interactive" && v != "tui" {
+					return "", true
+				}
+			} else if a == "--mode" && i+1 < len(rest) {
+				if v := rest[i+1]; v != "interactive" && v != "tui" {
+					return "", true
+				}
+			}
+		}
+		switch firstPositionalArg(rest, ompValueFlags) {
+		case "update", "gc", "setup", "config", "stats", "ssh", "plugin", "ext", "skill", "mcp", "login", "logout", "auth", "help":
+			return "", true
+		}
+	}
+	// opencode 的非交互子命令（run / serve / acp / api / models / session / service / debug …）不是 TUI 对话；mini 是极简 TUI
+	if agent == agentOpencode {
+		for _, a := range rest {
+			if a == "--version" || a == "-v" || a == "--help" || a == "-h" || a == "--completions" || strings.HasPrefix(a, "--completions=") {
+				return "", true
+			}
+		}
+		switch firstPositionalArg(rest, opencodeValueFlags) {
+		case "run", "serve", "acp", "api", "debug", "auth", "mcp", "plugin", "models", "stats",
+			"session", "service", "reload", "machine", "pair", "upgrade", "update", "uninstall":
+			return "", true
 		}
 	}
 	return agent, true
@@ -212,6 +329,16 @@ func (s *Server) scanAgents(list []TmuxSession) {
 			s.codexScanned(t.Name, &p) // 出错停了的和 codex 一样排上自动续接
 			t.Doing, t.Health = p.Doing, p.Health
 			continue
+		case agentOmp:
+			p := s.probeOmp(pid, t, a, claimed)
+			s.codexScanned(t.Name, &p)
+			t.Doing, t.Health = p.Doing, p.Health
+			continue
+		case agentOpencode:
+			p := s.probeOpencode(pid, t, a, claimed)
+			s.codexScanned(t.Name, &p)
+			t.Doing, t.Health = p.Doing, p.Health
+			continue
 		}
 		if known {
 			s.status.dropScanned(t.Name) // 原来认出来的那个退出了，窗格里换了别的
@@ -293,6 +420,14 @@ func (s *Server) rescan(name string) {
 			p := s.probeAgy(a.Pid, &TmuxSession{Name: name}, a)
 			s.codexScanned(name, &p)
 		}
+		return
+	}
+	if normAgent(a.Agent) == agentOmp {
+		s.rescanOmp(name, a)
+		return
+	}
+	if normAgent(a.Agent) == agentOpencode {
+		s.rescanOpencode(name, a)
 		return
 	}
 	if c, ok := s.claudeProc(a.Pid); ok {

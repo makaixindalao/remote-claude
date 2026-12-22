@@ -455,7 +455,7 @@ func TestCodexSubagents(t *testing.T) {
 	}
 	// 通过 writeAgent 按 toolUseId 拉取子代理过程
 	rec := httptest.NewRecorder()
-	s.writeAgent(rec, httptest.NewRequest("GET", "/api/chats/cx-p/agent?tool=call_sub1", nil), parentPath, "/w/proj")
+	s.writeAgent(rec, httptest.NewRequest("GET", "/api/chats/cx-p/agent?tool=call_sub1", nil), agentCodex, "", parentPath, "/w/proj")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("writeAgent: %d %s", rec.Code, rec.Body.String())
 	}

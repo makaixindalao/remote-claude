@@ -16,24 +16,21 @@ import { useData } from '@/hooks/use-data'
 import { projectLabel } from '@/lib/api'
 import { agentLabel, agentModes, type Agent } from '@/lib/agents'
 import { modelName, optionName, sameModel } from '@/lib/models'
-import { workflowApi, defaultGuardianConfig, type CommandStep, type GuardianConfig, type GuardianMode, type ReviewerSlot, type RoleEndpoint, type WorkflowPresetConfig } from '@/lib/workflow'
-
-const WORKFLOW_AGENTS: Agent[] = ['claude', 'codex', 'agy']
-const ALL_EFFORTS = [
-  { value: '__default__', label: '跟随默认' },
-  { value: 'low', label: 'low' },
-  { value: 'medium', label: 'medium' },
-  { value: 'high', label: 'high' },
-  { value: 'xhigh', label: 'xhigh' },
-  { value: 'max', label: 'max' },
-]
-
-function effortsForAgent(agent: Agent) {
-  if (agent === 'codex') {
-    return ALL_EFFORTS.filter((e) => e.value !== 'max')
-  }
-  return ALL_EFFORTS
-}
+import {
+  WORKFLOW_AGENTS,
+  defaultGuardianConfig,
+  effortsForAgent,
+  readOnlyModeForAgent,
+  roleDefaultModeForAgent,
+  sanitizeEffortForAgent,
+  workflowApi,
+  type CommandStep,
+  type GuardianConfig,
+  type GuardianMode,
+  type ReviewerSlot,
+  type RoleEndpoint,
+  type WorkflowPresetConfig,
+} from '@/lib/workflow'
 
 export function WorkflowSettings() {
   const { projects } = useData()
@@ -271,7 +268,7 @@ export function WorkflowSettings() {
             <div className="space-y-3">
               <RoleRow
                 title="产品经理（PM）"
-                desc="负责与用户多轮对齐需求、消除歧义并建议研发档位"
+                desc="负责与用户多轮对齐需求、建议研发档位，并在集成测试后对开发内容做最终需求复审"
                 project={scope}
                 value={preset.pm}
                 onChange={(p) => updateRole('pm', p)}
@@ -324,12 +321,12 @@ export function WorkflowSettings() {
                         value={slot.role.agent}
                         onValueChange={(v) => {
                           const nextAgent = v as Agent
-                          const nextEffort = nextAgent === 'codex' && slot.role.effort === 'max' ? 'xhigh' : slot.role.effort
+                          const nextEffort = sanitizeEffortForAgent(nextAgent, slot.role.effort, 'xhigh')
                           updateReviewerRole(idx, {
                             agent: nextAgent,
                             model: '',
                             effort: nextEffort,
-                            permissionMode: nextAgent === 'codex' ? 'read-only' : nextAgent === 'claude' ? 'dontAsk' : 'plan',
+                            permissionMode: readOnlyModeForAgent(nextAgent),
                           })
                         }}
                       >
@@ -383,7 +380,7 @@ export function WorkflowSettings() {
           </Section>
 
           <Section title="并发调度与收敛护栏" desc="特性数与执行单元数无硬上限；最大并发数仅控制同时活跃的 CLI 进程数以保护服务器内存与速率限制。">
-            <div className="grid gap-4 rounded-xl border bg-card p-4 sm:grid-cols-2 lg:grid-cols-4">
+            <div className="grid gap-4 rounded-xl border bg-card p-4 sm:grid-cols-2 lg:grid-cols-5">
               <div className="space-y-1.5">
                 <Label htmlFor="wf-max-conc" className="text-xs">
                   最大同时活跃 CLI 数
@@ -442,8 +439,24 @@ export function WorkflowSettings() {
                   className="h-8 tabular-nums"
                 />
               </div>
-              <p className="text-xs text-muted-foreground sm:col-span-2 lg:col-span-4">
-                修复轮次或测试失败次数用尽、连续两轮不收敛、或重设次数用完时，先由架构师只读诊断并给出修复指导（必要时重设方案），然后自动继续修复。兜底次数按单元累计，用完才转人工；填 0 关闭。
+              <div className="space-y-1.5">
+                <Label htmlFor="wf-max-pmrev" className="text-xs">
+                  PM 需求复审补差上限
+                </Label>
+                <Input
+                  id="wf-max-pmrev"
+                  type="number"
+                  min={0}
+                  max={5}
+                  value={preset.maxPmReviewRounds ?? 2}
+                  onChange={(e) =>
+                    setPreset({ ...preset, maxPmReviewRounds: Math.min(5, Math.max(0, Number(e.target.value) || 0)) })
+                  }
+                  className="h-8 tabular-nums"
+                />
+              </div>
+              <p className="text-xs text-muted-foreground sm:col-span-2 lg:col-span-5">
+                单元超限或不收敛时先由架构师兜底诊断续修；全部单元合入集成分支后，产品经理与架构师并行只读复审——小缺失直派程序员快修、大缺失交架构师增量拆解，最多自动打回补差 N 轮（快速档默认跳过，填 0 关闭）。
               </p>
             </div>
 
@@ -505,12 +518,12 @@ export function WorkflowSettings() {
                         value={g.role.agent}
                         onValueChange={(v) => {
                           const nextAgent = v as Agent
-                          const nextEffort = nextAgent === 'codex' && g.role.effort === 'max' ? 'high' : g.role.effort
+                          const nextEffort = sanitizeEffortForAgent(nextAgent, g.role.effort, 'high')
                           updateGuardianRole({
                             agent: nextAgent,
                             model: '',
                             effort: nextEffort,
-                            permissionMode: nextAgent === 'codex' ? 'read-only' : nextAgent === 'agy' ? 'plan' : 'dontAsk',
+                            permissionMode: readOnlyModeForAgent(nextAgent),
                           })
                         }}
                       >
@@ -803,16 +816,8 @@ function RoleRow({
             value={value.agent}
             onValueChange={(v) => {
               const a = v as Agent
-              const defMode = disallowReadOnly
-                ? a === 'codex'
-                  ? 'approve-for-me'
-                  : a === 'agy'
-                    ? 'auto'
-                    : 'acceptEdits'
-                : a === 'codex'
-                  ? 'read-only'
-                  : 'plan'
-              const nextEffort = a === 'codex' && value.effort === 'max' ? 'xhigh' : value.effort
+              const defMode = roleDefaultModeForAgent(a, disallowReadOnly)
+              const nextEffort = sanitizeEffortForAgent(a, value.effort, 'xhigh')
               onChange({ agent: a, model: '', effort: nextEffort, permissionMode: defMode })
             }}
           >

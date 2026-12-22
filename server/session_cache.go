@@ -91,7 +91,10 @@ func sessionFile(info SessionInfo) string {
 }
 
 // sessionKey：stat 一下会话文件，内容变了 key 就变。stat 不了返回空串（不缓存）
-func sessionKey(info SessionInfo) string {
+func (s *Server) sessionKey(info SessionInfo) string {
+	if info.Agent == agentOpencode {
+		return s.opencodeSessionKey(info)
+	}
 	file := sessionFile(info)
 	fi, err := os.Stat(file)
 	if err != nil {
@@ -105,7 +108,7 @@ func sessionKey(info SessionInfo) string {
 
 // loadSession：会话的 Entry（最后 sessionLimit 条），优先走缓存
 func (s *Server) loadSession(info SessionInfo) (*sessionData, error) {
-	key := sessionKey(info)
+	key := s.sessionKey(info)
 	if key == "" {
 		return parseSession(info)
 	}

@@ -19,19 +19,33 @@ export function claudeName(id: string) {
   if (m) return `${cap(m[3])} ${m[2] ? `${m[1]}.${m[2]}` : m[1]}${m[4] ? ' (1M)' : ''}`
 }
 
-// modelName：全名 → 名字。claude 的按规则拼；codex / grok 的在目录里找它的 displayName，找不到就原样
+// modelName：全名 → 名字。claude 的按规则拼；codex / grok / agy / omp / opencode 在目录里找它的 displayName，找不到就原样
 export function modelName(id: string, catalog?: Catalog) {
-  return claudeName(id) ?? catalog?.models?.find((m) => m.value === id || m.resolvedModel === id)?.displayName ?? id
+  const exact = catalog?.models?.find((m) => m.value === id || m.resolvedModel === id)
+  const claude = claudeName(id)
+  if (claude) return claude
+  if (exact) return exact.displayName
+  return catalog?.models?.find((m) => (m.resolvedModel && sameModel(m.resolvedModel, id)) || sameModel(m.value, id))?.displayName ?? id
 }
 
-// 目录里一个选项显示成什么：有全名的用全名拼（default 也显示成具体的模型），没有就用它自己的 displayName
+// 目录里一个选项显示成什么：provider/model 直接用目录的 displayName；claude 别名按全名拼（default 也显示成具体的模型）
 export function optionName(m: ModelInfo) {
+  if (m.value.includes('/')) return m.displayName
   return (m.resolvedModel && claudeName(m.resolvedModel)) || m.displayName
 }
 
 const base = (id: string) => id.replace(/\[[^\]]*\]$/, '').replace(/-\d{8}$/, '').toLowerCase()
+const stripProvider = (id: string) => {
+  const i = id.indexOf('/')
+  return i >= 0 ? id.slice(i + 1) : id
+}
 
-export const sameModel = (a: string, b: string) => base(a) === base(b)
+export const sameModel = (a: string, b: string) => {
+  const ba = base(a)
+  const bb = base(b)
+  if (ba === bb) return true
+  return ba.includes('/') !== bb.includes('/') && stripProvider(ba) === stripProvider(bb)
+}
 
 // 常用的几个直接列在模型下拉里，其余收进「更多」（2026-10-19 提：「可选择模型太多了，只要 fable-5.1 / opus-5-5 / opus-5」；
 // 2026-12-17 Fable 换成 5.2）。

@@ -44,6 +44,7 @@ export function WorkflowTaskCard({
       task.status === 'planning' ||
       task.status === 'integrating' ||
       task.status === 'final_review' ||
+      task.status === 'delta_planning' ||
       merging)
   const pct = taskStageProgress(task)
 
@@ -182,6 +183,21 @@ export function WorkflowTaskCard({
             {task.totalUnits > 0 ? `${task.featureCount} 特性 · ${task.doneUnits}/${task.totalUnits} 单元` : `分支 ${task.baseBranch}`}
           </span>
           <div className="flex items-center gap-2">
+            {!archived && (task.pmReviewRound ?? 0) > 0 && (
+              <span
+                className={cn(
+                  'inline-flex items-center gap-1 font-mono text-[11px]',
+                  task.pmReviewVerdict === 'approve'
+                    ? 'text-(--rc-done)'
+                    : task.pmReviewVerdict === 'minor_fix' || task.pmReviewVerdict === 'major_replan'
+                      ? 'font-medium text-(--rc-waiting)'
+                      : 'text-muted-foreground',
+                )}
+                title={`已执行 ${task.pmReviewRound} 轮产品经理需求复审`}
+              >
+                复审·R{task.pmReviewRound}
+              </span>
+            )}
             {!archived && task.guardianEnabled && (
               <span
                 className={cn(

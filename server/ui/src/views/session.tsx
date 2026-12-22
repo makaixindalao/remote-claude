@@ -129,14 +129,14 @@ export function SessionView({ project, id, agent: agentParam }: { project: strin
         {s?.tmux && s.status && hasChat(agent) ? (
           <Button size="sm" asChild>
             <a href={href.chat(s.tmux)} aria-label="打开对话">
-              <StatusDot status={s.status} plain />
+              <StatusDot status={s.status} agent={agent} plain />
               <span className="hidden @2xl/header:inline">打开对话 · {statusLabel[s.status]}</span>
             </a>
           </Button>
         ) : s?.tmux ? (
           <Button size="sm" asChild>
             <a href={href.term(s.tmux, { mode: 'attach' })} aria-label="接回终端">
-              {s.status ? <StatusDot status={s.status} plain /> : <SquareTerminalIcon />}
+              {s.status ? <StatusDot status={s.status} agent={agent} plain /> : <SquareTerminalIcon />}
               <span className="hidden @2xl/header:inline">接回终端{s.status && ` · ${statusLabel[s.status]}`}</span>
             </a>
           </Button>
@@ -216,8 +216,8 @@ export function SessionView({ project, id, agent: agentParam }: { project: strin
                 {!data && [0, 1, 2].map((i) => <Skeleton key={i} className="h-16 rounded-lg" />)}
                 {data && !data.lead && <LoadOlder more={data.more} loading={older.loading} truncated={data.truncated} onLoad={older.trigger} />}
                 {data && (
-                  // 子代理的过程：claude（subagents/agent-*.jsonl）、agy（子会话库）、codex（子 rollout）都有
-                  <SubagentSource.Provider value={agent === 'claude' || agent === 'agy' || agent === 'codex' ? `/api/session/agent?${query}&` : undefined}>
+                  // 子代理的过程：所有支持网页对话的 CLI 都挂同一个子代理日志接口
+                  <SubagentSource.Provider value={hasChat(agent) ? `/api/session/agent?${query}&` : undefined}>
                     <PinContext.Provider value={pins}>
                       <Transcript
                         entries={data.entries}

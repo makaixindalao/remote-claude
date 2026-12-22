@@ -117,10 +117,15 @@ func agyPlan(msg string) (retryPlan, bool) {
 	return retryPlan{}, false
 }
 
-// scanPlan：扫出来的这次错（codex、agy）要不要续接
+// scanPlan：扫出来的这次错（codex、agy、omp、opencode）要不要续接
 func scanPlan(agent, kind, msg string) (retryPlan, bool) {
-	if normAgent(agent) == agentAgy {
+	switch normAgent(agent) {
+	case agentAgy:
 		return agyPlan(msg)
+	case agentOmp:
+		return ompPlan(msg)
+	case agentOpencode:
+		return opencodePlan(msg)
 	}
 	return codexPlan(kind, msg)
 }
@@ -423,7 +428,7 @@ func (h *chatHub) retrySend(name, text string, current func() bool) error {
 	if promptTextFor(agent, styled) != "" {
 		return errRetryTyping
 	}
-	if agent == agentCodex || agent == agentAgy {
+	if scannedAgent(agent) {
 		err = h.s.paste(name, text)
 	} else {
 		err = h.s.keys(name, "-l", text)

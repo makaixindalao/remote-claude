@@ -335,7 +335,7 @@ func findTools(entries []Entry, want map[string]bool) map[string]*toolDetail {
 // truncated 表示更早的太老了没留，翻到头也看不到
 func (s *Server) writeSession(w http.ResponseWriter, r *http.Request, info SessionInfo) {
 	before, limit := pageParams(r)
-	key := sessionKey(info)
+	key := s.sessionKey(info)
 	if key != "" {
 		etag := etagOf(key, info, before, limit)
 		w.Header().Set("ETag", etag)

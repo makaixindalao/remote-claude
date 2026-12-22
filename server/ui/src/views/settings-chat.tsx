@@ -7,7 +7,7 @@ import { MoreModelsItem, useModelSelect } from '@/components/model-options'
 import { SettingsSection as Section } from '@/components/settings-section'
 import { useCatalog } from '@/hooks/use-catalog'
 import { useData } from '@/hooks/use-data'
-import { agentLabel, agentModes, dangerMode, modeHint, type Agent } from '@/lib/agents'
+import { agentLabel, agentModes, dangerMode, hasChat, modeHint, type Agent } from '@/lib/agents'
 import { api, type Catalog, type ChatChoice, type ChatPrefs } from '@/lib/api'
 import { modelName, optionName, sameModel } from '@/lib/models'
 import { EFFORT_BY_MODEL, newChatSettings, saveDefaults, useChatPrefs, type Settings } from '@/lib/prefs'
@@ -15,7 +15,7 @@ import { cn } from '@/lib/utils'
 import { ArchiveUnusedSetting } from '@/views/settings-archive'
 import { Field } from '@/views/settings-rc'
 
-// 设置页的「对话」一页：新对话一开始用什么模型 / effort / 权限模式，claude、codex、agy 各一份（装了才有它那份；grok 只开终端）。
+// 设置页的「对话」一页：新对话一开始用什么模型 / effort / 权限模式，各支持网页对话的 CLI 各一份（装了才有它那份；grok 只开终端）。
 // 每一项都可以选「和上次一致」—— 跟着上次在输入框里选的走。都存在 VPS 上（见 ../../prefs.go），手机和电脑共用。
 // 下面还有两项：权限确认等多久没人处理就自动同意（见 ../../tui_dialog.go），停着的对话多久没人用就自动归档（views/settings-archive.tsx）
 
@@ -28,15 +28,16 @@ const CLAUDE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max']
 export function ChatSettings() {
   const prefs = useChatPrefs()
   const { agents } = useData()
+  const chatAgents: Agent[] = ['claude', ...agents.filter((a) => a !== 'claude' && hasChat(a))]
   return (
     <>
       <p className="text-sm text-muted-foreground">
         新对话一开始用什么。每一项都可以选「和上次一致」：跟着上次在输入框里选的走。开始以后在输入框下面照样能换。
       </p>
-      <AgentDefaults agent="claude" prefs={prefs?.claude} loaded={!!prefs} />
-      {agents.includes('codex') && <AgentDefaults agent="codex" prefs={prefs?.codex} loaded={!!prefs} />}
-      {agents.includes('agy') && <AgentDefaults agent="agy" prefs={prefs?.agy} loaded={!!prefs} />}
-      <AutoApproveSetting />
+      {chatAgents.map((a) => (
+        <AgentDefaults key={a} agent={a} prefs={prefs?.[a]} loaded={!!prefs} />
+      ))}
+      <AutoApproveSetting agents={chatAgents} />
       <ArchiveUnusedSetting />
     </>
   )
@@ -53,7 +54,7 @@ const AUTO_CHOICES: [number, string][] = [
   [900, '15 分钟'],
 ]
 
-function AutoApproveSetting() {
+function AutoApproveSetting({ agents }: { agents: Agent[] }) {
   const [cfg, setCfg] = useState<AutoApproveCfg>()
   useEffect(() => {
     api<AutoApproveCfg>('/api/chat/auto-approve')
@@ -69,10 +70,11 @@ function AutoApproveSetting() {
   }
   // 手改过 settings.json 的值不在预设里，也列出来
   const choices = cfg && !AUTO_CHOICES.some(([s]) => s === cfg.secs) ? [...AUTO_CHOICES, [cfg.secs, `${cfg.secs} 秒`] as [number, string]] : AUTO_CHOICES
+  const cliNames = agents.map((a) => agentLabel[a]).join(' / ')
   return (
     <Section
       title="超时自动同意"
-      desc="Claude / Codex / Antigravity 要用工具、等你批准时，等够这么久没人处理就替你同意（网页上的权限卡片回「允许」，终端里的确认框选 Yes），不让对话一直卡着。对话页上有倒计时，可以点「先别自动同意」；正开着终端页时不数。提问、审批计划、/model 这类选择不会自动选。"
+      desc={`${cliNames} 要用工具、等你批准时，等够这么久没人处理就替你同意（网页上的权限卡片回「允许」，终端里的确认框选 Yes），不让对话一直卡着。对话页上有倒计时，可以点「先别自动同意」；正开着终端页时不数。提问、审批计划、/model 这类选择不会自动选。`}
     >
       <div className="divide-y rounded-xl border">
         <Field label="等多久" hint="从请求出现算起">
@@ -210,17 +212,21 @@ function Option({ value, title, hint, danger }: { value: string; title: ReactNod
 const lastLabel = (v: string) => `和上次一致 · ${v}`
 
 // 模型选项的值 → 具体的模型名（default 也写成具体是哪个）；目录还没到先写原样
-// 「上次用的」是全名（claude-opus-5-5[1m]，会话里实际用上的）时直接按全名拼成 Opus 5.5 (1M)
+// 「上次用的」是全名（claude-opus-5-5[1m] 或 provider/model）时按目录 displayName / 规则拼出可读名
 function modelLabel(catalog: Catalog | undefined, value: string) {
-  const m = catalog?.models?.find((x) => x.value === value)
+  const m = catalog?.models?.find((x) => x.value === value || x.resolvedModel === value)
   if (m) return optionName(m)
-  if (value.startsWith('claude-')) return modelName(value, catalog)
-  return catalog || value !== 'default' ? value : '…'
+  if (value.startsWith('claude-') || value.includes('/')) return modelName(value, catalog)
+  return catalog || value !== 'default' ? modelName(value, catalog) : '…'
 }
 
 // 这套设置实际是哪一档 effort：选了就是选的（模型不支持就没有），没选是模型自己的那一档
 function effortOf(catalog: Catalog | undefined, s: Settings) {
-  const m = catalog?.models?.find((x) => x.value === s.model) ?? catalog?.models?.find((x) => !!x.resolvedModel && s.model.startsWith('claude-') && sameModel(x.resolvedModel, s.model))
+  const m =
+    catalog?.models?.find((x) => x.value === s.model) ??
+    catalog?.models?.find(
+      (x) => (!!x.resolvedModel && sameModel(x.resolvedModel, s.model)) || (s.model.includes('/') && sameModel(x.value, s.model)),
+    )
   if (catalog?.models && !m?.supportedEffortLevels?.length) return ''
   return effectiveEffort(catalog, s) || m?.defaultEffort || ''
 }

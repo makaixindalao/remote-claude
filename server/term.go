@@ -221,6 +221,7 @@ func (s *Server) agentCommand(agent, name, resume, newID string) string {
 	if skip && agent == agentClaude {
 		parts = append(parts, "IS_SANDBOX=1")
 	}
+	parts = append(parts, s.agentEnvArgs(agent)...)
 	parts = append(parts, shq(s.agentBin(agent)))
 	switch agent {
 	case agentCodex:
@@ -246,6 +247,22 @@ func (s *Server) agentCommand(agent, name, resume, newID string) string {
 		}
 		if resume != "" {
 			parts = append(parts, "--conversation", resume)
+		}
+	case agentOmp:
+		if skip {
+			parts = append(parts, "--yolo")
+		}
+		if resume != "" {
+			parts = append(parts, "--resume", shq(resume))
+		} else if newID != "" {
+			parts = append(parts, "--session-id", shq(newID))
+		}
+	case agentOpencode:
+		if skip {
+			parts = append(parts, "--auto")
+		}
+		if resume != "" {
+			parts = append(parts, "--session", shq(resume))
 		}
 	default:
 		if skip {
@@ -361,7 +378,26 @@ func (s *Server) handleTermWS(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if !s.tmuxHas(name) {
+	if s.tmuxHas(name) {
+		if resume != "" && mode != "attach" && mode != "shell" {
+			// 已有同名 tmux 会话且本次请求明确要 resume 指定会话：先刷新并核验该窗格当前的 CLI 与会话 ID，
+			// 防止窗格里已切到别的会话或无法确认归属时盲目 attach 进错误会话。
+			s.tmuxSessions()
+			if a, ok := s.status.get(name); ok {
+				if normAgent(a.Agent) != agent || a.SessionID != resume {
+					actualSID := a.SessionID
+					if actualSID == "" {
+						actualSID = "空"
+					}
+					writeErr(w, http.StatusConflict, fmt.Sprintf("终端 %s 当前运行的不是目标会话（当前: %s / %s），已拒绝盲接", name, normAgent(a.Agent), actualSID))
+					return
+				}
+			} else if _, ok := s.orca.term(name); !ok {
+				writeErr(w, http.StatusConflict, fmt.Sprintf("终端 %s 当前无法确认属于会话 %s，已拒绝盲接", name, resume))
+				return
+			}
+		}
+	} else {
 		if mode == "attach" {
 			writeErr(w, http.StatusNotFound, "tmux 会话不存在: "+name)
 			return
@@ -399,12 +435,28 @@ func (s *Server) handleTermWS(w http.ResponseWriter, r *http.Request) {
 		}
 		command := ""
 		if mode != "shell" {
-			if agent == agentCodex || agent == agentAgy {
-				newID = "" // codex、agy 没有 --session-id
+			if err := s.agentEnvErr(agent); err != nil {
+				writeErr(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			if agent == agentCodex || agent == agentAgy || agent == agentOpencode {
+				newID = "" // codex、agy、opencode 不用 UUID 作为 --session-id
 			}
 			command = s.agentCommand(agent, name, resume, newID)
 		}
-		if err := s.createSession(name, dir, command, cols, rows); err != nil {
+		if mode != "shell" && agent == agentOpencode {
+			// 与 startChat 共用 opencodeLaunchMu，避免直开 OpenCode 终端在就绪前读到并发写入的 model.json
+			s.opencodeLaunchMu.Lock()
+			err := s.createSession(name, dir, command, cols, rows)
+			if err == nil {
+				_ = s.waitOpencodeReady(name, 10*time.Second)
+			}
+			s.opencodeLaunchMu.Unlock()
+			if err != nil {
+				writeErr(w, http.StatusInternalServerError, "建 tmux 会话失败: "+err.Error())
+				return
+			}
+		} else if err := s.createSession(name, dir, command, cols, rows); err != nil {
 			writeErr(w, http.StatusInternalServerError, "建 tmux 会话失败: "+err.Error())
 			return
 		}

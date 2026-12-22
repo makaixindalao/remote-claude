@@ -9,6 +9,8 @@ export const agentColor: Record<Agent, string> = {
   codex: 'var(--rc-agent-codex)',
   grok: 'var(--rc-agent-grok)',
   agy: 'var(--rc-agent-agy)',
+  omp: 'var(--rc-agent-omp)',
+  opencode: 'var(--rc-agent-opencode)',
 }
 
 // 状态文字（「运行中」「等你回答」…）的颜色；空闲、后台保持中性
@@ -34,6 +36,13 @@ export const modeColor: Record<string, string> = {
   'full-access': 'var(--rc-error)',
   // agy 的（lib/agents.ts）：auto、plan、default、bypassPermissions 和上面同名的同色
   'accept-edits': 'var(--rc-mode-edits)',
+  // omp 的四档（lib/agents.ts）
+  write: 'var(--rc-mode-edits)',
+  'always-ask-cached': 'var(--rc-mode-auto)',
+  'always-ask': 'var(--muted-foreground)',
+  yolo: 'var(--rc-error)',
+  // opencode 的三档（lib/agents.ts）：plan 复用青绿，auto 在 Composer 里由 dangerMode 覆盖为 --rc-error
+  build: 'var(--muted-foreground)',
 }
 
 // 工具按类型上色：只给图标和卡片左边线，正文保持中性

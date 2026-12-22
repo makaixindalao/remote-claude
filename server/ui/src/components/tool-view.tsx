@@ -122,7 +122,7 @@ export function toolSummary(name: string, input: Input = {}, cwd?: string): stri
       return str(input.query)
     case 'Task':
     case 'Agent':
-      return str(input.description || input.subagent_type)
+      return str(input.description || input.title || input.subagent_type || input.subagentType || input.agent || input.prompt)
     case 'SendMessage':
       return [str(input.to || input.recipient), str(input.summary || input.message)].filter(Boolean).join(' · ')
     case 'TodoWrite':
@@ -190,7 +190,7 @@ export function toolGroupLabel(items: { name: string; input?: Input; summary?: s
   return parts.join('，')
 }
 
-const CANONICAL_TOOL_NAMES: Record<string, string> = {
+export const CANONICAL_TOOL_NAMES: Record<string, string> = {
   read_file: 'Read',
   write_file: 'Write',
   edit_file: 'Edit',
@@ -198,14 +198,33 @@ const CANONICAL_TOOL_NAMES: Record<string, string> = {
   commandExecution: 'Bash',
   command_execution: 'Bash',
   shell: 'Bash',
+  execute: 'Bash',
+  bash: 'Bash',
+  read: 'Read',
+  write: 'Write',
+  edit: 'Edit',
   grep: 'Grep',
   grep_search: 'Grep',
   glob: 'Glob',
+  find: 'Glob',
   find_by_name: 'Glob',
+  ls: 'LS',
   search_web: 'WebSearch',
+  websearch: 'WebSearch',
+  web_search: 'WebSearch',
+  webfetch: 'WebFetch',
+  fetch: 'WebFetch',
   invoke_subagent: 'Agent',
+  subagent: 'Agent',
+  task: 'Agent',
   send_message: 'SendMessage',
   ask_question: 'AskUserQuestion',
+  ask: 'AskUserQuestion',
+  question: 'AskUserQuestion',
+  todo_write: 'TodoWrite',
+  todowrite: 'TodoWrite',
+  apply_patch: 'Patch',
+  skill: 'Skill',
   fileChange: 'Edit',
   mcpToolCall: 'mcp__tool',
 }
@@ -237,15 +256,46 @@ export function parseWorkflowTool(rawName: string | undefined, rawText: string, 
               : parsed
       input = { ...inner }
       if (typeof input.Path === 'string' && !input.file_path) input.file_path = input.Path
+      if (typeof input.path === 'string' && !input.file_path && (canonicalName === 'Read' || canonicalName === 'Write' || canonicalName === 'Edit'))
+        input.file_path = input.path
       if (typeof input.CommandLine === 'string' && !input.command) input.command = input.CommandLine
       if (typeof input.Query === 'string' && !input.pattern) input.pattern = input.Query
       if (typeof input.Role === 'string' && !input.description) input.description = input.Role
       if (typeof input.Prompt === 'string' && !input.description) input.description = input.Prompt
+      if (canonicalName === 'Agent') {
+        const subagentType =
+          typeof input.subagent_type === 'string' && input.subagent_type
+            ? input.subagent_type
+            : typeof input.subagentType === 'string' && input.subagentType
+              ? input.subagentType
+              : typeof input.agent === 'string' && input.agent
+                ? input.agent
+                : ''
+        if (subagentType && !input.subagent_type) input.subagent_type = subagentType
+        const desc =
+          typeof input.description === 'string' && input.description
+            ? input.description
+            : typeof input.title === 'string' && input.title
+              ? input.title
+              : typeof input.prompt === 'string' && input.prompt
+                ? input.prompt
+                : ''
+        if (desc && !input.description) input.description = desc
+      }
     } catch {
       // 后端可能按 220 字符截断 JSON，解析失败时提取关键字段做摘要并保留原文
-      const match = /"(?:Path|file_path|CommandLine|command|pattern|Query|url|query|description|Role)"\s*:\s*"((?:[^"\\]|\\.)*)/.exec(trimmed)
+      const unescape = (s: string) => s.replace(/\\"/g, '"').replace(/\\\\/g, '\\').replace(/\\n/g, ' ')
+      if (canonicalName === 'Agent') {
+        const whoM = /"(?:subagent_type|subagentType|agent)"\s*:\s*"((?:[^"\\]|\\.)*)/.exec(trimmed)
+        const descM = /"(?:description|title|Role|prompt|Prompt)"\s*:\s*"((?:[^"\\]|\\.)*)/.exec(trimmed)
+        const who = whoM ? unescape(whoM[1]) : ''
+        const desc = descM ? unescape(descM[1]) : ''
+        const sum = who && desc && who !== desc ? `${who} · ${desc}` : desc || who
+        if (sum) return { displayName, canonicalName, summary: sum, detail }
+      }
+      const match = /"(?:Path|file_path|CommandLine|command|pattern|Query|url|query|description|title|Role|prompt|Prompt|subagent_type|subagentType|agent)"\s*:\s*"((?:[^"\\]|\\.)*)/.exec(trimmed)
       if (match) {
-        const val = match[1].replace(/\\"/g, '"').replace(/\\\\/g, '\\').replace(/\\n/g, ' ')
+        const val = unescape(match[1])
         return {
           displayName,
           canonicalName,
@@ -258,7 +308,17 @@ export function parseWorkflowTool(rawName: string | undefined, rawText: string, 
     input = { command: trimmed }
   }
 
-  const summary = input ? toolSummary(canonicalName, input, cwd) : trimmed
+  let summary = ''
+  if (input) {
+    if (canonicalName === 'Agent') {
+      const who = str(input.subagent_type)
+      const desc = str(input.description)
+      summary = who && desc && who !== desc ? `${who} · ${desc}` : desc || who
+    }
+    if (!summary) summary = toolSummary(canonicalName, input, cwd)
+  } else {
+    summary = trimmed
+  }
   return { displayName, canonicalName, summary: summary || trimmed, detail }
 }
 

@@ -1027,7 +1027,7 @@ func TestWorkflowGuardianSafetyRedlinesRegression(t *testing.T) {
 		if _, err := s.workflows.controlTask(task.ID, "pause"); err != nil {
 			t.Fatal(err)
 		}
-		s.workflows.failIntegration(task.ID, wfTaskIntegrating, "late cancel error")
+		s.workflows.failIntegration(task.ID, wfTaskIntegrating, 0, "late cancel error")
 		afterFail, _ := s.workflows.store.get(task.ID)
 		if !afterFail.ManualPaused || afterFail.PauseKind != wfPauseManual {
 			t.Fatalf("late failIntegration must not overwrite manual pause: manual=%v kind=%q", afterFail.ManualPaused, afterFail.PauseKind)

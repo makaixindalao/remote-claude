@@ -81,6 +81,10 @@ func restorable(name string, a agentState) bool {
 		return strings.HasPrefix(name, "cx-") && a.SessionID != "" && a.Cwd != ""
 	case agentAgy:
 		return strings.HasPrefix(name, "ag-") && a.SessionID != "" && a.Cwd != ""
+	case agentOmp:
+		return strings.HasPrefix(name, "om-") && a.SessionID != "" && a.Cwd != ""
+	case agentOpencode:
+		return strings.HasPrefix(name, "oc-") && a.SessionID != "" && a.Cwd != ""
 	}
 	return false
 }

@@ -261,7 +261,13 @@ export function WorkflowView({ id, initialUnit }: { id: string; initialUnit?: st
     ? 0
     : waitingUnits.length +
       pendingPerms.length +
-      (task && (task.status === 'awaiting_confirm' || task.status === 'awaiting_plan_approval' || task.status === 'awaiting_merge') ? 1 : 0)
+      (task &&
+      (task.status === 'awaiting_confirm' ||
+        task.status === 'awaiting_plan_approval' ||
+        task.status === 'awaiting_merge' ||
+        (task.status === 'paused' && task.pauseKind === 'hold'))
+        ? 1
+        : 0)
 
   const handleControl = async (action: 'pause' | 'resume' | 'cancel') => {
     if (!task) return
@@ -734,8 +740,12 @@ function LeftInspectorPane({
   }
 
   const archived = isTaskArchived(task)
+  const isHeadlessStageLocked =
+    (channel === 'architect' && (task.status === 'final_review' || task.status === 'delta_planning')) ||
+    (channel === 'pm' && task.status === 'final_review' && task.pmStep === 'review')
   const canSend =
     !archived &&
+    !isHeadlessStageLocked &&
     (channel === 'pm' ||
       channel === 'architect' ||
       (selectedUnit !== null && Boolean(selectedUnit.humanTakeover) && !selectedUnit.terminalChatId))
@@ -868,8 +878,13 @@ function LeftInspectorPane({
   })
 
   const pinnedUnit = selectedUnit ?? (lastUnitId ? task.units.find((u) => u.id === lastUnitId) ?? null : null)
-  const pmActive = Boolean(task.channelActivity?.pm) || task.status === 'intake'
-  const archActive = Boolean(task.channelActivity?.architect) || task.status === 'planning' || task.status === 'final_review'
+  const pmActive = Boolean(task.channelActivity?.pm) || task.status === 'intake' || (task.status === 'final_review' && task.pmStep === 'review')
+  const pmOpenBlockingCount = (task.pmOpenGaps ?? []).filter((g) => g.status === 'open' && g.severity === 'blocking').length
+  const archActive =
+    Boolean(task.channelActivity?.architect) ||
+    task.status === 'planning' ||
+    task.status === 'delta_planning' ||
+    task.status === 'final_review'
   const archMsgCount = task.messages?.architect?.length ?? 0
 
   return (
@@ -882,13 +897,24 @@ function LeftInspectorPane({
             onClick={() => onSelectChannel('pm', 'chat')}
             className={cn(
               'inline-flex shrink-0 items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition-colors',
-              channel === 'pm' ? 'bg-background text-foreground shadow-xs ring-1 ring-border' : 'text-muted-foreground hover:bg-muted/60 hover:text-foreground',
+              channel === 'pm'
+                ? 'bg-background text-foreground shadow-xs ring-1 ring-border'
+                : pmActive
+                  ? 'bg-(--rc-running)/[0.08] text-foreground hover:bg-(--rc-running)/15'
+                  : 'text-muted-foreground hover:bg-muted/60 hover:text-foreground',
             )}
           >
             <AgentBadge agent={task.roleConfig.pm.agent} />
             <span>PM</span>
             {pmActive ? (
-              <span className="size-1.5 rounded-full bg-(--rc-running) animate-pulse" title="PM 处理中" />
+              <span className="inline-flex items-center gap-1 text-[10px] font-medium text-(--rc-running)">
+                <span className="size-1.5 rounded-full bg-(--rc-running) animate-pulse" />
+                {task.pmStep === 'review' ? '复审中' : ''}
+              </span>
+            ) : pmOpenBlockingCount > 0 ? (
+              <span className="rounded-full bg-(--rc-waiting)/15 px-1.5 py-0.2 font-mono text-[10px] text-(--rc-waiting) tabular-nums" title="待补齐的需求复审缺口">
+                {pmOpenBlockingCount}
+              </span>
             ) : task.pmStep === 'done' ? (
               <CheckIcon className="size-3 text-(--rc-done)" />
             ) : null}
@@ -1265,11 +1291,15 @@ function LeftInspectorPane({
                 <span>
                   {archived
                     ? '该任务已归档，取消归档后可继续沟通或恢复执行。'
-                    : selectedUnit && selectedUnit.terminalChatId
-                      ? `当前正由 tmux 终端（${selectedUnit.terminalChatId}）接管，为避免双执行器并发写同一 worktree 已锁定网页对话；请点击右上角「打开终端」，或切回网页接管。`
-                      : selectedUnit && !selectedUnit.worktreePath
-                        ? '该单元尚未创建独立 worktree，等待调度准备完成后可人工接管。'
-                        : '当前为观察模式，点右上角「人工接管」即可向该开发代理发送指令。'}
+                    : isHeadlessStageLocked
+                      ? task.status === 'delta_planning'
+                        ? '架构师正在基于集成分支执行只读增量补差规划，完成后将自动派发新单元。'
+                        : '当前正在执行只读终验与需求复审，暂不支持对话打断；等待本轮结论或使用顶部暂停控制。'
+                      : selectedUnit && selectedUnit.terminalChatId
+                        ? `当前正由 tmux 终端（${selectedUnit.terminalChatId}）接管，为避免双执行器并发写同一 worktree 已锁定网页对话；请点击右上角「打开终端」，或切回网页接管。`
+                        : selectedUnit && !selectedUnit.worktreePath
+                          ? '该单元尚未创建独立 worktree，等待调度准备完成后可人工接管。'
+                          : '当前为观察模式，点右上角「人工接管」即可向该开发代理发送指令。'}
                 </span>
                 {archived ? (
                   <Button
@@ -1759,6 +1789,7 @@ function GateActionBar({
   // 测试命令授权严格绑定 task.id + planDigest，方案变更/重规划后立即自动失效，防止旧方案授权静默继承到新方案
   const [approvedPlanKey, setApprovedPlanKey] = useState('')
   const [cleanupMerge, setCleanupMerge] = useState(true)
+  const [acceptanceNote, setAcceptanceNote] = useState('')
   const [busy, setBusy] = useState(false)
 
   useEffect(() => {
@@ -1766,6 +1797,7 @@ function GateActionBar({
       lastTaskIdRef.current = task.id
       specDirtyRef.current = false
       setSpecText(task.specSummary || task.rawPrompt)
+      setAcceptanceNote('')
       return
     }
     if (!specDirtyRef.current) {
@@ -1953,10 +1985,167 @@ function GateActionBar({
     )
   }
 
+  if (task.status === 'paused' && task.pauseKind === 'hold') {
+    const openBlockingGaps = (task.pmOpenGaps ?? []).filter((g) => g.status === 'open' && g.severity === 'blocking')
+    const archBlockers = task.finalBlockers ?? []
+    const isPMBudgetHold = task.holdSource === 'pm_budget'
+    const isBothHold = task.holdSource === 'both'
+    const headline = isPMBudgetHold
+      ? `第 ${task.pmReviewRound ?? 1} 轮 PM 需求复审达自动补差上限 · 待人工裁决`
+      : isBothHold
+        ? '架构终验技术阻断且 PM 发现需求缺失 · 待人工裁决'
+        : '架构师终验建议暂缓合入 · 待人工裁决'
+
+    const runAcceptanceAction = async (
+      action: 'waive_and_merge' | 'continue_minor_fix' | 'continue_major_replan' | 'reverify',
+    ) => {
+      if (action === 'waive_and_merge') {
+        const ok = await confirm({
+          title: '忽略剩余需求复审缺口并放行合入？',
+          subject: openBlockingGaps.length > 0 ? `将忽略 ${openBlockingGaps.length} 项未关闭阻断缺口` : task.title,
+          description: '架构师技术集成终验已通过。确认后将把剩余 PM 缺口标记为已放行，并进入主线合入确认步骤（不会跳过合入主线确认）。',
+          action: '确认放行进入合入',
+        })
+        if (!ok) return
+      }
+      setBusy(true)
+      try {
+        const updated = await workflowApi.acceptanceAction(task.id, {
+          expectedVersion: task.version,
+          action,
+          note: acceptanceNote.trim() || undefined,
+        })
+        setAcceptanceNote('')
+        onTaskChange(updated)
+        if (action === 'waive_and_merge') {
+          toast.success('已放行进入主线合入确认')
+        } else if (action === 'continue_minor_fix') {
+          toast.success('已创建快修单元并派遣程序员修复')
+        } else if (action === 'continue_major_replan') {
+          onSelectChannel?.('architect', 'chat')
+          toast.success('已移交架构师基于集成分支增量拆解')
+        } else {
+          toast.success('已重新启动全量集成验证与复审')
+        }
+      } catch (e) {
+        handleActionError(e)
+      } finally {
+        setBusy(false)
+      }
+    }
+
+    return (
+      <div className="shrink-0 max-h-[52vh] space-y-2.5 overflow-y-auto border-t border-(--rc-waiting)/40 bg-(--rc-waiting)/[0.04] p-3 text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="inline-flex items-center gap-1.5 font-medium text-(--rc-waiting)">
+            <AlertCircleIcon className="size-3.5 shrink-0" />
+            {headline}
+          </span>
+          <div className="flex items-center gap-1.5">
+            {task.pmReviewArtifactId && (
+              <button
+                type="button"
+                onClick={() => onSelectChannel?.('pm', 'chat')}
+                className="rounded-md px-2 py-0.5 text-[11px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+              >
+                查看 PM 报告
+              </button>
+            )}
+            {task.acceptArtifactId && (
+              <button
+                type="button"
+                onClick={() => onSelectChannel?.('architect', 'chat')}
+                className="rounded-md px-2 py-0.5 text-[11px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+              >
+                查看架构报告
+              </button>
+            )}
+          </div>
+        </div>
+
+        {archBlockers.length > 0 && (
+          <ul className="space-y-1 rounded-lg border bg-background/80 p-2.5 text-foreground">
+            <li className="text-[11px] font-medium text-(--rc-waiting)">架构终验阻断项（{archBlockers.length}）</li>
+            {archBlockers.map((blk, i) => (
+              <li key={i} className="leading-relaxed text-muted-foreground">
+                · {blk}
+              </li>
+            ))}
+          </ul>
+        )}
+
+        {openBlockingGaps.length > 0 && (
+          <ul className="space-y-1.5 rounded-lg border bg-background/80 p-2.5">
+            <li className="text-[11px] font-medium text-(--rc-waiting) tabular-nums">
+              未关闭需求复审缺口（{openBlockingGaps.length}）
+            </li>
+            {openBlockingGaps.map((g) => (
+              <li key={g.id} className="space-y-0.5 text-foreground">
+                <div className="flex flex-wrap items-baseline gap-1.5">
+                  <span className="font-mono text-[11px] text-muted-foreground">{g.id}</span>
+                  <span className="font-medium">{g.title}</span>
+                  {g.specRef && <span className="text-[11px] text-muted-foreground">（{g.specRef}）</span>}
+                </div>
+                {g.evidence && <p className="line-clamp-2 text-[11px] text-muted-foreground">{g.evidence}</p>}
+              </li>
+            ))}
+          </ul>
+        )}
+
+        <Input
+          value={acceptanceNote}
+          onChange={(e) => setAcceptanceNote(e.target.value)}
+          disabled={busy}
+          placeholder="可选：补充给程序员或架构师的补差指示…"
+          className="h-8 bg-background text-xs"
+        />
+
+        <div className="flex flex-wrap items-center justify-end gap-2">
+          {isPMBudgetHold ? (
+            <>
+              <Button size="sm" variant="ghost" disabled={busy} onClick={() => void runAcceptanceAction('waive_and_merge')}>
+                忽略剩余项并放行合入
+              </Button>
+              <Button size="sm" variant="outline" disabled={busy} onClick={() => void runAcceptanceAction('continue_major_replan')}>
+                交架构师增量拆解
+              </Button>
+              <Button size="sm" variant="cta" disabled={busy} onClick={() => void runAcceptanceAction('continue_minor_fix')}>
+                {busy ? <Loader2Icon className="size-3.5 animate-spin" /> : <WrenchIcon className="size-3.5" />}
+                派程序员再修一轮
+              </Button>
+            </>
+          ) : (
+            <>
+              <Button size="sm" variant="outline" disabled={busy} onClick={() => void runAcceptanceAction('reverify')}>
+                <RefreshCwIcon className="size-3.5" />
+                重新集成验证
+              </Button>
+              <Button size="sm" variant="cta" disabled={busy} onClick={() => void runAcceptanceAction('continue_major_replan')}>
+                {busy ? <Loader2Icon className="size-3.5 animate-spin" /> : <PlayIcon className="size-3.5" />}
+                交架构师增量补差
+              </Button>
+            </>
+          )}
+        </div>
+      </div>
+    )
+  }
+
   if (task.status === 'awaiting_merge') {
     const liveBaseSha = task.currentBaseSha || task.baseSha
     const baseMoved = Boolean(task.currentBaseSha && task.currentBaseSha !== task.baseSha)
     const testsConfigured = (task.roleConfig.testSteps?.length ?? 0) > 0
+    const pmPassed = task.pmReviewVerdict === 'approve'
+    const pmWaived = task.pmReviewVerdict === 'waived'
+    const mergeHeadline = pmPassed
+      ? testsConfigured
+        ? `集成测试、架构终验与第 ${task.pmReviewRound ?? 1} 轮 PM 需求复审通过，可合入 ${task.baseBranch}`
+        : `架构终验与第 ${task.pmReviewRound ?? 1} 轮 PM 需求复审通过，可合入 ${task.baseBranch}`
+      : pmWaived
+        ? `架构终验通过（PM 复审剩余项已人工放行），可合入 ${task.baseBranch}`
+        : testsConfigured
+          ? `集成测试与架构终验通过，可合入主线 ${task.baseBranch}`
+          : `架构终验通过（未配置自动化测试），可合入主线 ${task.baseBranch}`
     const mergeMain = async () => {
       if (baseMoved) {
         const ok = await confirm({
@@ -1992,12 +2181,11 @@ function GateActionBar({
           <div className="flex items-center justify-between gap-2">
             <span className="inline-flex items-center gap-1.5 font-medium text-(--rc-done)">
               <GitMergeIcon className="size-3.5" />
-              {testsConfigured
-                ? `集成测试与架构终验通过，可合入主线 ${task.baseBranch}`
-                : `架构终验通过（未配置自动化测试），可合入主线 ${task.baseBranch}`}
+              {mergeHeadline}
             </span>
           </div>
-          {task.finalSummary && <p className="text-muted-foreground">{task.finalSummary}</p>}
+          {task.finalSummary && <p className="text-muted-foreground">架构：{task.finalSummary}</p>}
+          {task.pmReviewSummary && <p className="text-muted-foreground">产品：{task.pmReviewSummary}</p>}
           {baseMoved && (
             <p className="rounded-md bg-(--rc-waiting)/12 px-2 py-1 text-(--rc-waiting) tabular-nums">
               提示：{task.baseBranch} 已从 {task.baseSha.slice(0, 8)} 前进至 {liveBaseSha.slice(0, 8)}，合入时将确认并尝试 --no-ff 合并。
@@ -2691,6 +2879,9 @@ function RightDispatchBoard({
         </ol>
       </div>
 
+      {/* 1.5 产品经理需求复审闭环条（仅在进入终验/复审或已有复审轮次时按需呈现） */}
+      <AcceptanceLoopStrip task={task} onSelectChannel={onSelectChannel} />
+
       {/* 2. 工具栏：视图切换（泳道 / 列表 / 依赖图）+ 状态筛选 + 搜索 + 特性快跳 */}
       <div className="shrink-0 space-y-2 border-b px-4 py-2.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -2855,9 +3046,21 @@ function RightDispatchBoard({
                       channel === u.id && 'bg-primary/[0.06]',
                     )}
                   >
-                    <span className="w-12 shrink-0 font-mono font-medium text-muted-foreground">{u.id}</span>
+                    <span className="w-16 shrink-0 font-mono font-medium text-muted-foreground">{u.id}</span>
                     <div className="min-w-0 flex-1">
-                      <div className="truncate text-sm font-medium text-foreground">{u.title}</div>
+                      <div className="flex items-center gap-1.5">
+                        <span className="truncate text-sm font-medium text-foreground">{u.title}</span>
+                        {u.source === 'pm_minor_fix' && (
+                          <span className="shrink-0 rounded-full bg-(--rc-waiting)/15 px-1.5 py-0.2 text-[10px] font-medium text-(--rc-waiting) tabular-nums">
+                            快修 R{u.pmReviewRound ?? 1}
+                          </span>
+                        )}
+                        {u.source === 'pm_major_replan' && (
+                          <span className="shrink-0 rounded-full bg-primary/12 px-1.5 py-0.2 text-[10px] font-medium text-primary tabular-nums">
+                            增量 R{u.pmReviewRound ?? 1}
+                          </span>
+                        )}
+                      </div>
                       {u.activity && <div className="mt-0.5 truncate text-muted-foreground">{u.activity}</div>}
                     </div>
                     <AgentBadge agent={devAgent} />
@@ -2988,6 +3191,16 @@ function UnitCard({
             <span className="shrink-0 font-mono text-xs text-muted-foreground">{unit.id}</span>
             <span className="truncate">{unit.title}</span>
           </div>
+          {unit.source === 'pm_minor_fix' && (
+            <div className="mt-0.5 text-[11px] font-medium text-(--rc-waiting) tabular-nums">
+              第 {unit.pmReviewRound ?? 1} 轮需求复审 · 程序员快修
+            </div>
+          )}
+          {unit.source === 'pm_major_replan' && (
+            <div className="mt-0.5 text-[11px] font-medium text-primary tabular-nums">
+              第 {unit.pmReviewRound ?? 1} 轮需求复审 · 架构师增量拆解
+            </div>
+          )}
           {unit.dependsOn && unit.dependsOn.length > 0 && unit.status === 'waiting_dependencies' && (
             <div className="mt-0.5 text-[11px] text-muted-foreground">等待前置：{unit.dependsOn.join(', ')}</div>
           )}
@@ -3127,6 +3340,205 @@ function UnitStatusPill({ status }: { status: string }) {
   )
 }
 
+function AcceptanceLoopStrip({
+  task,
+  onSelectChannel,
+}: {
+  task: WorkflowTask
+  onSelectChannel: (ch: string, tab?: InspectorTab) => void
+}) {
+  const [expanded, setExpanded] = useState(false)
+  const pmRound = task.pmReviewRound ?? 0
+  const show =
+    pmRound > 0 ||
+    task.status === 'final_review' ||
+    task.status === 'delta_planning' ||
+    (task.status === 'paused' && task.pauseKind === 'hold')
+  if (!show) return null
+
+  const baseLimit = task.tier === 'fast' ? 0 : (task.roleConfig.maxPmReviewRounds ?? 2)
+  const totalBudget = baseLimit + (task.pmReviewExtraBudget ?? 0)
+  const usedRemediations = task.pmRemediationsUsed ?? 0
+  const openBlocking = (task.pmOpenGaps ?? []).filter((g) => g.status === 'open' && g.severity === 'blocking')
+  const reviews = task.pmReviews ?? []
+  const hasDetails = reviews.length > 0 || (task.pmOpenGaps?.length ?? 0) > 0 || (task.finalBlockers?.length ?? 0) > 0
+
+  const isRunning = task.status === 'final_review' || task.status === 'delta_planning'
+  const isHold = task.status === 'paused' && task.pauseKind === 'hold'
+  const isApproved = task.pmReviewVerdict === 'approve' && task.finalVerdict === 'approve'
+
+  const statusText =
+    task.status === 'final_review'
+      ? totalBudget > 0
+        ? `第 ${pmRound + 1} 轮终验复审 · 架构师（技术集成）与 PM（需求核对）并行执行中`
+        : '架构师技术集成终验中'
+      : task.status === 'delta_planning'
+        ? pmRound > 0
+          ? `第 ${pmRound} 轮大需求缺失 · 架构师正在基于集成分支增量拆解`
+          : '架构师正在基于集成分支执行增量补差拆解'
+        : isHold
+          ? task.holdSource === 'pm_budget'
+            ? `第 ${pmRound} 轮 PM 需求复审仍有 ${openBlocking.length} 项阻断缺失（自动补差已达上限）`
+            : task.holdSource === 'both'
+              ? `架构终验阻断且第 ${pmRound} 轮 PM 复审仍有 ${openBlocking.length} 项缺失`
+              : '架构师终验建议暂缓合入'
+          : task.pmReviewVerdict === 'approve'
+            ? `第 ${pmRound} 轮 PM 需求复审已通过`
+            : task.pmReviewVerdict === 'minor_fix'
+              ? `第 ${pmRound} 轮复审发现小缺失（${openBlocking.length} 项）· 已派程序员快修`
+              : task.pmReviewVerdict === 'major_replan'
+                ? `第 ${pmRound} 轮复审发现大缺失（${openBlocking.length} 项）· 已按架构师增量计划推进`
+                : task.pmReviewVerdict === 'waived'
+                  ? `第 ${pmRound} 轮 PM 需求复审剩余项已人工放行`
+                  : '终验复审已记录'
+
+  return (
+    <Collapsible open={expanded} onOpenChange={setExpanded} className="shrink-0 border-b bg-muted/15 text-xs">
+      <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2">
+        <div className="flex min-w-0 items-center gap-2">
+          {isRunning ? (
+            <Loader2Icon className="size-3.5 shrink-0 animate-spin text-(--rc-running)" />
+          ) : isHold ? (
+            <AlertCircleIcon className="size-3.5 shrink-0 text-(--rc-waiting)" />
+          ) : isApproved ? (
+            <CheckCircle2Icon className="size-3.5 shrink-0 text-(--rc-done)" />
+          ) : (
+            <RefreshCwIcon className="size-3.5 shrink-0 text-primary" />
+          )}
+          <span
+            className={cn(
+              'truncate font-medium',
+              isHold ? 'text-(--rc-waiting)' : isApproved ? 'text-(--rc-done)' : 'text-foreground',
+            )}
+          >
+            {statusText}
+          </span>
+        </div>
+
+        <div className="flex shrink-0 items-center gap-2 text-[11px] text-muted-foreground tabular-nums">
+          {totalBudget > 0 && (
+            <span>
+              自动补差 {usedRemediations}/{totalBudget}
+            </span>
+          )}
+          {task.pmReviewArtifactId && (
+            <button
+              type="button"
+              onClick={() => onSelectChannel('pm', 'chat')}
+              className="rounded-md px-1.5 py-0.5 transition-colors hover:bg-muted hover:text-foreground"
+            >
+              PM 复审
+            </button>
+          )}
+          {task.acceptArtifactId && (
+            <button
+              type="button"
+              onClick={() => onSelectChannel('architect', 'chat')}
+              className="rounded-md px-1.5 py-0.5 transition-colors hover:bg-muted hover:text-foreground"
+            >
+              架构终验
+            </button>
+          )}
+          {hasDetails && (
+            <CollapsibleTrigger asChild>
+              <button
+                type="button"
+                className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-foreground transition-colors hover:bg-muted"
+              >
+                <ChevronRightIcon className={cn('size-3 transition-transform', expanded && 'rotate-90')} />
+                <span>
+                  明细（{reviews.length} 轮{openBlocking.length > 0 ? ` · ${openBlocking.length} 待补` : ''}）
+                </span>
+              </button>
+            </CollapsibleTrigger>
+          )}
+        </div>
+      </div>
+
+      {hasDetails && (
+        <CollapsibleContent className="space-y-2.5 border-t bg-background/60 px-4 py-2.5">
+          {(task.finalBlockers?.length ?? 0) > 0 && (
+            <ul className="space-y-1 text-[11px]">
+              <li className="font-medium text-(--rc-waiting)">架构师终验技术阻断（{task.finalBlockers!.length}）</li>
+              {task.finalBlockers!.map((blk, i) => (
+                <li key={i} className="text-muted-foreground">
+                  · {blk}
+                </li>
+              ))}
+            </ul>
+          )}
+          {reviews.length > 0 && (
+            <div className="flex flex-wrap gap-1.5">
+              {reviews.map((rd) => (
+                <span
+                  key={rd.round}
+                  className={cn(
+                    'inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] tabular-nums',
+                    rd.verdict === 'approve'
+                      ? 'bg-(--rc-done)/12 text-(--rc-done)'
+                      : 'bg-(--rc-waiting)/15 text-(--rc-waiting)',
+                  )}
+                >
+                  <span className="font-mono">R{rd.round}</span>
+                  <span>
+                    {rd.verdict === 'approve'
+                      ? '通过'
+                      : rd.verdict === 'minor_fix'
+                        ? `快修(${rd.blockingCount})`
+                        : `增量(${rd.blockingCount})`}
+                  </span>
+                  {rd.spawnedUnitIds && rd.spawnedUnitIds.length > 0 && (
+                    <span className="font-mono opacity-80">→ {rd.spawnedUnitIds.join(',')}</span>
+                  )}
+                </span>
+              ))}
+            </div>
+          )}
+
+          {(task.pmOpenGaps?.length ?? 0) > 0 && (
+            <ul className="space-y-1.5">
+              {(task.pmOpenGaps ?? []).map((g) => (
+                <li key={g.id} className="flex items-start justify-between gap-2 text-[11px]">
+                  <div className="min-w-0">
+                    <span className="mr-1.5 font-mono text-muted-foreground">{g.id}</span>
+                    <span className={cn('font-medium', g.status === 'fixed' || g.status === 'waived' ? 'text-muted-foreground line-through' : 'text-foreground')}>
+                      {g.title}
+                    </span>
+                    {g.specRef && <span className="ml-1 text-muted-foreground">({g.specRef})</span>}
+                    {g.evidence && g.status === 'open' && (
+                      <p className="mt-0.5 line-clamp-2 text-muted-foreground">{g.evidence}</p>
+                    )}
+                  </div>
+                  <span
+                    className={cn(
+                      'shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-medium',
+                      g.status === 'fixed'
+                        ? 'bg-(--rc-done)/12 text-(--rc-done)'
+                        : g.status === 'waived'
+                          ? 'bg-muted text-muted-foreground'
+                          : g.severity === 'blocking'
+                            ? 'bg-(--rc-waiting)/15 text-(--rc-waiting)'
+                            : 'bg-muted text-muted-foreground',
+                    )}
+                  >
+                    {g.status === 'fixed'
+                      ? '已修复'
+                      : g.status === 'waived'
+                        ? '已放行'
+                        : g.severity === 'blocking'
+                          ? '阻断'
+                          : '建议'}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          )}
+        </CollapsibleContent>
+      )}
+    </Collapsible>
+  )
+}
+
 function MobileWaitingList({
   task,
   waitingUnits,
@@ -3142,7 +3554,11 @@ function MobileWaitingList({
   onTaskChange: (t: WorkflowTask) => void
   onRefresh: () => Promise<void>
 }) {
-  const hasGate = task.status === 'awaiting_confirm' || task.status === 'awaiting_plan_approval' || task.status === 'awaiting_merge'
+  const hasGate =
+    task.status === 'awaiting_confirm' ||
+    task.status === 'awaiting_plan_approval' ||
+    task.status === 'awaiting_merge' ||
+    (task.status === 'paused' && task.pauseKind === 'hold')
   if (!hasGate && waitingUnits.length === 0 && pendingPerms.length === 0) {
     return (
       <div className="flex flex-col items-center justify-center gap-2 py-16 text-center text-xs text-muted-foreground">
@@ -3217,6 +3633,7 @@ function StageProgressPanel({
   const activeCh: 'pm' | 'architect' =
     task.channelActivity?.architect ||
     task.status === 'planning' ||
+    task.status === 'delta_planning' ||
     task.status === 'awaiting_plan_approval' ||
     task.status === 'integrating' ||
     task.status === 'final_review' ||

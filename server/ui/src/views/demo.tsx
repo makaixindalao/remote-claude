@@ -7,7 +7,9 @@ import { PageHeader } from '@/components/page-header'
 import { DrawnSpark as Spark, Spark as ClaudeMark } from '@/components/spark'
 import { ClaudeSpinner, StatusDot, statusLabel, useBeat } from '@/components/state-dot'
 import { toolIcon } from '@/components/tool-view'
+import { AGENTS, agentLabel, type Agent } from '@/lib/agents'
 import type { AgentStatus } from '@/lib/api'
+import { agentColor, toolColor } from '@/lib/palette'
 import { DEFAULT_TUNING, type SparkTuning } from '@/lib/spark-frames'
 import { cn } from '@/lib/utils'
 import './demo.css'
@@ -294,26 +296,14 @@ function Stall({ tuning, reduced }: { tuning: SparkTuning; reduced?: boolean }) 
 
 // ---- 界面对比 ----
 
-type Agent = 'claude' | 'codex' | 'grok'
-const agentColor: Record<Agent, string> = { claude: 'var(--rc-spark)', codex: 'var(--rc-agent-codex)', grok: 'var(--rc-agent-grok)' }
 const statusColor: Partial<Record<AgentStatus, string>> = { running: 'var(--rc-running)', waiting: 'var(--rc-waiting)', done: 'var(--rc-done)', error: 'var(--rc-error)' }
-
-// 工具按类型上色：只给图标和卡片左边线，正文保持中性
-function toolColor(name: string) {
-  if (/^(Bash|BashOutput|KillShell)$/.test(name)) return 'var(--rc-tool-bash)'
-  if (/^(Edit|MultiEdit|Write|NotebookEdit)$/.test(name)) return 'var(--rc-tool-edit)'
-  if (/^(Read|Grep|Glob)$/.test(name)) return 'var(--rc-tool-read)'
-  if (/^Web(Fetch|Search)$/.test(name)) return 'var(--rc-tool-web)'
-  if (/^(Task|Agent)$/.test(name)) return 'var(--rc-tool-agent)'
-  if (name === 'Skill' || name.startsWith('mcp__')) return 'var(--rc-tool-mcp)'
-  return 'var(--muted-foreground)'
-}
 
 const SESSIONS: { title: string; status: AgentStatus; project: string; agent: Agent; active?: boolean }[] = [
   { title: '重构 diff 视图', status: 'running', project: 'tool/remote-claude', agent: 'claude', active: true },
   { title: '修复登录超时', status: 'running', project: 'demo-apis', agent: 'codex' },
-  { title: '加 ntfy 推送', status: 'waiting', project: 'dev-tools', agent: 'claude' },
-  { title: '跑一遍全量测试', status: 'background', project: 'demo-apis', agent: 'claude' },
+  { title: '排查异步流卡顿', status: 'running', project: 'tool/remote-claude', agent: 'omp' },
+  { title: '补全 OpenCode 权限卡片', status: 'waiting', project: 'dev-tools', agent: 'opencode' },
+  { title: '跑一遍全量测试', status: 'background', project: 'demo-apis', agent: 'agy' },
   { title: '升级依赖', status: 'done', project: 'tool/remote-claude', agent: 'claude' },
   { title: '清理旧分支', status: 'error', project: 'rk3568_linux_sdk', agent: 'grok' },
 ]
@@ -436,7 +426,7 @@ function Mock({ fresh, small, shine, tuning, reduced }: { fresh: boolean; small:
 function AgentChip({ agent }: { agent: Agent }) {
   return (
     <span className="rc-chip shrink-0 px-1! py-0! text-3xs leading-4 font-medium" style={{ '--c': agentColor[agent] } as CSSProperties}>
-      {agent === 'codex' ? 'Codex' : 'Grok'}
+      {agentLabel[agent]}
     </span>
   )
 }
@@ -472,12 +462,19 @@ function Palette({ tuning, reduced }: { tuning: SparkTuning; reduced?: boolean }
         {chip('var(--rc-mode-auto)', 'auto', shield)}
         {chip('var(--rc-error)', 'full-access', danger)}
       </Row>
+      <Row title="OMP / OpenCode 权限模式">
+        {chip('var(--rc-mode-edits)', 'write', shield)}
+        {chip('var(--rc-mode-auto)', 'always-ask-cached', shield)}
+        {chip('var(--muted-foreground)', 'always-ask / build', shield)}
+        {chip('var(--rc-mode-plan)', 'plan', shield)}
+        {chip('var(--rc-error)', 'yolo / auto (OpenCode)', danger)}
+      </Row>
       <Row title="Agent（运行中的星也跟着 agent 变色）">
-        {(['claude', 'codex', 'grok'] as const).map((a) => (
+        {AGENTS.map((a) => (
           <Fragment key={a}>
             {chip(
               a === 'claude' ? 'var(--rc-running)' : agentColor[a],
-              a === 'claude' ? 'Claude' : a === 'codex' ? 'Codex' : 'Grok',
+              agentLabel[a],
               <Spark state="write" tuning={tuning} reduced={reduced} className="text-[13px]" style={{ color: agentColor[a] }} />,
             )}
           </Fragment>

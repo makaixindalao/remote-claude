@@ -29,10 +29,13 @@ import { cn } from '@/lib/utils'
 import {
   GUARDIAN_DECISION_LABEL,
   GUARDIAN_TRIGGER_LABEL,
+  WORKFLOW_AGENTS,
   defaultGuardianConfig,
   formatElapsedCompact,
   guardianSummaryText,
   isTaskArchived,
+  readOnlyModeForAgent,
+  sanitizeEffortForAgent,
   workflowApi,
   type GuardianConfig,
   type GuardianMode,
@@ -381,8 +384,8 @@ export function WorkflowGuardianPanel({
                       role: {
                         agent: a,
                         model: '',
-                        effort: a === 'codex' && cur.role.effort === 'max' ? 'high' : cur.role.effort || 'medium',
-                        permissionMode: a === 'codex' ? 'read-only' : a === 'agy' ? 'plan' : 'dontAsk',
+                        effort: sanitizeEffortForAgent(a, cur.role.effort, 'high') || 'medium',
+                        permissionMode: readOnlyModeForAgent(a),
                       },
                     }))
                   }}
@@ -391,7 +394,7 @@ export function WorkflowGuardianPanel({
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
-                    {(['claude', 'codex', 'agy'] as Agent[]).map((a) => (
+                    {WORKFLOW_AGENTS.map((a) => (
                       <SelectItem key={a} value={a}>
                         {agentLabel[a]}
                       </SelectItem>

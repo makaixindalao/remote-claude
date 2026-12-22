@@ -5,6 +5,7 @@ import {
   CpuIcon,
   GaugeIcon,
   Loader2Icon,
+  LockIcon,
   PaperclipIcon,
   ShieldIcon,
   SlidersHorizontalIcon,
@@ -55,6 +56,57 @@ export type LiveModel = { resolved?: string; actual?: string }
 
 // 权限模式的名字不翻译，但 claude / grok 的 default 读着像「默认」，后面补一句它具体是什么
 export const modeText = (agent: Agent, mode: string) => (mode === 'default' && modeHint[agent].default ? `default · ${modeHint[agent].default}` : mode)
+
+export type LiveModePolicy = {
+  /** 当前活对话的权限模式是否已锁定（无法切换到任何其它档位） */
+  locked: boolean
+  /** 为什么锁定或受限（在触发器提示和下拉/底部面板说明中展示） */
+  lockReason?: string
+  /** 当前活对话中禁选的档位 */
+  disabledModes: Set<string>
+}
+
+// 活对话中不可在线切换的权限档位约束（新对话 StartComposer 不受此限）：
+// - agy：bypassPermissions（--dangerously-skip-permissions）仅启动时生效，活对话不能切入也不能切出
+// - opencode：auto（--auto）仅启动时生效，活对话在 auto 下不能切回 build / plan，在 build / plan 下不能切入 auto
+// - omp：审批模式在开对话时确定，活对话不能中途切换
+export function liveModePolicy(agent: Agent, currentMode: string, isLive: boolean): LiveModePolicy {
+  if (!isLive) return { locked: false, disabledModes: new Set() }
+  if (agent === 'omp') {
+    return {
+      locked: true,
+      lockReason: 'OMP 的审批模式仅在开对话时生效，当前对话无法中途切换；如需更改请新开对话',
+      disabledModes: new Set(agentModes.omp.filter((m) => m !== currentMode)),
+    }
+  }
+  if (agent === 'opencode') {
+    if (currentMode === 'auto') {
+      return {
+        locked: true,
+        lockReason: 'OpenCode 的 auto（--auto）仅在开对话时生效，无法切回 build / plan；如需更改请新开对话',
+        disabledModes: new Set(agentModes.opencode.filter((m) => m !== 'auto')),
+      }
+    }
+    return {
+      locked: false,
+      disabledModes: new Set(['auto']),
+    }
+  }
+  if (agent === 'agy') {
+    if (currentMode === 'bypassPermissions') {
+      return {
+        locked: true,
+        lockReason: 'Antigravity 的 bypassPermissions 仅在开对话时生效，无法切出；如需更改请新开对话',
+        disabledModes: new Set(agentModes.agy.filter((m) => m !== 'bypassPermissions')),
+      }
+    }
+    return {
+      locked: false,
+      disabledModes: new Set(['bypassPermissions']),
+    }
+  }
+  return { locked: false, disabledModes: new Set() }
+}
 
 // 下拉项的第二行：claude 的 default 是「Claude Code 推荐的那个」，名字已经写成具体的模型，这里交代一句
 export const optionHint = (agent: Agent, m: ModelInfo) =>
@@ -596,7 +648,13 @@ function pickerOptions(agent: Agent, catalog: Catalog | undefined, settings: Set
   // 还没开的新对话看目录里这一项是哪个模型
   const requested = live?.resolved || (isFullId(settings.model) ? settings.model : current?.resolvedModel)
   const shown = live?.actual && requested && sameModel(live.actual, requested) ? requested : live?.actual || requested
-  const model = shown ? modelName(shown, catalog) : current ? optionName(current) : catalog || settings.model !== 'default' ? settings.model : '…'
+  const model = shown
+    ? modelName(shown, catalog)
+    : current
+      ? optionName(current)
+      : catalog || settings.model !== 'default'
+        ? modelName(settings.model, catalog)
+        : '…'
   const degraded = !!(live?.actual && requested && !sameModel(live.actual, requested))
   const degradedText = degraded ? `选的是 ${modelName(requested!, catalog)}，最近一条回复实际来自 ${modelName(live!.actual!, catalog)}` : ''
   // effort：没指定就是模型自己的那一档（对话里 CLI 会报具体值，新对话看目录里问来的）
@@ -617,12 +675,17 @@ export function effectiveUltracode(catalog: Catalog | undefined, s: Settings) {
 
 const ultracodeHint = '每件事都编排成 workflow：多个子代理分头做、交叉核对，更彻底，token 用得多得多'
 
-// 模型全名：claude-opus-5-5[1m] 这种（别名是 opus、default）
-const isFullId = (id: string) => id.startsWith('claude-')
+// 模型全名：claude-opus-5-5[1m] 或 provider/model 形式（别名是 opus、default）
+const isFullId = (id: string) => id.startsWith('claude-') || id.includes('/')
 
-// findModel：全名在目录里对应的模型（不看 [1m] 和日期后缀，只拿来查档位）
+// findModel：全名在目录里对应的模型（支持 claude 全名和 provider/model，用来查档位与显示名）
 function findModel(models: ModelInfo[], id: string) {
-  return isFullId(id) ? models.find((m) => m.resolvedModel && sameModel(m.resolvedModel, id)) : undefined
+  if (!id || id === 'default') return undefined
+  return (
+    models.find((m) => m.resolvedModel === id) ??
+    models.find((m) => m.resolvedModel && sameModel(m.resolvedModel, id)) ??
+    (id.includes('/') ? models.find((m) => sameModel(m.value, id)) : undefined)
+  )
 }
 
 // 窄屏：一个按钮上写着现在的选择，点开从底下弹出同一套下拉框
@@ -686,6 +749,8 @@ function Pickers({
     live,
   )
   const set = (patch: Partial<Settings>) => onSettings({ ...settings, ...patch })
+  const isLive = !!live || !allowDefaultEffort
+  const modePolicy = liveModePolicy(agent, settings.mode, isLive)
   const ultracode = !!settings.ultracode
   // 模型下拉：常用的几个直接列，其余收在「更多」里（model-options.tsx）
   const picker = useModelSelect(agent, models, settings.model, (v) => set({ model: v }))
@@ -825,21 +890,40 @@ function Pickers({
 
       {field(
         '权限模式',
-        <Select value={settings.mode} onValueChange={(v) => set({ mode: v })}>
-          <SelectTrigger size="sm" className={trigger} style={{ color: modeColor[settings.mode] }} aria-label="权限模式">
+        <Select
+          value={settings.mode}
+          onValueChange={(v) => {
+            if (!modePolicy.disabledModes.has(v)) set({ mode: v })
+          }}
+        >
+          <SelectTrigger
+            size="sm"
+            className={cn(trigger, modePolicy.locked && 'opacity-75')}
+            style={{ color: settings.mode === dangerMode[agent] ? 'var(--rc-error)' : modeColor[settings.mode] }}
+            aria-label={modePolicy.lockReason ? `权限模式：${modeText(agent, settings.mode)}（${modePolicy.lockReason}）` : `权限模式：${modeText(agent, settings.mode)}`}
+            title={modePolicy.lockReason || undefined}
+          >
             {settings.mode === dangerMode[agent] ? <TriangleAlertIcon className="size-4" /> : <ShieldIcon className="size-4" />}
             {/* 下拉项里带了说明，触发器上只显示名字（default 除外，见 modeText） */}
             <span className="truncate">{modeText(agent, settings.mode)}</span>
+            {modePolicy.locked && <LockIcon className="size-3 shrink-0 opacity-70" />}
           </SelectTrigger>
           <SelectContent position="popper" side="top" align="start">
+            {modePolicy.lockReason && (
+              <div className="flex w-0 min-w-full items-start gap-2 px-2.5 py-2 text-xs text-muted-foreground">
+                <LockIcon className="mt-0.5 size-3 shrink-0" />
+                {modePolicy.lockReason}
+              </div>
+            )}
             {agentModes[agent].map((m) => {
-              // 不再逐个确认的那一档和别的隔开、标红（选它不弹确认，这是有意的）
+              // 不再逐个确认的那一档和别的隔开、标红（选它不弹确认，这是有意的）；dangerMode 优先于 modeColor（如 opencode 的 auto）
               const danger = m === dangerMode[agent]
+              const modeDisabled = modePolicy.disabledModes.has(m)
               return [
                 danger && <SelectSeparator key={`${m}-sep`} />,
-                <SelectItem key={m} value={m} className={cn(danger && 'text-destructive focus:text-destructive')}>
+                <SelectItem key={m} value={m} disabled={modeDisabled} className={cn(danger && 'text-destructive focus:text-destructive')}>
                   <span className="grid">
-                    <span className="flex items-center gap-1 font-mono text-xs" style={{ color: modeColor[m] }}>
+                    <span className="flex items-center gap-1 font-mono text-xs" style={{ color: danger ? 'var(--rc-error)' : modeColor[m] }}>
                       {danger ? <TriangleAlertIcon className="size-3" /> : <ShieldIcon className="size-3" />}
                       {m}
                     </span>
@@ -853,6 +937,7 @@ function Pickers({
           </SelectContent>
         </Select>,
       )}
+      {stacked && modePolicy.lockReason && <p className="-mt-2 text-xs text-muted-foreground">{modePolicy.lockReason}</p>}
     </div>
   )
 }

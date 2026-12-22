@@ -1544,7 +1544,9 @@ function isDagUnitDataEqual(a: DagUnitNodeData, b: DagUnitNodeData): boolean {
     ua.status !== ub.status ||
     ua.activeActor !== ub.activeActor ||
     ua.attempt !== ub.attempt ||
-    ua.currentRound !== ub.currentRound
+    ua.currentRound !== ub.currentRound ||
+    ua.source !== ub.source ||
+    ua.pmReviewRound !== ub.pmReviewRound
   ) {
     return false
   }
@@ -1648,6 +1650,16 @@ const DagUnitNode = memo(function DagUnitNode({ data }: NodeProps<Node<DagUnitNo
       <div className="mt-1.5 flex items-center justify-between gap-2 text-[11px] text-muted-foreground tabular-nums">
         <div className="flex min-w-0 items-center gap-1.5 truncate">
           <AgentBadge agent={devAgent} />
+          {unit.source === 'pm_minor_fix' && (
+            <span className="shrink-0 rounded bg-(--rc-waiting)/15 px-1 py-0.2 text-[10px] font-medium text-(--rc-waiting)">
+              快修 R{unit.pmReviewRound ?? 1}
+            </span>
+          )}
+          {unit.source === 'pm_major_replan' && (
+            <span className="shrink-0 rounded bg-primary/12 px-1 py-0.2 text-[10px] font-medium text-primary">
+              增量 R{unit.pmReviewRound ?? 1}
+            </span>
+          )}
           {unit.featureId && <span className="font-mono text-[10px] opacity-75">{unit.featureId}</span>}
           <span className="truncate">{UNIT_STATUS_LABEL[unit.status] ?? unit.status}</span>
         </div>
@@ -1695,7 +1707,12 @@ const dagNodeTypes = {
 
 type DagGraphInput = {
   status: WorkflowTask['status']
+  tier: WorkflowTask['tier']
+  pauseKind?: WorkflowTask['pauseKind']
+  holdSource?: WorkflowTask['holdSource']
   pmStep: WorkflowTask['pmStep']
+  pmReviewRound?: WorkflowTask['pmReviewRound']
+  pmReviewVerdict?: WorkflowTask['pmReviewVerdict']
   architectStep: WorkflowTask['architectStep']
   integrationBranch: WorkflowTask['integrationBranch']
   baseBranch: WorkflowTask['baseBranch']
@@ -1713,7 +1730,12 @@ type DagBaseEdge = Edge & {
 
 function buildDagGraphSpecs({
   status,
+  tier,
+  pauseKind,
+  holdSource,
   pmStep,
+  pmReviewRound,
+  pmReviewVerdict,
   architectStep,
   integrationBranch,
   baseBranch,
@@ -1726,6 +1748,20 @@ function buildDagGraphSpecs({
   const edgeSpecs: DagBaseEdge[] = []
 
   // PM & Architect 左侧主干，与步骤列时间轴基线齐平（y = 40）
+  const pmNodeStatus =
+    pmStep === 'review'
+      ? `第 ${(pmReviewRound ?? 0) + 1} 轮需求复审中`
+      : pmReviewVerdict === 'approve'
+        ? `第 ${pmReviewRound ?? 1} 轮复审通过`
+        : pmReviewVerdict === 'minor_fix'
+          ? `R${pmReviewRound ?? 1} 派程序员快修`
+          : pmReviewVerdict === 'major_replan'
+            ? `R${pmReviewRound ?? 1} 交架构师补差`
+            : pmReviewVerdict === 'waived'
+              ? '复审已人工放行'
+              : pmStep === 'done'
+                ? '需求已确认'
+                : '沟通确认中'
   nodeSpecs.push({
     id: 'pm',
     type: 'role',
@@ -1737,7 +1773,7 @@ function buildDagGraphSpecs({
       title: '产品经理（PM）',
       subtitle: roleConfig.pm.model || '默认模型',
       agent: roleConfig.pm.agent,
-      status: pmStep === 'done' ? '需求已确认' : '沟通确认中',
+      status: pmNodeStatus,
       active: selectedChannel === 'pm',
     } satisfies DagRoleNodeData,
     isDataEqual: isDagRoleDataEqual,
@@ -1861,9 +1897,30 @@ function buildDagGraphSpecs({
     }
   }
 
-  // 集成分支终验节点
+  // 集成分支终验与 PM 需求复审节点
   if (units.length > 0) {
     const mergeX = 590 + stepLayout.totalWidth + DAG_STEP_LAYOUT_CONFIG.stepGapX
+    const pmReviewEnabled = tier !== 'fast' && (roleConfig.maxPmReviewRounds ?? 2) > 0
+    const intStatus =
+      status === 'completed'
+        ? '已合入主线'
+        : status === 'awaiting_merge'
+          ? pmReviewVerdict === 'approve'
+            ? `R${pmReviewRound ?? 1} 复审通过 · 待合入`
+            : '待确认合入'
+          : status === 'final_review'
+            ? pmReviewEnabled
+              ? `R${(pmReviewRound ?? 0) + 1} 架构 + PM 并行复审中`
+              : '架构终验中'
+            : status === 'delta_planning'
+              ? (pmReviewRound ?? 0) > 0
+                ? `R${pmReviewRound} 需求缺失 · 增量拆解中`
+                : '架构增量补差拆解中'
+              : status === 'paused' && pauseKind === 'hold'
+                ? '复审/终验待人工裁决'
+                : (pmReviewRound ?? 0) > 0
+                  ? `R${pmReviewRound} 补差收敛中`
+                  : '等待单元收敛'
     nodeSpecs.push({
       id: 'integration',
       type: 'role',
@@ -1871,11 +1928,11 @@ function buildDagGraphSpecs({
       estimatedSize: SIZE_DAG_ROLE,
       zIndex: 1,
       data: {
-        channel: 'architect',
-        title: '集成测试与主线合入',
+        channel: holdSource === 'pm_budget' || pmStep === 'review' ? 'pm' : 'architect',
+        title: pmReviewEnabled ? '集成终验 · PM 需求复审' : '集成测试与主线合入',
         subtitle: integrationBranch || baseBranch,
-        agent: roleConfig.architect.agent,
-        status: status === 'completed' ? '已合入主线' : status === 'awaiting_merge' ? '待确认合入' : '等待单元收敛',
+        agent: pmStep === 'review' || holdSource === 'pm_budget' ? roleConfig.pm.agent : roleConfig.architect.agent,
+        status: intStatus,
         active: false,
       } satisfies DagRoleNodeData,
       isDataEqual: isDagRoleDataEqual,
@@ -1925,7 +1982,12 @@ function TaskDAGCanvasInner({
     () =>
       buildDagGraphSpecs({
         status: task.status,
+        tier: task.tier,
+        pauseKind: task.pauseKind,
+        holdSource: task.holdSource,
         pmStep: task.pmStep,
+        pmReviewRound: task.pmReviewRound,
+        pmReviewVerdict: task.pmReviewVerdict,
         architectStep: task.architectStep,
         integrationBranch: task.integrationBranch,
         baseBranch: task.baseBranch,
@@ -1934,7 +1996,22 @@ function TaskDAGCanvasInner({
         units: task.units,
         selectedChannel,
       }),
-    [task.status, task.pmStep, task.architectStep, task.integrationBranch, task.baseBranch, task.roleConfig, task.features, task.units, selectedChannel],
+    [
+      task.status,
+      task.tier,
+      task.pauseKind,
+      task.holdSource,
+      task.pmStep,
+      task.pmReviewRound,
+      task.pmReviewVerdict,
+      task.architectStep,
+      task.integrationBranch,
+      task.baseBranch,
+      task.roleConfig,
+      task.features,
+      task.units,
+      selectedChannel,
+    ],
   )
 
   const dagDepGraph = useMemo(() => {

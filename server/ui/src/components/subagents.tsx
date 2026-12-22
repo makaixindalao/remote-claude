@@ -1,7 +1,7 @@
 import { forwardRef, useCallback, useEffect, useMemo, useState } from 'react'
 import { ChevronRightIcon, EyeIcon, Loader2Icon, TerminalIcon } from 'lucide-react'
 import { PinContext } from '@/components/pin'
-import { Spark } from '@/components/spark'
+import { DrawnSpark, Spark } from '@/components/spark'
 import { Transcript } from '@/components/transcript'
 import { agentLabel, type Agent } from '@/lib/agents'
 import { api, type Page, type Subagent } from '@/lib/api'
@@ -125,7 +125,11 @@ const AgentsPanelBody = forwardRef<HTMLElement, AgentsPanelProps>(function Agent
                 onClick={() => toggle(key)}
                 className="flex w-full min-w-0 items-start gap-2.5 px-3.5 py-2.5 text-left transition-colors hover:bg-muted/50 focus-visible:bg-muted/50 focus-visible:outline-none"
               >
-                <Spark state="tool" className="mt-0.5 text-sm" style={{ color: waiting ? 'var(--rc-waiting)' : agentTone }} />
+                {agent === 'claude' ? (
+                  <Spark state="tool" className="mt-0.5 text-sm" style={{ color: waiting ? 'var(--rc-waiting)' : agentTone }} />
+                ) : (
+                  <DrawnSpark state="tool" className="mt-0.5 text-sm" style={{ color: waiting ? 'var(--rc-waiting)' : agentTone }} />
+                )}
                 <span className="min-w-0 flex-1">
                   <span className="flex min-w-0 items-baseline gap-2">
                     <span className="truncate font-medium">{a.description || a.type || '子代理'}</span>

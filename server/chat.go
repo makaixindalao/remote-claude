@@ -38,18 +38,23 @@ import (
 // 这个文件里写的是 claude 的做法，codex 不一样的地方（没有 hooks、窗格的样子、会话文件的格式）在 chat_codex.go。
 
 var (
-	modelRe = regexp.MustCompile(`^[A-Za-z0-9._\-\[\]]{0,64}$`)
-	// effort 的档位随模型走（目录里的 supportedEffortLevels），TUI 另外还认 ultracode 这类，不在这里写死
-	effortRe = regexp.MustCompile(`^[a-z]{2,16}$`)
+	// 允许 provider/model、provider/model#variant、provider:model 等格式（OpenCode / OMP）
+	modelRe = regexp.MustCompile(`^$|^[A-Za-z0-9][A-Za-z0-9._\-\[\]/:@#]{0,127}$`)
+	// effort 的档位随模型走（目录里的 supportedEffortLevels），TUI 另外还认 ultracode / off / auto 这类，不在这里写死
+	effortRe = regexp.MustCompile(`^[a-z][a-z0-9_-]{1,15}$`)
 )
 
 func validMode(agent, mode string) bool {
-	if agent == agentCodex {
+	switch agent {
+	case agentCodex:
 		_, _, ok := codexMode(mode)
 		return ok
-	}
-	if agent == agentAgy {
+	case agentAgy:
 		return validAgyMode(mode)
+	case agentOmp:
+		return validOmpMode(mode)
+	case agentOpencode:
+		return validOpencodeMode(mode)
 	}
 	return agent == agentClaude && permissionModes[mode]
 }
@@ -60,11 +65,15 @@ func validEffort(agent, effort string) bool {
 
 // defaultMode：没选权限模式时用哪个
 func defaultMode(agent string) string {
-	if agent == agentCodex {
+	switch agent {
+	case agentCodex:
 		return codexDefaultMode
-	}
-	if agent == agentAgy {
+	case agentAgy:
 		return agyDefaultMode
+	case agentOmp:
+		return ompDefaultMode
+	case agentOpencode:
+		return opencodeDefaultMode
 	}
 	return "default"
 }
@@ -181,17 +190,21 @@ type room struct {
 	base    int         // entries[0] 在整个会话里是第几条
 	codex   codexReader // codex 的会话文件读到哪了、这一轮开没开着（见 chat_codex.go 的 syncCodexLocked）
 	// agy 的会话库读到哪一步了、库上次是什么样（没变就不读）、这一轮从什么时候开着（见 chat_agy.go 的 syncAgyLocked）
-	agy       agyReader
-	agyStamp  string
-	agyTurnAt int64
-	agyRun    []Subagent // agy：还在跑的子代理和后台命令（agy_agents.go 的 agyTasks），隔一会儿重算一次；nil = 不是 agy 的对话
-	agyRunAt  time.Time
-	usage     *ContextUsage
-	usageAt   int64  // usage 对应那条记录的时间（毫秒），用于和状态栏的实时上下文比谁新
-	peak      int    // 换到现在这个模型以后，上下文最多用到过多少（见 contextLocked）
-	actual    string // 最近一条回复的模型
-	actualT   string // 那条回复的时间
-	dialog    bool   // 上次看窗格时没有输入框
+	agy            agyReader
+	agyStamp       string
+	agyTurnAt      int64
+	omp            ompReader      // omp 的会话文件读到哪了（见 chat_omp.go 的 syncOmpLocked）
+	opencode       opencodeReader // opencode 的会话库读到哪了（见 chat_opencode.go 的 syncOpencodeLocked）
+	opencodeStamp  string
+	opencodeTurnAt int64
+	agyRun         []Subagent // agy / codex / omp / opencode：还在跑的子代理和后台命令，隔一会儿重算一次；nil = claude 对话
+	agyRunAt       time.Time
+	usage          *ContextUsage
+	usageAt        int64  // usage 对应那条记录的时间（毫秒），用于和状态栏的实时上下文比谁新
+	peak           int    // 换到现在这个模型以后，上下文最多用到过多少（见 contextLocked）
+	actual         string // 最近一条回复的模型
+	actualT        string // 那条回复的时间
+	dialog         bool   // 上次看窗格时没有输入框
 	// 没有输入框时终端里弹着的选择列表（认得出来的话），页面上显示成一张卡（见 tui_dialog.go）
 	tui        *TUIDialog
 	lastDialog string
@@ -511,6 +524,27 @@ func (h *chatHub) syncRoomLocked(rm *room, a agentState) (added []Entry, reset b
 		}
 		return added, reset, turns
 	}
+	if normAgent(a.Agent) == agentOmp {
+		added, reset, turns = rm.syncOmpLocked(h.s.transcriptPath(a))
+		switch {
+		case rm.path == "":
+			rm.agyRun = []Subagent{}
+		case reset || len(added) > 0 || rm.agyRun == nil || time.Since(rm.agyRunAt) > 2*time.Second:
+			rm.agyRun, rm.agyRunAt = h.s.ompTasks(&rm.omp, rm.path), time.Now()
+		}
+		return added, reset, turns
+	}
+	if normAgent(a.Agent) == agentOpencode {
+		running := a.Status == "running"
+		added, reset, turns = rm.syncOpencodeLocked(h.s, a.SessionID, running)
+		switch {
+		case a.SessionID == "":
+			rm.agyRun = []Subagent{}
+		case reset || len(added) > 0 || rm.agyRun == nil || time.Since(rm.agyRunAt) > 2*time.Second:
+			rm.agyRun, rm.agyRunAt = h.s.opencodeTasks(&rm.opencode, a.SessionID), time.Now()
+		}
+		return added, reset, turns
+	}
 	rm.agyRun = nil
 	return rm.syncLocked(h.s.transcriptPath(a))
 }
@@ -526,11 +560,15 @@ func (h *chatHub) agentOf(name string) string {
 
 // chatCatalog：这个对话能选的模型和斜杠命令。claude 的要另起进程去问，这里只给缓存里有的（没有是 nil）
 func (s *Server) chatCatalog(a agentState) json.RawMessage {
-	if normAgent(a.Agent) == agentCodex {
+	switch normAgent(a.Agent) {
+	case agentCodex:
 		return s.codexCatalog()
-	}
-	if normAgent(a.Agent) == agentAgy {
+	case agentAgy:
 		return s.agyCatalog()
+	case agentOmp:
+		return s.ompCatalog()
+	case agentOpencode:
+		return s.opencodeCatalog()
 	}
 	if a.Cwd == "" {
 		return nil
@@ -572,6 +610,22 @@ func (s *Server) transcriptPath(a agentState) string {
 		}
 		if p := s.agyDBPath(a.SessionID); isFile(p) {
 			return p
+		}
+		return ""
+	}
+	if normAgent(a.Agent) == agentOmp {
+		if a.SessionID != "" {
+			if f, ok := s.ompByID(a.SessionID); ok {
+				return f.path
+			}
+		}
+		return ""
+	}
+	if normAgent(a.Agent) == agentOpencode {
+		if a.SessionID != "" {
+			if sess, ok := s.opencodeByID(a.SessionID); ok {
+				return sess.path
+			}
 		}
 		return ""
 	}
@@ -784,6 +838,28 @@ func (s *Server) chatInfo(name string, a agentState, pending int, tm, te stamped
 		}
 		return c, model.t
 	}
+	if agent == agentOmp {
+		if slug, defEffort, ok := s.ompResolve(c.Model); ok {
+			c.ResolvedModel = slug
+			if c.Effort == "" {
+				c.Effort = defEffort
+			}
+		} else {
+			c.ResolvedModel = c.Model
+		}
+		return c, model.t
+	}
+	if agent == agentOpencode {
+		if slug, defEffort, ok := s.opencodeResolve(c.Model); ok {
+			c.ResolvedModel = slug
+			if c.Effort == "" {
+				c.Effort = defEffort
+			}
+		} else {
+			c.ResolvedModel = c.Model
+		}
+		return c, model.t
+	}
 	var cat json.RawMessage
 	if a.Cwd != "" {
 		cat = s.cachedCatalog(s.catalogDir(a.Cwd))
@@ -927,10 +1003,17 @@ func (h *chatHub) contextLocked(rm *room, a agentState, info ChatInfo) *ContextU
 	} else if !hasJSONL {
 		return nil
 	}
-	if agent == agentAgy {
+	if agent == agentAgy || agent == agentOmp || agent == agentOpencode {
 		u.Model = cmp.Or(u.Model, info.ResolvedModel, info.Model)
 		if u.MaxTokens == 0 {
-			u.MaxTokens = agyContextWindow(u.Model, u.TotalTokens, rm.peak)
+			switch agent {
+			case agentOmp:
+				u.MaxTokens = ompContextWindow(u.Model, u.TotalTokens, rm.peak)
+			case agentOpencode:
+				u.MaxTokens = opencodeContextWindow(u.Model, u.TotalTokens, rm.peak)
+			default:
+				u.MaxTokens = agyContextWindow(u.Model, u.TotalTokens, rm.peak)
+			}
 		}
 		if u.MaxTokens > 0 {
 			u.Percentage = float64(u.TotalTokens) / float64(u.MaxTokens) * 100
@@ -1143,6 +1226,14 @@ func (h *chatHub) lookAtPane(rm *room, a agentState) {
 	}
 	if normAgent(a.Agent) == agentAgy {
 		h.lookAtAgyPane(rm)
+		return
+	}
+	if normAgent(a.Agent) == agentOmp {
+		h.lookAtOmpPane(rm)
+		return
+	}
+	if normAgent(a.Agent) == agentOpencode {
+		h.lookAtOpencodePane(rm)
 		return
 	}
 	// Orca 的终端：抓屏没有颜色（styled 是空的），输入框里的字另外给（draft）。at：抓屏之前的时间
@@ -2065,7 +2156,19 @@ func (h *chatHub) interrupt(name string) (*rewound, error) {
 	rm.sendMu.Lock()
 	defer rm.sendMu.Unlock()
 	if codex {
-		// codex / agy 按一下 Esc 就停，发出去的那句留在对话里，不会退回输入框。闲着的时候不按：
+		// opencode 2.5.1 需要 5 秒内连按两次 Escape 才真正中断后台常驻服务
+		if h.agentOf(name) == agentOpencode {
+			if err := h.s.interruptOpencode(name); err != nil {
+				return nil, err
+			}
+			h.s.status.update(name, false, func(a *agentState) {
+				if a.Status == "running" {
+					a.Status, a.Activity = "idle", ""
+				}
+			})
+			return nil, nil
+		}
+		// codex / agy / omp 按一下 Esc 就停，发出去的那句留在对话里，不会退回输入框。闲着的时候不按：
 		// codex 那边 Esc 是「再按一下改上一条消息」，这一轮刚好自己做完的话别误进去
 		if a, _ := h.s.status.get(name); a.Status != "running" && a.Status != "waiting" {
 			return nil, nil
@@ -2211,6 +2314,12 @@ func (h *chatHub) setModel(name, model string) error {
 		}
 		return h.setAgyModel(name, model, "")
 	}
+	if h.agentOf(name) == agentOmp {
+		return h.setOmpModel(name, model, "")
+	}
+	if h.agentOf(name) == agentOpencode {
+		return h.setOpencodeModel(name, model, "")
+	}
 	if t, ok := h.s.orca.chat(name); ok {
 		// Orca 认全名和 opus 这类别名，不认 default、不带 [1m]（它的 Opus 5.5 本来就是 100 万上下文）：别名在目录里查成全名
 		id := model
@@ -2237,20 +2346,27 @@ func (h *chatHub) setModel(name, model string) error {
 }
 
 func (h *chatHub) setEffort(name, effort string) error {
-	if !validEffort(agentClaude, effort) {
+	agent := h.agentOf(name)
+	if !validEffort(agent, effort) {
 		return fmt.Errorf("不认识的 effort %q", effort)
 	}
 	if err := h.s.wake(name); err != nil {
 		return err
 	}
-	if h.agentOf(name) == agentCodex {
+	if agent == agentCodex {
 		return h.setCodexModel(name, "", effort)
 	}
-	if h.agentOf(name) == agentAgy {
+	if agent == agentAgy {
 		if t, ok := h.s.orca.chat(name); ok {
 			return h.setOrcaAgyModel(name, t, "", effort)
 		}
 		return h.setAgyModel(name, "", effort)
+	}
+	if agent == agentOmp {
+		return h.setOmpModel(name, "", effort)
+	}
+	if agent == agentOpencode {
+		return h.setOpencodeModel(name, "", effort)
 	}
 	if t, ok := h.s.orca.chat(name); ok {
 		if err := h.s.orca.chatSet(t, "effort", effort); err != nil {
@@ -2361,6 +2477,12 @@ func (h *chatHub) setMode(name, mode string) error {
 		}
 		return h.setAgyMode(name, mode)
 	}
+	if h.agentOf(name) == agentOmp {
+		return h.setOmpMode(name, mode)
+	}
+	if h.agentOf(name) == agentOpencode {
+		return h.setOpencodeMode(name, mode)
+	}
 	if !validMode(agentClaude, mode) {
 		return fmt.Errorf("不认识的权限模式 %q", mode)
 	}
@@ -2455,11 +2577,15 @@ func chatNameFor(agent, projectPath, id string) string {
 		name = "cx"
 	case agentAgy:
 		name = "ag"
+	case agentOmp:
+		name = "om"
+	case agentOpencode:
+		name = "oc"
 	}
 	if base != "" && base != "/" {
 		name += "-" + base
 	}
-	return name + "-" + id[:8]
+	return name + "-" + sessionNameToken(id)
 }
 
 // chatCommand：tmux 里跑的 claude。选了什么模式就用什么模式起，但都允许之后切到 bypassPermissions
@@ -2549,8 +2675,8 @@ func (s *Server) startChat(o ChatStart) (ChatInfo, error) {
 		resumeTitle = info.Title
 		// 正在某个 tmux 里跑：直接在那儿接着说。休眠着的（会话记录页上点了「继续对话」）先接上；
 		// 正要按原样再起的就是它自己（开机续上、休眠了接上，o.name 是它），往下走
-		if name := s.runningTmux(o.SessionID); name != "" && name != o.name {
-			if a, ok := s.status.chat(name); ok {
+		if name := s.runningTmux(o.Agent, o.SessionID); name != "" && name != o.name {
+			if a, ok := s.status.chat(name); ok && normAgent(a.Agent) == o.Agent && a.SessionID == o.SessionID {
 				if a.Asleep > 0 {
 					if err := s.wake(name); err != nil {
 						return s.chatInfoOf(name), err
@@ -2558,7 +2684,9 @@ func (s *Server) startChat(o ChatStart) (ChatInfo, error) {
 				}
 				return s.chatAfterStart(name, o)
 			}
-			return ChatInfo{}, fmt.Errorf("这个会话正在终端里跑（tmux %s，没挂 hooks），到终端里接着用", name)
+			if a, ok := s.status.get(name); !ok || (normAgent(a.Agent) == o.Agent && (a.SessionID == "" || a.SessionID == o.SessionID)) {
+				return ChatInfo{}, fmt.Errorf("这个会话正在终端里跑（tmux %s，没挂 hooks），到终端里接着用", name)
+			}
 		}
 		// worktree / 子目录里的会话要回到那个目录里续，否则 claude 按 cwd 找不到它
 		if isDir(info.Cwd) && underDir(s.cfg.Root, info.Cwd) {
@@ -2632,6 +2760,85 @@ func (s *Server) startChat(o ChatStart) (ChatInfo, error) {
 		if o.PermissionMode == "default" {
 			if err := s.chats.setAgyMode(name, "default"); err != nil {
 				return s.chatInfoOf(name), fmt.Errorf("agy 起来了，但权限模式没切到 default：%v", err)
+			}
+		}
+		return s.chatAfterStart(name, o)
+	}
+	if o.Agent == agentOmp {
+		if _, err := exec.LookPath(s.agentBin(agentOmp)); err != nil {
+			return ChatInfo{}, errors.New("这台机器上没装 omp")
+		}
+		if err := s.createSession(name, dir, s.ompChatCommand(resume, newID, o), 120, 40); err != nil {
+			return ChatInfo{}, errors.New("建 tmux 会话失败: " + err.Error())
+		}
+		_, pid := paneAgent(s.panePid(name))
+		s.status.update(name, true, func(a *agentState) {
+			*a = agentState{Agent: agentOmp, Scanned: true, Pid: pid, SessionID: sid, Cwd: dir, Status: "idle",
+				Model: o.Model, Effort: o.Effort, Mode: o.PermissionMode, Since: now, ModelAt: now, EffortAt: now}
+			if a.Model == "default" {
+				a.Model = ""
+			}
+			a.Title = resumeTitle
+		})
+		if err := s.waitOmpReady(name, 45*time.Second); err != nil {
+			return s.chatInfoOf(name), err
+		}
+		return s.chatAfterStart(name, o)
+	}
+	if o.Agent == agentOpencode {
+		if _, err := exec.LookPath(s.agentBin(agentOpencode)); err != nil {
+			return ChatInfo{}, errors.New("这台机器上没装 opencode")
+		}
+		if err := s.agentEnvErr(agentOpencode); err != nil {
+			return ChatInfo{}, err
+		}
+		seedPref := (o.Model != "" && o.Model != "default") || o.Effort != ""
+		// 所有 OpenCode 启动（含默认模型）都串行过启动交接锁，防止默认启动在就绪前读到并发写入的 model.json
+		s.opencodeLaunchMu.Lock()
+		launchErr := func() error {
+			defer s.opencodeLaunchMu.Unlock()
+			if seedPref {
+				if err := s.seedOpencodeModelPref(o.Model, o.Effort); err != nil {
+					return fmt.Errorf("写入 opencode 默认模型配置失败: %w", err)
+				}
+			}
+			if err := s.createSession(name, dir, s.opencodeChatCommand(resume, o), 120, 40); err != nil {
+				return errors.New("建 tmux 会话失败: " + err.Error())
+			}
+			_, pid := paneAgent(s.panePid(name))
+			s.status.update(name, true, func(a *agentState) {
+				*a = agentState{Agent: agentOpencode, Scanned: true, Pid: pid, SessionID: resume, Cwd: dir, Status: "idle",
+					Model: o.Model, Effort: o.Effort, Mode: o.PermissionMode, Since: now, ModelAt: now, EffortAt: now}
+				if a.Model == "default" {
+					a.Model = ""
+				}
+				a.Title = resumeTitle
+			})
+			return s.waitOpencodeReady(name, 45*time.Second)
+		}()
+		if launchErr != nil {
+			if s.tmuxHas(name) {
+				return s.chatInfoOf(name), launchErr
+			}
+			return ChatInfo{}, launchErr
+		}
+		if o.PermissionMode == "plan" {
+			if err := s.chats.setOpencodeMode(name, "plan"); err != nil {
+				return s.chatInfoOf(name), fmt.Errorf("opencode 起来了，但没切到 plan 模式：%v", err)
+			}
+		}
+		// 若用户显式指定了模型或 effort（例如续接旧会话换模型、或 OpenCode 全局配置/agent 覆盖了 model.json 的 recent[0]），
+		// 就绪后按底栏校验实际生效的模型/effort，不符时主动切过去，失败则拒绝发出首条消息。
+		if seedPref {
+			pane, err := s.capturePane(name)
+			if err != nil || !s.opencodeFooterMatchesRequest(pane, o.Model, o.Effort) {
+				wantModel := o.Model
+				if wantModel == "default" {
+					wantModel = ""
+				}
+				if err := s.chats.setOpencodeModel(name, wantModel, o.Effort); err != nil {
+					return s.chatInfoOf(name), fmt.Errorf("opencode 起来了，但未切到指定模型/effort：%v", err)
+				}
 			}
 		}
 		return s.chatAfterStart(name, o)
@@ -2743,6 +2950,19 @@ func (s *Server) handleCloseChat(w http.ResponseWriter, r *http.Request) {
 		if normAgent(a.Agent) == agentAgy && a.Transcript == "" {
 			a.Transcript = s.transcriptPath(a)
 		}
+		if normAgent(a.Agent) == agentOmp && a.Transcript == "" {
+			a.Transcript = s.transcriptPath(a)
+		}
+		if normAgent(a.Agent) == agentOpencode {
+			if a.Transcript == "" {
+				a.Transcript = s.transcriptPath(a)
+			}
+			// opencode 2.5.1 干活时常驻在后台 service 且需连按两次 Escape 才中断，关闭 TUI 前先可靠打断当前轮次
+			if err := s.interruptOpencode(name); err != nil {
+				writeErr(w, http.StatusConflict, "无法中断正在运行的 OpenCode 后台轮次，已取消关闭: "+err.Error())
+				return
+			}
+		}
 		if normAgent(a.Agent) == agentCodex {
 			if a.Transcript == "" {
 				a.Transcript = s.transcriptPath(a) // 会话没了以后就按 ID 找不到是哪个窗格的了，先记下
@@ -2823,6 +3043,35 @@ func (s *Server) trashChat(a agentState, pid int) (string, error) {
 			return "", nil
 		}
 		dest, err := s.trashSession(s.projectOf(a.Cwd), SessionInfo{ID: a.SessionID, Agent: agentCodex, Title: s.title(a), path: path})
+		if err == nil {
+			_ = s.archive.set(a.SessionID, false)
+		}
+		return dest, err
+	}
+	if normAgent(a.Agent) == agentOmp {
+		if a.SessionID == "" || path == "" || !underDir(s.ompSessionsDir(), path) {
+			return "", nil
+		}
+		for i := 0; i < 30 && pid > 0 && procAlive(pid); i++ {
+			time.Sleep(100 * time.Millisecond)
+		}
+		if _, err := os.Stat(path); err != nil {
+			return "", nil
+		}
+		dest, err := s.trashSession(s.projectOf(a.Cwd), SessionInfo{ID: a.SessionID, Agent: agentOmp, Title: s.title(a), path: path})
+		if err == nil {
+			_ = s.archive.set(a.SessionID, false)
+		}
+		return dest, err
+	}
+	if normAgent(a.Agent) == agentOpencode {
+		if a.SessionID == "" {
+			return "", nil
+		}
+		for i := 0; i < 30 && pid > 0 && procAlive(pid); i++ {
+			time.Sleep(100 * time.Millisecond)
+		}
+		dest, err := s.trashSession(s.projectOf(a.Cwd), SessionInfo{ID: a.SessionID, Agent: agentOpencode, Title: s.title(a), path: path})
 		if err == nil {
 			_ = s.archive.set(a.SessionID, false)
 		}

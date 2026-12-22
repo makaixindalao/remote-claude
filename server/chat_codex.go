@@ -209,6 +209,10 @@ func inputReadyFor(agent, pane string) bool {
 		return codexInputReady(pane)
 	case agentAgy:
 		return agyInputReady(pane)
+	case agentOmp:
+		return ompInputReady(pane)
+	case agentOpencode:
+		return opencodeInputReady(pane)
 	}
 	return inputReady(pane)
 }
@@ -219,6 +223,10 @@ func promptTextFor(agent, styled string) string {
 		return codexPromptText(styled)
 	case agentAgy:
 		return agyPromptText(styled)
+	case agentOmp:
+		return ompPromptText(styled)
+	case agentOpencode:
+		return opencodePromptText(styled)
 	}
 	return promptText(styled)
 }

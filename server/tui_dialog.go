@@ -49,6 +49,7 @@ type DialogOption struct {
 	Label string `json:"label"`
 	Desc  string `json:"desc,omitempty"` // 折到下一行的字、选项的说明
 	Kind  string `json:"kind,omitempty"` // 回退确认框里的选项：both | conversation | code | summarize-from | summarize-to | cancel
+	Key   string `json:"-"`              // 行内快捷键弹窗（如 OMP `[y] Approve [n] Deny`）对应的按键
 }
 
 // 选项：「 ❯ 1. Yes」「   2. No」。光标（❯ 加一个空格）占掉两格缩进，所以数字都在同一列
@@ -278,17 +279,29 @@ func (s *Server) readDialog(name string) (TUIDialog, bool) {
 	if err != nil {
 		return TUIDialog{}, false
 	}
-	if s.chats != nil && s.chats.agentOf(name) == agentCodex {
-		if _, d := codexScreen(pane); d != nil {
-			return *d, true
+	if s.chats != nil {
+		switch s.chats.agentOf(name) {
+		case agentCodex:
+			if _, d := codexScreen(pane); d != nil {
+				return *d, true
+			}
+			return TUIDialog{}, false
+		case agentAgy:
+			if _, d := agyScreen(pane); d != nil {
+				return *d, true
+			}
+			return TUIDialog{}, false
+		case agentOmp:
+			if _, d := ompScreen(pane); d != nil {
+				return *d, true
+			}
+			return TUIDialog{}, false
+		case agentOpencode:
+			if _, d := opencodeScreen(pane); d != nil {
+				return *d, true
+			}
+			return TUIDialog{}, false
 		}
-		return TUIDialog{}, false
-	}
-	if s.chats != nil && s.chats.agentOf(name) == agentAgy {
-		if _, d := agyScreen(pane); d != nil {
-			return *d, true
-		}
-		return TUIDialog{}, false
 	}
 	if inputReady(pane) {
 		return TUIDialog{}, false
@@ -334,6 +347,10 @@ func (h *chatHub) chooseDialog(name, id string, n int) (*rewound, error) {
 		return nil, errors.New("回退列表里选消息：在对话里那条消息下面点「回退」，或者到终端里选")
 	case agySubKind:
 		return nil, h.chooseAgySub(name, d, n)
+	case opencodeHorizKind:
+		return nil, h.chooseOpencodeHoriz(name, d, n)
+	case ompInlineKind:
+		return nil, h.chooseOmpInline(name, d, n)
 	}
 	return nil, h.chooseOption(name, id, d, n)
 }

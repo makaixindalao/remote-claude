@@ -10,52 +10,60 @@ import (
 )
 
 type Server struct {
-	cfg        *Config
-	auth       *Auth
-	metas      metaCache
-	archive    *archiveStore
-	titles     *titleStore // 手动改的对话名称（见 titles.go）
-	settings   *settingsStore
-	push       *pushStore
-	status     *statusStore      // 终端里各 CLI 的状态：claude 的 hooks 报上来的、扫出来的（见 agent_status.go）
-	open       *openChats        // 开着哪些对话：机器重启后续上（见 boot_restore.go）
-	waking     wakeLocks         // 休眠的对话正在接上的（见 chat_sleep.go）
-	limits     *statusLimitStore // 状态栏报上来的 5h / 7d 额度（见 usage.go）
-	chats      *chatHub          // 网页对话：tmux 里的 claude / codex ↔ 页面（见 chat.go）
-	catalogs   catalogCache
-	hookToken  string     // /api/hook 要带的 token（见 hooks.go）
-	previewKey []byte     // 预览地址里的令牌拿它签（见 preview.go）
-	reclaudeMu sync.Mutex // 见 runReclaude
-	codex      codexIndex
-	claude     claudeDirIndex    // Claude 的会话目录各对应哪个目录（见 worktrees.go）
-	gitMains   gitMainCache      // 目录在哪个仓库的 worktree / 克隆里（见 worktrees.go）
-	codexCat   codexCatalogCache // codex 的模型表（见 chat_codex.go）
-	grok       grokIndex
-	agy        agyIndex
-	agyCat     agyCatalogCache // agy 的模型表（见 chat_agy.go）
-	clones     cloneJobs       // 页面上发起的 git clone（见 projects_git.go）
-	nodes      *nodeHub        // 这台是主机：连上来的节点（见 node.go）
-	uplink     *nodeUplink     // 这台是节点：到主机的连接（见 node_link.go）
-	orca       *orcaHub        // Orca 里的终端：当成另一种 tmux 会话接进来（见 orca.go）
-	translator *translator     // 英文自动翻译为中文（见 translate.go）
-	voice      *voiceEngine    // 语音输入：录音转成文字（见 voice.go）
-	workflows  *workflowHub    // 多角色工作流编排（见 workflow_engine.go）
+	cfg              *Config
+	auth             *Auth
+	metas            metaCache
+	archive          *archiveStore
+	titles           *titleStore // 手动改的对话名称（见 titles.go）
+	settings         *settingsStore
+	push             *pushStore
+	status           *statusStore      // 终端里各 CLI 的状态：claude 的 hooks 报上来的、扫出来的（见 agent_status.go）
+	open             *openChats        // 开着哪些对话：机器重启后续上（见 boot_restore.go）
+	waking           wakeLocks         // 休眠的对话正在接上的（见 chat_sleep.go）
+	limits           *statusLimitStore // 状态栏报上来的 5h / 7d 额度（见 usage.go）
+	chats            *chatHub          // 网页对话：tmux 里的 claude / codex ↔ 页面（见 chat.go）
+	catalogs         catalogCache
+	hookToken        string     // /api/hook 要带的 token（见 hooks.go）
+	previewKey       []byte     // 预览地址里的令牌拿它签（见 preview.go）
+	reclaudeMu       sync.Mutex // 见 runReclaude
+	codex            codexIndex
+	claude           claudeDirIndex    // Claude 的会话目录各对应哪个目录（见 worktrees.go）
+	gitMains         gitMainCache      // 目录在哪个仓库的 worktree / 克隆里（见 worktrees.go）
+	codexCat         codexCatalogCache // codex 的模型表（见 chat_codex.go）
+	grok             grokIndex
+	agy              agyIndex
+	agyCat           agyCatalogCache // agy 的模型表（见 chat_agy.go）
+	omp              ompIndex
+	ompCat           ompCatalogCache // omp 的模型表（见 chat_omp.go）
+	opencode         opencodeIndex
+	opencodeCat      opencodeCatalogCache // opencode 的模型表（见 chat_opencode.go）
+	opencodePrefMu   sync.Mutex           // 串行化 OpenCode model.json 读写，防止并发启动写坏配置
+	opencodeLaunchMu sync.Mutex           // 串行化 OpenCode 启动期的 model.json 交接，防止并发启动串模型
+	opencodeTrashMu  sync.Mutex           // 串行化 OpenCode 删除备份，防止并发删除同一会话互相清理备份
+	opencodeCleared  opencodeClearedStore // 记录各 OpenCode 进程进入空首页（/clear）的时刻，防止发新消息后回弹旧 --session
+	clones           cloneJobs            // 页面上发起的 git clone（见 projects_git.go）
+	nodes            *nodeHub             // 这台是主机：连上来的节点（见 node.go）
+	uplink           *nodeUplink          // 这台是节点：到主机的连接（见 node_link.go）
+	orca             *orcaHub             // Orca 里的终端：当成另一种 tmux 会话接进来（见 orca.go）
+	translator       *translator          // 英文自动翻译为中文（见 translate.go）
+	voice            *voiceEngine         // 语音输入：录音转成文字（见 voice.go）
+	workflows        *workflowHub         // 多角色工作流编排（见 workflow_engine.go）
 
 	sessCache sessionCache
 }
 
 func newServer(cfg *Config) *Server {
 	s := &Server{
-		cfg:      cfg,
-		auth:     newAuth(cfg.Password, cfg.Secret),
-		metas:    metaCache{m: map[string]cachedMeta{}},
-		archive:  newArchiveStore(stateDir()),
-		titles:   newTitleStore(stateDir()),
-		settings: newSettingsStore(stateDir()),
-		push:     newPushStore(stateDir()),
-		status:   newStatusStore(stateDir()),
-		open:     newOpenChats(stateDir()),
-		limits:   newStatusLimitStore(stateDir()),
+		cfg:        cfg,
+		auth:       newAuth(cfg.Password, cfg.Secret),
+		metas:      metaCache{m: map[string]cachedMeta{}},
+		archive:    newArchiveStore(stateDir()),
+		titles:     newTitleStore(stateDir()),
+		settings:   newSettingsStore(stateDir()),
+		push:       newPushStore(stateDir()),
+		status:     newStatusStore(stateDir()),
+		open:       newOpenChats(stateDir()),
+		limits:     newStatusLimitStore(stateDir()),
 		orca:       newOrcaHub(orcaDataDir()),
 		translator: newTranslator(),
 		voice:      newVoiceEngine(),
@@ -215,6 +223,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /api/workflows/{id}/confirm-spec", a.require(s.handleWorkflowConfirmSpec))
 	mux.HandleFunc("POST /api/workflows/{id}/approve-plan", a.require(s.handleWorkflowApprovePlan))
 	mux.HandleFunc("POST /api/workflows/{id}/control", a.require(s.handleWorkflowControl))
+	mux.HandleFunc("POST /api/workflows/{id}/acceptance-action", a.require(s.handleWorkflowAcceptanceAction))
 	mux.HandleFunc("POST /api/workflows/{id}/merge-main", a.require(s.handleWorkflowMergeMain))
 	mux.HandleFunc("POST /api/workflows/{id}/permission", a.require(s.handleWorkflowPermission))
 	mux.HandleFunc("PUT /api/workflows/{id}/guardian", a.require(s.handleWorkflowGuardianConfig))

@@ -1,7 +1,7 @@
 {
   "name": "remote-claude",
   "short_name": "rcweb",
-  "description": "在浏览器里用 VPS 上的 Claude Code / Codex / Grok",
+  "description": "在浏览器里用 VPS 上的 Claude Code / Codex / Grok / Antigravity / OMP / OpenCode",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
