@@ -804,6 +804,7 @@ func TestWorkflowRound1Hardening_GatesCandidateHoldAndSlots(t *testing.T) {
 	ctx := context.Background()
 	var acceptHold atomic.Bool
 	acceptHold.Store(true)
+	var deltaPlanSeq atomic.Int32
 
 	factory := &mockRunnerFactory{
 		onStart: func(ctx context.Context, opts StreamStartOpts) (StreamSession, error) {
@@ -821,7 +822,11 @@ func TestWorkflowRound1Hardening_GatesCandidateHoldAndSlots(t *testing.T) {
 						nonce := extractPromptToken(text, `nonce 必须原样填 "`, `"`)
 						return StreamTurnResult{Text: fmt.Sprintf(`<wf-plan>{"nonce":"%s","summary":"1u","architecture":"arch","features":[{"id":"f1","title":"F1","summary":"","dependsOn":[]}],"units":[{"id":"u1","featureId":"f1","title":"U1","brief":"write h.txt","acceptance":[],"hintPaths":[],"dependsOn":[],"suggestedTests":[]}]}</wf-plan>`, nonce)}, nil
 					case wfRoleDeveloper:
-						_ = os.WriteFile(filepath.Join(opts.WorkDir, "h.txt"), []byte("hello\n"), 0o644)
+						fname := "h.txt"
+						if opts.UnitID != "" && opts.UnitID != "u1" {
+							fname = opts.UnitID + ".txt"
+						}
+						_ = os.WriteFile(filepath.Join(opts.WorkDir, fname), []byte("hello "+opts.UnitID+"\n"), 0o644)
 						tok := extractPromptToken(text, "[WF_DONE:", "]")
 						return StreamTurnResult{Text: fmt.Sprintf("ok [WF_DONE:%s]", tok)}, nil
 					}
@@ -830,6 +835,25 @@ func TestWorkflowRound1Hardening_GatesCandidateHoldAndSlots(t *testing.T) {
 			}, nil
 		},
 		onHeadless: func(ctx context.Context, opts HeadlessReviewOpts) (HeadlessReviewOutput, error) {
+			if opts.Schema == wfDeltaPlanSchemaJSON {
+				n := deltaPlanSeq.Add(1)
+				b, _ := json.Marshal(map[string]any{
+					"summary":            fmt.Sprintf("终验阻断自动补差第 %d 轮", n),
+					"architecture_delta": "",
+					"features":           []map[string]any{},
+					"units": []map[string]any{{
+						"id":              fmt.Sprintf("holdfix%d-u1", n),
+						"featureId":       fmt.Sprintf("gap-r%d", n),
+						"title":           fmt.Sprintf("补齐终验文档 #%d", n),
+						"brief":           "补充文档更新",
+						"acceptance":      []string{"更新文档"},
+						"hintPaths":       []string{},
+						"dependsOn":       []string{},
+						"suggestedTests":  []any{},
+					}},
+				})
+				return HeadlessReviewOutput{StructuredOutput: b}, nil
+			}
 			if strings.Contains(opts.Prompt, "终验合入") {
 				if acceptHold.Load() {
 					b, _ := json.Marshal(map[string]any{

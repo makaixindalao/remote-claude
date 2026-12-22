@@ -695,6 +695,8 @@ func buildPMRequirementsReviewPrompt(task *WorkflowTask, in pmReviewPromptInput)
 			tag = fmt.Sprintf(" [第%d轮复审快修]", u.PMReviewRound)
 		} else if u.Source == "pm_major_replan" {
 			tag = fmt.Sprintf(" [第%d轮复审增量]", u.PMReviewRound)
+		} else if u.Source == "arch_hold_replan" {
+			tag = fmt.Sprintf(" [第%d轮终验补差]", u.PMReviewRound)
 		}
 		fmt.Fprintf(&b, "- [%s] %s%s（状态：%s）\n", u.ID, u.Title, tag, u.Status)
 	}
@@ -735,6 +737,7 @@ type deltaPlanPromptInput struct {
 	PMSummary        string
 	ReplanBrief      string
 	OpenGaps         []WorkflowPMGap
+	ArchSummary      string
 	ArchBlockers     []string
 	HumanNote        string
 	ValidationErr    string
@@ -785,6 +788,9 @@ func buildArchitectDeltaPlanPrompt(task *WorkflowTask, in deltaPlanPromptInput) 
 			}
 		}
 		b.WriteString("\n")
+	}
+	if strings.TrimSpace(in.ArchSummary) != "" {
+		b.WriteString("### 架构终验暂缓结论\n" + strings.TrimSpace(in.ArchSummary) + "\n\n")
 	}
 	if len(in.ArchBlockers) > 0 {
 		b.WriteString("### 架构终验技术阻断项\n")

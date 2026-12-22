@@ -1660,6 +1660,11 @@ const DagUnitNode = memo(function DagUnitNode({ data }: NodeProps<Node<DagUnitNo
               增量 R{unit.pmReviewRound ?? 1}
             </span>
           )}
+          {unit.source === 'arch_hold_replan' && (
+            <span className="shrink-0 rounded bg-(--rc-waiting)/15 px-1 py-0.2 text-[10px] font-medium text-(--rc-waiting)">
+              终验补差 R{unit.pmReviewRound ?? 1}
+            </span>
+          )}
           {unit.featureId && <span className="font-mono text-[10px] opacity-75">{unit.featureId}</span>}
           <span className="truncate">{UNIT_STATUS_LABEL[unit.status] ?? unit.status}</span>
         </div>

@@ -1993,8 +1993,8 @@ function GateActionBar({
     const headline = isPMBudgetHold
       ? `第 ${task.pmReviewRound ?? 1} 轮 PM 需求复审达自动补差上限 · 待人工裁决`
       : isBothHold
-        ? '架构终验技术阻断且 PM 发现需求缺失 · 待人工裁决'
-        : '架构师终验建议暂缓合入 · 待人工裁决'
+        ? '架构终验持续阻断且 PM 仍有需求缺失（达自动补差上限）· 待人工裁决'
+        : '架构师终验持续阻断（已达自动补差上限）· 待人工裁决'
 
     const runAcceptanceAction = async (
       action: 'waive_and_merge' | 'continue_minor_fix' | 'continue_major_replan' | 'reverify',
@@ -3060,6 +3060,11 @@ function RightDispatchBoard({
                             增量 R{u.pmReviewRound ?? 1}
                           </span>
                         )}
+                        {u.source === 'arch_hold_replan' && (
+                          <span className="shrink-0 rounded-full bg-(--rc-waiting)/15 px-1.5 py-0.2 text-[10px] font-medium text-(--rc-waiting) tabular-nums">
+                            终验补差 R{u.pmReviewRound ?? 1}
+                          </span>
+                        )}
                       </div>
                       {u.activity && <div className="mt-0.5 truncate text-muted-foreground">{u.activity}</div>}
                     </div>
@@ -3199,6 +3204,11 @@ function UnitCard({
           {unit.source === 'pm_major_replan' && (
             <div className="mt-0.5 text-[11px] font-medium text-primary tabular-nums">
               第 {unit.pmReviewRound ?? 1} 轮需求复审 · 架构师增量拆解
+            </div>
+          )}
+          {unit.source === 'arch_hold_replan' && (
+            <div className="mt-0.5 text-[11px] font-medium text-(--rc-waiting) tabular-nums">
+              第 {unit.pmReviewRound ?? 1} 轮终验阻断 · 架构师自动补差
             </div>
           )}
           {unit.dependsOn && unit.dependsOn.length > 0 && unit.status === 'waiting_dependencies' && (
@@ -3349,15 +3359,18 @@ function AcceptanceLoopStrip({
 }) {
   const [expanded, setExpanded] = useState(false)
   const pmRound = task.pmReviewRound ?? 0
+  const archHoldUsed = task.archHoldRemediationsUsed ?? 0
+  const archHoldBudget = 2 + (task.archHoldExtraBudget ?? 0)
   const show =
     pmRound > 0 ||
+    archHoldUsed > 0 ||
     task.status === 'final_review' ||
     task.status === 'delta_planning' ||
     (task.status === 'paused' && task.pauseKind === 'hold')
   if (!show) return null
 
   const baseLimit = task.tier === 'fast' ? 0 : (task.roleConfig.maxPmReviewRounds ?? 2)
-  const totalBudget = baseLimit + (task.pmReviewExtraBudget ?? 0)
+  const totalBudget = task.tier === 'fast' ? 0 : baseLimit + (task.pmReviewExtraBudget ?? 0)
   const usedRemediations = task.pmRemediationsUsed ?? 0
   const openBlocking = (task.pmOpenGaps ?? []).filter((g) => g.status === 'open' && g.severity === 'blocking')
   const reviews = task.pmReviews ?? []
@@ -3365,7 +3378,8 @@ function AcceptanceLoopStrip({
 
   const isRunning = task.status === 'final_review' || task.status === 'delta_planning'
   const isHold = task.status === 'paused' && task.pauseKind === 'hold'
-  const isApproved = task.pmReviewVerdict === 'approve' && task.finalVerdict === 'approve'
+  const isApproved =
+    task.finalVerdict === 'approve' && (task.pmReviewVerdict === 'approve' || task.pmReviewVerdict === 'skipped' || task.tier === 'fast')
 
   const statusText =
     task.status === 'final_review'
@@ -3373,15 +3387,15 @@ function AcceptanceLoopStrip({
         ? `第 ${pmRound + 1} 轮终验复审 · 架构师（技术集成）与 PM（需求核对）并行执行中`
         : '架构师技术集成终验中'
       : task.status === 'delta_planning'
-        ? pmRound > 0
+        ? task.deltaAttachToLastPmReview && pmRound > 0
           ? `第 ${pmRound} 轮大需求缺失 · 架构师正在基于集成分支增量拆解`
-          : '架构师正在基于集成分支执行增量补差拆解'
+          : `第 ${Math.max(archHoldUsed, 1)} 轮终验阻断 · 架构师正在基于集成分支自动补差拆解`
         : isHold
           ? task.holdSource === 'pm_budget'
             ? `第 ${pmRound} 轮 PM 需求复审仍有 ${openBlocking.length} 项阻断缺失（自动补差已达上限）`
             : task.holdSource === 'both'
-              ? `架构终验阻断且第 ${pmRound} 轮 PM 复审仍有 ${openBlocking.length} 项缺失`
-              : '架构师终验建议暂缓合入'
+              ? `架构终验持续阻断且第 ${pmRound} 轮 PM 复审仍有 ${openBlocking.length} 项缺失（自动补差已达上限）`
+              : `架构师终验持续阻断（自动补差已达上限 ${archHoldUsed}/${archHoldBudget}）`
           : task.pmReviewVerdict === 'approve'
             ? `第 ${pmRound} 轮 PM 需求复审已通过`
             : task.pmReviewVerdict === 'minor_fix'
@@ -3390,7 +3404,9 @@ function AcceptanceLoopStrip({
                 ? `第 ${pmRound} 轮复审发现大缺失（${openBlocking.length} 项）· 已按架构师增量计划推进`
                 : task.pmReviewVerdict === 'waived'
                   ? `第 ${pmRound} 轮 PM 需求复审剩余项已人工放行`
-                  : '终验复审已记录'
+                  : archHoldUsed > 0
+                    ? `已完成第 ${archHoldUsed} 轮终验阻断自动补差`
+                    : '终验复审已记录'
 
   return (
     <Collapsible open={expanded} onOpenChange={setExpanded} className="shrink-0 border-b bg-muted/15 text-xs">
@@ -3416,9 +3432,14 @@ function AcceptanceLoopStrip({
         </div>
 
         <div className="flex shrink-0 items-center gap-2 text-[11px] text-muted-foreground tabular-nums">
+          {archHoldUsed > 0 && (
+            <span>
+              终验补差 {archHoldUsed}/{archHoldBudget}
+            </span>
+          )}
           {totalBudget > 0 && (
             <span>
-              自动补差 {usedRemediations}/{totalBudget}
+              需求补差 {usedRemediations}/{totalBudget}
             </span>
           )}
           {task.pmReviewArtifactId && (

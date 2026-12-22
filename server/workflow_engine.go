@@ -5745,9 +5745,13 @@ func (h *workflowHub) runIntegrationAndAcceptance(ctx context.Context, taskID st
 		}
 	}
 
-	pmReviewActive := t.RoleConfig.pmReviewLimitForTier(t.Tier) > 0 || t.PMReviewExtraBudget > 0
+	pmReviewActive := t.Tier != wfTierFast && (t.RoleConfig.pmReviewLimitForTier(t.Tier) > 0 || t.PMReviewExtraBudget > 0)
 	nextPMRound := t.PMReviewRound + 1
-	pmBudget := t.RoleConfig.pmReviewLimitForTier(t.Tier) + t.PMReviewExtraBudget
+	pmBudget := 0
+	if t.Tier != wfTierFast {
+		pmBudget = t.RoleConfig.pmReviewLimitForTier(t.Tier) + t.PMReviewExtraBudget
+	}
+	archHoldBudget := wfDefaultArchHoldRemediations + t.ArchHoldExtraBudget
 
 	t, uerr = h.store.update(taskID, 0, func(t *WorkflowTask) error {
 		if ctx.Err() != nil || !h.isCurrentAcceptGen(taskID, acceptGen) {
@@ -5994,22 +5998,39 @@ func (h *workflowHub) runIntegrationAndAcceptance(ctx context.Context, taskID st
 			accMD.WriteString("- " + blk + "\n")
 		}
 	}
+	acceptRound := max(nextPMRound, t.ArchHoldRemediationsUsed+1)
 	accName := "99-acceptance.md"
-	if nextPMRound >= 2 {
-		accName = fmt.Sprintf("99-acceptance-r%d.md", nextPMRound)
+	if acceptRound >= 2 {
+		accName = fmt.Sprintf("99-acceptance-r%d.md", acceptRound)
 	}
-	accArt, _ := h.store.writeArtifact(taskID, "acceptance", accName, "", nextPMRound, "text/markdown; charset=utf-8", []byte(accMD.String()))
+	accArt, _ := h.store.writeArtifact(taskID, "acceptance", accName, "", acceptRound, "text/markdown; charset=utf-8", []byte(accMD.String()))
 
 	// 4. 计算综合处置路径并准备 PM 复审报告
 	now := time.Now().UnixMilli()
+	archHoldAutoRemediate := accDoc.Verdict == "hold" && t.ArchHoldRemediationsUsed < archHoldBudget
 	budgetExhausted := pmReviewActive && pmValid && pmEffVerdict != "approve" && t.PMRemediationsUsed >= pmBudget
 	var pmActionTaken, pmActionDesc string
 	if pmReviewActive && pmValid {
 		usedForReport := t.PMRemediationsUsed
 		switch {
 		case accDoc.Verdict == "hold" && pmEffVerdict != "approve":
-			pmActionTaken = "hold_arch_blocked"
-			pmActionDesc = "架构师同时发现技术集成阻断，已暂停等待人工决策或架构增量补差"
+			if archHoldAutoRemediate {
+				pmActionTaken = "major_replan"
+				pmActionDesc = fmt.Sprintf("架构师同时发现技术集成阻断，已自动移交架构师基于当前集成分支统一执行增量补差（第 %d/%d 轮）", t.ArchHoldRemediationsUsed+1, archHoldBudget)
+				if usedForReport < pmBudget {
+					usedForReport++
+				}
+			} else {
+				pmActionTaken = "hold_arch_blocked"
+				pmActionDesc = fmt.Sprintf("架构师终验持续阻断（自动补差已达上限 %d 轮），已暂停等待人工决策或继续增量补差", archHoldBudget)
+			}
+		case accDoc.Verdict == "hold" && pmEffVerdict == "approve":
+			pmActionTaken = "approve"
+			if archHoldAutoRemediate {
+				pmActionDesc = fmt.Sprintf("需求复审通过（架构师技术集成终验暂缓，已自动交架构师增量补差第 %d/%d 轮后重新验证）", t.ArchHoldRemediationsUsed+1, archHoldBudget)
+			} else {
+				pmActionDesc = fmt.Sprintf("需求复审通过（架构师终验持续阻断且已达自动补差上限 %d 轮，已暂停等待人工裁决）", archHoldBudget)
+			}
 		case pmEffVerdict == "approve":
 			pmActionTaken = "approve"
 			pmActionDesc = "需求复审通过"
@@ -6064,10 +6085,78 @@ func (h *workflowHub) runIntegrationAndAcceptance(ctx context.Context, taskID st
 		}
 	}
 
-	// 5a. 架构师技术集成阻断（hold）：保守暂停并保留双方完整报告（即使同轮 PM 异常也绝不降级为 abnormal）
+	// 5a. 架构师技术集成阻断（hold）：在自动补差预算内自动转交架构师增量补差；超限后再保守暂停等待人工裁决（即使同轮 PM 异常也绝不降级为 abnormal）
 	if accDoc.Verdict == "hold" {
+		if archHoldAutoRemediate {
+			attachPM := pmReviewActive && pmValid && pmEffVerdict != "approve"
+			updated, uerr := h.store.update(taskID, 0, func(t *WorkflowTask) error {
+				if ctx.Err() != nil || !h.isCurrentAcceptGen(taskID, acceptGen) {
+					return errors.New("stale acceptance generation")
+				}
+				if t.Status != wfTaskFinalReview || t.ArchivedAt > 0 {
+					return errors.New("task no longer in final_review")
+				}
+				if accArt != nil {
+					t.AcceptArtifactID = accArt.ID
+					t.Artifacts = append(t.Artifacts, accArt)
+				}
+				if pmArt != nil {
+					t.PMReviewArtifactID = pmArt.ID
+					t.Artifacts = append(t.Artifacts, pmArt)
+				}
+				if pmRoundRec != nil {
+					t.PMReviewRound = nextPMRound
+					t.PMReviewedSHA = lockedIntSHA
+					t.PMReviewVerdict = pmEffVerdict
+					t.PMReviewSummary = strings.TrimSpace(pmDoc.Summary)
+					t.PMOpenGaps = mergedGaps
+					t.PMReviews = append(t.PMReviews, pmRoundRec)
+				}
+				t.ArchHoldRemediationsUsed++
+				if attachPM && t.PMRemediationsUsed < pmBudget {
+					t.PMRemediationsUsed++
+				}
+				t.FinalVerdict = ""
+				t.FinalSummary = accDoc.Summary
+				if len(accDoc.Blockers) > 0 {
+					t.FinalBlockers = accDoc.Blockers
+				} else if attachPM && strings.TrimSpace(accDoc.Summary) != "" {
+					t.FinalBlockers = []string{oneLine(accDoc.Summary, 240)}
+				} else {
+					t.FinalBlockers = nil
+				}
+				t.HoldSource = ""
+				t.PendingDeltaNote = ""
+				t.DeltaAttachToLastPMReview = attachPM
+				t.PMStep = wfPMDone
+				t.ArchitectStep = wfArchDesign
+				t.Status = wfTaskDeltaPlanning
+				t.PausedFromStatus = ""
+				t.PauseKind = ""
+				t.ManualPaused = false
+				t.WaitingReason = ""
+				t.LastError = ""
+				return nil
+			})
+			if uerr != nil || updated == nil {
+				return false
+			}
+			appendFinalMsgs()
+			var sysNote string
+			if attachPM {
+				sysNote = fmt.Sprintf("架构师终验发现 %d 项技术阻断且第 %d 轮 PM 复审发现 %d 项需求缺失，已自动移交架构师基于集成分支统一增量补差（第 %d/%d 轮），完成后自动重新验证。", len(accDoc.Blockers), nextPMRound, blockingCnt, updated.ArchHoldRemediationsUsed, archHoldBudget)
+			} else {
+				sysNote = fmt.Sprintf("架构师终验暂缓合入（%d 项技术阻断），已自动移交架构师基于集成分支执行增量补差（第 %d/%d 轮），完成后自动重新验证。", len(accDoc.Blockers), updated.ArchHoldRemediationsUsed, archHoldBudget)
+			}
+			h.appendMsg(taskID, "architect", WorkflowMsg{
+				ID: "sys-" + randHexStr(8), Role: "system", Text: sysNote, At: time.Now().UnixMilli(),
+			})
+			h.broadcastLatestTask(taskID, updated)
+			return h.runArchitectDeltaPlanning(ctx, taskID, acceptGen)
+		}
+
 		holdSource := "architect"
-		reason := "架构师终验建议暂缓合入：" + oneLine(accDoc.Summary, 200)
+		reason := fmt.Sprintf("架构师终验仍建议暂缓合入（自动补差已达上限 %d 轮）：%s", archHoldBudget, oneLine(accDoc.Summary, 180))
 		if len(accDoc.Blockers) > 0 {
 			reason += "（阻断项：" + strings.Join(accDoc.Blockers, "；") + "）"
 		}
@@ -6117,7 +6206,7 @@ func (h *workflowHub) runIntegrationAndAcceptance(ctx context.Context, taskID st
 		if uerr == nil && updated != nil {
 			appendFinalMsgs()
 			updated = h.broadcastLatestTask(taskID, updated)
-			h.notifyWorkflow(updated, "waiting", "", "终验建议暂缓合入 · "+updated.Title, reason, "accept:hold:"+lockedIntSHA)
+			h.notifyWorkflow(updated, "waiting", "", "终验持续阻断待人工裁决 · "+updated.Title, reason, "accept:hold:"+lockedIntSHA)
 		}
 		return false
 	}
@@ -6355,9 +6444,19 @@ func (h *workflowHub) runArchitectDeltaPlanning(ctx context.Context, taskID stri
 		return false
 	}
 	attachPM := task.DeltaAttachToLastPMReview
-	round := max(task.PMReviewRound, 1)
+	deltaSeq := 1
+	for _, a := range task.Artifacts {
+		if a != nil && a.Kind == "delta_plan" {
+			deltaSeq++
+		}
+	}
+	round := max(task.PMReviewRound, task.ArchHoldRemediationsUsed, deltaSeq, 1)
 
-	archTok := h.beginChannelActivity(taskID, "architect", fmt.Sprintf("第 %d 轮缺失增量规划中", round))
+	archActivity := fmt.Sprintf("第 %d 轮终验阻断增量补差规划中", max(task.ArchHoldRemediationsUsed, 1))
+	if attachPM {
+		archActivity = fmt.Sprintf("第 %d 轮缺失增量规划中", max(task.PMReviewRound, 1))
+	}
+	archTok := h.beginChannelActivity(taskID, "architect", archActivity)
 	defer h.clearChannelActivity(taskID, "architect", archTok)
 
 	intDir, lockedIntSHA, err := h.git.createIntegrationWorktree(ctx, h.s.cfg.Root, task.ProjectPath, task.Project, task.ShortID, task.IntegrationBranch)
@@ -6396,7 +6495,7 @@ func (h *workflowHub) runArchitectDeltaPlanning(ctx context.Context, taskID stri
 	fallbackFeatID := nextUniquePlanID(featSlugs, fmt.Sprintf("gap-r%d", round))
 	suggestedUnitPre := fmt.Sprintf("gap%d-u", round)
 
-	var pmSummary, replanBrief string
+	var pmSummary, replanBrief, archSummary string
 	var openGaps []WorkflowPMGap
 	if attachPM {
 		pmSummary = task.PMReviewSummary
@@ -6404,6 +6503,9 @@ func (h *workflowHub) runArchitectDeltaPlanning(ctx context.Context, taskID stri
 		if len(task.PMReviews) > 0 {
 			replanBrief = task.PMReviews[len(task.PMReviews)-1].ReplanBrief
 		}
+	}
+	if !attachPM || len(task.FinalBlockers) > 0 {
+		archSummary = task.FinalSummary
 	}
 
 	var deltaPlan DeltaPlanDoc
@@ -6421,6 +6523,7 @@ func (h *workflowHub) runArchitectDeltaPlanning(ctx context.Context, taskID stri
 			PMSummary:        pmSummary,
 			ReplanBrief:      replanBrief,
 			OpenGaps:         openGaps,
+			ArchSummary:      archSummary,
 			ArchBlockers:     task.FinalBlockers,
 			HumanNote:        task.PendingDeltaNote,
 			ValidationErr:    lastValErr,
@@ -6577,11 +6680,11 @@ func (h *workflowHub) runArchitectDeltaPlanning(ctx context.Context, taskID stri
 			})
 		}
 
-		unitSource := ""
-		unitPMRound := 0
+		unitSource := "arch_hold_replan"
+		unitPMRound := max(t.ArchHoldRemediationsUsed, 1)
 		if t.DeltaAttachToLastPMReview {
 			unitSource = "pm_major_replan"
-			unitPMRound = round
+			unitPMRound = max(t.PMReviewRound, 1)
 		}
 		spawned := make([]string, 0, len(deltaPlan.Units))
 		for _, u := range deltaPlan.Units {
@@ -6863,6 +6966,10 @@ func (h *workflowHub) acceptanceAction(ctx context.Context, taskID string, req A
 				t.PMReviewExtraBudget++
 				t.PMRemediationsUsed++
 				t.PMReviews[len(t.PMReviews)-1].ActionTaken = "major_replan"
+			}
+			if t.HoldSource == "architect" || t.HoldSource == "both" {
+				t.ArchHoldExtraBudget++
+				t.ArchHoldRemediationsUsed++
 			}
 			t.PendingDeltaNote = strings.TrimSpace(req.Note)
 			t.FinalVerdict = ""

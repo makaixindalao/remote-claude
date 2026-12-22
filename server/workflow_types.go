@@ -451,10 +451,11 @@ func (c WorkflowPresetConfig) guardianConfig() GuardianConfig {
 }
 
 const (
-	wfDefaultArchInterventions = 3
-	wfMaxArchInterventions     = 10
-	wfDefaultPMReviewRounds    = 2
-	wfMaxPMReviewRounds        = 5
+	wfDefaultArchInterventions    = 3
+	wfMaxArchInterventions        = 10
+	wfDefaultPMReviewRounds       = 2
+	wfMaxPMReviewRounds           = 5
+	wfDefaultArchHoldRemediations = 2
 )
 
 // archInterventionLimit 返回单元可用的架构师兜底介入次数；未配置时按默认值启用，0 表示关闭。
@@ -710,8 +711,10 @@ type WorkflowTask struct {
 	FinalVerdict        string                   `json:"finalVerdict,omitempty"` // approve | hold
 	FinalSummary        string                   `json:"finalSummary,omitempty"`
 	FinalBlockers       []string                 `json:"finalBlockers,omitempty"`
-	HoldSource          string                   `json:"holdSource,omitempty"` // architect | pm_budget | both
-	PMReviewRound       int                      `json:"pmReviewRound,omitempty"`
+	HoldSource                string                   `json:"holdSource,omitempty"` // architect | pm_budget | both
+	ArchHoldRemediationsUsed  int                      `json:"archHoldRemediationsUsed,omitempty"`
+	ArchHoldExtraBudget       int                      `json:"archHoldExtraBudget,omitempty"`
+	PMReviewRound             int                      `json:"pmReviewRound,omitempty"`
 	PMRemediationsUsed  int                      `json:"pmRemediationsUsed,omitempty"`
 	PMReviewExtraBudget int                      `json:"pmReviewExtraBudget,omitempty"`
 	PMReviewVerdict     string                   `json:"pmReviewVerdict,omitempty"` // approve | minor_fix | major_replan | skipped | waived
@@ -808,7 +811,7 @@ type WorkflowUnit struct {
 	SuggestedTests     []CommandStep      `json:"suggestedTests,omitempty"`
 	ApprovedTests      []CommandStep      `json:"approvedTests,omitempty"` // 经人工审批后可执行
 	DevOverride        *RoleEndpoint      `json:"devOverride,omitempty"`
-	Source             string             `json:"source,omitempty"`        // ""(初始计划) | pm_minor_fix | pm_major_replan
+	Source             string             `json:"source,omitempty"`        // ""(初始计划) | pm_minor_fix | pm_major_replan | arch_hold_replan
 	PMReviewRound      int                `json:"pmReviewRound,omitempty"` // 触发本补差单元的 PM 需求复审轮次
 	Status             string             `json:"status"`                  // wfUnit*
 	ActiveActor        string             `json:"activeActor"`             // none | developer | tester | reviewer | architect | system | human

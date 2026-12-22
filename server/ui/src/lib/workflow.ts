@@ -227,7 +227,7 @@ export type WorkflowUnit = {
   suggestedTests?: CommandStep[]
   approvedTests?: CommandStep[]
   devOverride?: RoleEndpoint
-  source?: 'pm_minor_fix' | 'pm_major_replan' | ''
+  source?: 'pm_minor_fix' | 'pm_major_replan' | 'arch_hold_replan' | ''
   pmReviewRound?: number
   status: string
   activeActor: string
@@ -353,6 +353,8 @@ export type WorkflowTask = {
   finalSummary?: string
   finalBlockers?: string[]
   holdSource?: 'architect' | 'pm_budget' | 'both' | ''
+  archHoldRemediationsUsed?: number
+  archHoldExtraBudget?: number
   pmReviewRound?: number
   pmRemediationsUsed?: number
   pmReviewExtraBudget?: number
@@ -363,6 +365,7 @@ export type WorkflowTask = {
   pmOpenGaps?: WorkflowPMGap[]
   pmReviews?: WorkflowPMReviewRound[]
   pendingDeltaNote?: string
+  deltaAttachToLastPmReview?: boolean
   cleanupWarning?: string
   planDigest?: string
   roleConfig: WorkflowPresetConfig

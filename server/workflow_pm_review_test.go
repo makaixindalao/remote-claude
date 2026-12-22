@@ -839,8 +839,10 @@ func TestWorkflowPMReview_FastTierSkipsAndDeltaPlanningRecovery(t *testing.T) {
 func TestWorkflowPMReview_Round1ReviewHardeningRegressions(t *testing.T) {
 	ctx := context.Background()
 
-	// 1. P1-3：架构师返回有效 hold 且同轮 PM 报错时，必须优先落库架构师 hold，绝不降级为 abnormal 让 Guardian 自动恢复
+	// 1. P1-3 + hold 自动补差：架构师返回有效 hold 且同轮 PM 报错时，预算内应自动交架构师增量补差（绝不因 PM 报错降级为 abnormal），
+	// 达到自动补差上限后仍持续 hold 时必须落库为架构师 wfPauseHold（而非 abnormal 让 Guardian 自动恢复）
 	rcRoot, _ := initTempWorkflowRepo(t)
+	var archHoldDeltaSeq atomic.Int32
 	factoryArchHold := &mockRunnerFactory{
 		onStart: func(ctx context.Context, opts StreamStartOpts) (StreamSession, error) {
 			return &mockStreamSession{
@@ -854,7 +856,11 @@ func TestWorkflowPMReview_Round1ReviewHardeningRegressions(t *testing.T) {
 						nonce := extractPromptToken(text, `nonce 必须原样填 "`, `"`)
 						return StreamTurnResult{Text: fmt.Sprintf(`<wf-plan>{"nonce":"%s","summary":"1u","architecture":"arch","features":[{"id":"f1","title":"F1","summary":"","dependsOn":[]}],"units":[{"id":"u1","featureId":"f1","title":"U1","brief":"u1","acceptance":[],"hintPaths":[],"dependsOn":[],"suggestedTests":[]}]}</wf-plan>`, nonce)}, nil
 					case wfRoleDeveloper:
-						_ = os.WriteFile(filepath.Join(opts.WorkDir, "u1.txt"), []byte("ok\n"), 0o644)
+						fname := "u1.txt"
+						if opts.UnitID != "" {
+							fname = opts.UnitID + ".txt"
+						}
+						_ = os.WriteFile(filepath.Join(opts.WorkDir, fname), []byte("ok "+opts.UnitID+"\n"), 0o644)
 						tok := extractPromptToken(text, "[WF_DONE:", "]")
 						return StreamTurnResult{Text: fmt.Sprintf("ok [WF_DONE:%s]", tok)}, nil
 					}
@@ -863,6 +869,25 @@ func TestWorkflowPMReview_Round1ReviewHardeningRegressions(t *testing.T) {
 			}, nil
 		},
 		onHeadless: func(ctx context.Context, opts HeadlessReviewOpts) (HeadlessReviewOutput, error) {
+			if opts.Schema == wfDeltaPlanSchemaJSON {
+				n := archHoldDeltaSeq.Add(1)
+				b, _ := json.Marshal(map[string]any{
+					"summary":            fmt.Sprintf("自动补差架构阻断 #%d", n),
+					"architecture_delta": "",
+					"features":           []map[string]any{},
+					"units": []map[string]any{{
+						"id":             fmt.Sprintf("ahold%d-u1", n),
+						"featureId":      fmt.Sprintf("gap-r%d", n),
+						"title":          fmt.Sprintf("修复跨模块契约 #%d", n),
+						"brief":          "修复跨模块接口签名",
+						"acceptance":     []string{"契约一致"},
+						"hintPaths":      []string{},
+						"dependsOn":      []string{},
+						"suggestedTests": []any{},
+					}},
+				})
+				return HeadlessReviewOutput{StructuredOutput: b}, nil
+			}
 			if opts.Schema == wfPMReviewSchemaJSON {
 				return HeadlessReviewOutput{}, errors.New("pm timeout")
 			}
@@ -893,13 +918,16 @@ func TestWorkflowPMReview_Round1ReviewHardeningRegressions(t *testing.T) {
 	if _, err := s.workflows.confirmSpec(task.ID, ConfirmSpecReq{ExpectedVersion: cur.Version, SpecText: "spec"}); err != nil {
 		t.Fatal(err)
 	}
-	waitUntil(t, 10*time.Second, func() bool {
+	waitUntil(t, 15*time.Second, func() bool {
 		c, _ := s.workflows.store.get(task.ID)
 		return c.Status == wfTaskPaused
 	})
 	held, _ := s.workflows.store.get(task.ID)
 	if held.PauseKind != wfPauseHold || held.FinalVerdict != "hold" || held.HoldSource != "architect" || len(held.FinalBlockers) != 1 {
 		t.Fatalf("architect hold must take precedence over parallel PM error: kind=%s verdict=%s source=%s blockers=%v", held.PauseKind, held.FinalVerdict, held.HoldSource, held.FinalBlockers)
+	}
+	if held.ArchHoldRemediationsUsed != wfDefaultArchHoldRemediations || archHoldDeltaSeq.Load() != wfDefaultArchHoldRemediations {
+		t.Fatalf("expected %d auto-remediations before stop-loss hold, got used=%d deltaCalls=%d", wfDefaultArchHoldRemediations, held.ArchHoldRemediationsUsed, archHoldDeltaSeq.Load())
 	}
 	if isTaskGuardianResumable(held) {
 		t.Fatal("architect hold with parallel PM error must NOT become Guardian-resumable")
@@ -1181,4 +1209,449 @@ drainLoop:
 	close(blockAccept)
 	_ = s.workflows.cancelAcceptancePipeline(task.ID)
 	s.workflows.factory = origFactory2
+}
+
+func TestWorkflowPMReview_ArchHoldAutoRemediationAndFastTierNoPMReview(t *testing.T) {
+	ctx := context.Background()
+
+	// A. Standard 档：R1 架构师 hold + PM approve → 全自动进 delta_planning 补差（不消费 PM 补差额度）→ R2 双方通过直达 awaiting_merge
+	t.Run("standard arch hold auto-remediates without manual click", func(t *testing.T) {
+		rcRoot, _ := initTempWorkflowRepo(t)
+		var accCalls, pmCalls, deltaCalls atomic.Int32
+		var sawArchSummary atomic.Bool
+		factory := &mockRunnerFactory{
+			onStart: func(ctx context.Context, opts StreamStartOpts) (StreamSession, error) {
+				return &mockStreamSession{
+					sid:     "s-" + opts.Role + "-" + opts.UnitID,
+					workDir: opts.WorkDir,
+					onTurn: func(ctx context.Context, text string) (StreamTurnResult, error) {
+						switch opts.Role {
+						case wfRolePM:
+							return StreamTurnResult{Text: "spec"}, nil
+						case wfRoleArchitect:
+							nonce := extractPromptToken(text, `nonce 必须原样填 "`, `"`)
+							return StreamTurnResult{Text: fmt.Sprintf(`<wf-plan>{"nonce":"%s","summary":"1u","architecture":"arch","features":[{"id":"f1","title":"F1","summary":"","dependsOn":[]}],"units":[{"id":"u1","featureId":"f1","title":"U1","brief":"u1","acceptance":[],"hintPaths":[],"dependsOn":[],"suggestedTests":[]}]}</wf-plan>`, nonce)}, nil
+						case wfRoleDeveloper:
+							fname := "u1.txt"
+							if opts.UnitID != "" {
+								fname = opts.UnitID + ".txt"
+							}
+							_ = os.WriteFile(filepath.Join(opts.WorkDir, fname), []byte("ok "+opts.UnitID+"\n"), 0o644)
+							tok := extractPromptToken(text, "[WF_DONE:", "]")
+							return StreamTurnResult{Text: fmt.Sprintf("ok [WF_DONE:%s]", tok)}, nil
+						}
+						return StreamTurnResult{Text: "ok"}, nil
+					},
+				}, nil
+			},
+			onHeadless: func(ctx context.Context, opts HeadlessReviewOpts) (HeadlessReviewOutput, error) {
+				switch opts.Schema {
+				case finalAcceptanceSchema:
+					if accCalls.Add(1) == 1 {
+						b, _ := json.Marshal(map[string]any{
+							"verdict":  "hold",
+							"summary":  "集成入口尚未串联",
+							"blockers": []string{"路由未注册新接口"},
+						})
+						return HeadlessReviewOutput{StructuredOutput: b}, nil
+					}
+					return mockApproveHeadlessJSON(opts), nil
+				case wfPMReviewSchemaJSON:
+					pmCalls.Add(1)
+					return mockApproveHeadlessJSON(opts), nil
+				case wfDeltaPlanSchemaJSON:
+					deltaCalls.Add(1)
+					if strings.Contains(opts.Prompt, "集成入口尚未串联") && strings.Contains(opts.Prompt, "路由未注册新接口") {
+						sawArchSummary.Store(true)
+					}
+					b, _ := json.Marshal(map[string]any{
+						"summary":            "补齐集成路由注册",
+						"architecture_delta": "补齐路由挂载",
+						"features":           []map[string]any{},
+						"units": []map[string]any{{
+							"id":             "hold1-u1",
+							"featureId":      "gap-r1",
+							"title":          "挂载路由入口",
+							"brief":          "注册路由",
+							"acceptance":     []string{"路由可用"},
+							"hintPaths":      []string{},
+							"dependsOn":      []string{},
+							"suggestedTests": []any{},
+						}},
+					})
+					return HeadlessReviewOutput{StructuredOutput: b}, nil
+				default:
+					return mockApproveHeadlessJSON(opts), nil
+				}
+			},
+		}
+		s := newTestWorkflowServer(t, rcRoot, factory)
+		preset := defaultWorkflowPreset()
+		preset.RequirePlanApproval = false
+		preset.Reviewers = []ReviewerSlot{{ID: "r1", Name: "R1", Enabled: true, Role: RoleEndpoint{Agent: agentCodex}}}
+		task, err := s.workflows.createTask(ctx, CreateWorkflowReq{Project: "demo-app", Prompt: "hold auto fix", RoleConfig: &preset})
+		if err != nil {
+			t.Fatal(err)
+		}
+		waitUntil(t, 5*time.Second, func() bool {
+			c, _ := s.workflows.store.get(task.ID)
+			return c.Status == wfTaskAwaitingConfirm
+		})
+		cur, _ := s.workflows.store.get(task.ID)
+		if _, err := s.workflows.confirmSpec(task.ID, ConfirmSpecReq{ExpectedVersion: cur.Version, SpecText: "spec"}); err != nil {
+			t.Fatal(err)
+		}
+		waitUntil(t, 12*time.Second, func() bool {
+			c, _ := s.workflows.store.get(task.ID)
+			return c.Status == wfTaskAwaitingMerge
+		})
+		done, _ := s.workflows.store.get(task.ID)
+		if !sawArchSummary.Load() {
+			t.Fatal("expected delta planner prompt to receive architect hold summary and blockers")
+		}
+		if accCalls.Load() != 2 || pmCalls.Load() != 2 || deltaCalls.Load() != 1 {
+			t.Fatalf("unexpected call counts: acc=%d pm=%d delta=%d", accCalls.Load(), pmCalls.Load(), deltaCalls.Load())
+		}
+		if done.ArchHoldRemediationsUsed != 1 || done.PMRemediationsUsed != 0 {
+			t.Fatalf("pure arch hold auto-fix must not consume PM remediation budget: archUsed=%d pmUsed=%d", done.ArchHoldRemediationsUsed, done.PMRemediationsUsed)
+		}
+		if len(done.Units) != 2 || done.Units[1].Source != "arch_hold_replan" || done.Units[1].PMReviewRound != 1 {
+			t.Fatalf("expected 2nd unit sourced from arch_hold_replan R1, got %+v", done.Units)
+		}
+	})
+
+	// B. Standard 档：R1 架构师 hold + PM 发现阻断缺口（both）→ 自动合并为一次架构增量补差 → R2 双方通过直达 awaiting_merge
+	t.Run("standard both hold and pm gaps unified auto-remediation", func(t *testing.T) {
+		rcRoot, _ := initTempWorkflowRepo(t)
+		var accCalls, pmCalls, deltaCalls atomic.Int32
+		factory := &mockRunnerFactory{
+			onStart: func(ctx context.Context, opts StreamStartOpts) (StreamSession, error) {
+				return &mockStreamSession{
+					sid:     "s-" + opts.Role + "-" + opts.UnitID,
+					workDir: opts.WorkDir,
+					onTurn: func(ctx context.Context, text string) (StreamTurnResult, error) {
+						switch opts.Role {
+						case wfRolePM:
+							return StreamTurnResult{Text: "spec"}, nil
+						case wfRoleArchitect:
+							nonce := extractPromptToken(text, `nonce 必须原样填 "`, `"`)
+							return StreamTurnResult{Text: fmt.Sprintf(`<wf-plan>{"nonce":"%s","summary":"1u","architecture":"arch","features":[{"id":"f1","title":"F1","summary":"","dependsOn":[]}],"units":[{"id":"u1","featureId":"f1","title":"U1","brief":"u1","acceptance":[],"hintPaths":[],"dependsOn":[],"suggestedTests":[]}]}</wf-plan>`, nonce)}, nil
+						case wfRoleDeveloper:
+							fname := "u1.txt"
+							if opts.UnitID != "" {
+								fname = opts.UnitID + ".txt"
+							}
+							_ = os.WriteFile(filepath.Join(opts.WorkDir, fname), []byte("ok "+opts.UnitID+"\n"), 0o644)
+							tok := extractPromptToken(text, "[WF_DONE:", "]")
+							return StreamTurnResult{Text: fmt.Sprintf("ok [WF_DONE:%s]", tok)}, nil
+						}
+						return StreamTurnResult{Text: "ok"}, nil
+					},
+				}, nil
+			},
+			onHeadless: func(ctx context.Context, opts HeadlessReviewOpts) (HeadlessReviewOutput, error) {
+				switch opts.Schema {
+				case finalAcceptanceSchema:
+					if accCalls.Add(1) == 1 {
+						b, _ := json.Marshal(map[string]any{
+							"verdict":  "hold",
+							"summary":  "集成构建存在接口不匹配",
+							"blockers": []string{"导出类型未对齐"},
+						})
+						return HeadlessReviewOutput{StructuredOutput: b}, nil
+					}
+					return mockApproveHeadlessJSON(opts), nil
+				case wfPMReviewSchemaJSON:
+					if pmCalls.Add(1) == 1 {
+						b, _ := json.Marshal(map[string]any{
+							"verdict":         "minor_fix",
+							"summary":         "缺少导出按钮",
+							"gap_resolutions": []any{},
+							"gaps": []map[string]any{{
+								"severity": "blocking",
+								"title":    "缺少 CSV 导出按钮",
+								"spec_ref": "导出需求",
+								"evidence": "页面无导出按钮",
+								"fix_hint": "补上按钮",
+							}},
+							"fix_brief":      "补上导出按钮",
+							"fix_acceptance": []string{"支持导出 CSV"},
+							"replan_brief":   "",
+						})
+						return HeadlessReviewOutput{StructuredOutput: b}, nil
+					}
+					b, _ := json.Marshal(map[string]any{
+						"verdict": "approve",
+						"summary": "全部缺口已修复",
+						"gap_resolutions": []map[string]any{{
+							"gapId":  "GAP-001",
+							"status": "fixed",
+							"note":   "已补齐导出按钮",
+						}},
+						"gaps":           []any{},
+						"fix_brief":      "",
+						"fix_acceptance": []string{},
+						"replan_brief":   "",
+					})
+					return HeadlessReviewOutput{StructuredOutput: b}, nil
+				case wfDeltaPlanSchemaJSON:
+					deltaCalls.Add(1)
+					b, _ := json.Marshal(map[string]any{
+						"summary":            "统一修复类型对齐与导出按钮",
+						"architecture_delta": "",
+						"features":           []map[string]any{},
+						"units": []map[string]any{{
+							"id":             "both1-u1",
+							"featureId":      "gap-r1",
+							"title":          "对齐类型并补齐导出按钮",
+							"brief":          "一并补齐技术阻断与需求缺口",
+							"acceptance":     []string{"导出与类型均就绪"},
+							"hintPaths":      []string{},
+							"dependsOn":      []string{},
+							"suggestedTests": []any{},
+						}},
+					})
+					return HeadlessReviewOutput{StructuredOutput: b}, nil
+				default:
+					return mockApproveHeadlessJSON(opts), nil
+				}
+			},
+		}
+		s := newTestWorkflowServer(t, rcRoot, factory)
+		preset := defaultWorkflowPreset()
+		preset.RequirePlanApproval = false
+		preset.Reviewers = []ReviewerSlot{{ID: "r1", Name: "R1", Enabled: true, Role: RoleEndpoint{Agent: agentCodex}}}
+		task, err := s.workflows.createTask(ctx, CreateWorkflowReq{Project: "demo-app", Prompt: "both auto fix", RoleConfig: &preset})
+		if err != nil {
+			t.Fatal(err)
+		}
+		waitUntil(t, 5*time.Second, func() bool {
+			c, _ := s.workflows.store.get(task.ID)
+			return c.Status == wfTaskAwaitingConfirm
+		})
+		cur, _ := s.workflows.store.get(task.ID)
+		if _, err := s.workflows.confirmSpec(task.ID, ConfirmSpecReq{ExpectedVersion: cur.Version, SpecText: "spec"}); err != nil {
+			t.Fatal(err)
+		}
+		waitUntil(t, 12*time.Second, func() bool {
+			c, _ := s.workflows.store.get(task.ID)
+			return c.Status == wfTaskAwaitingMerge
+		})
+		done, _ := s.workflows.store.get(task.ID)
+		if done.ArchHoldRemediationsUsed != 1 || done.PMRemediationsUsed != 1 || deltaCalls.Load() != 1 {
+			t.Fatalf("expected unified 1-round delta fix for both hold+pm gaps: archUsed=%d pmUsed=%d delta=%d", done.ArchHoldRemediationsUsed, done.PMRemediationsUsed, deltaCalls.Load())
+		}
+		if len(done.PMReviews) != 2 || done.PMReviews[0].ActionTaken != "major_replan" || len(done.PMReviews[0].SpawnedUnitIDs) != 1 {
+			t.Fatalf("expected R1 PM review attached to unified delta unit, got %+v", done.PMReviews)
+		}
+	})
+
+	// C. Fast 极速档：绝不触发 PM 需求复审（pmCalls==0），但架构师终验 hold 仍自动增量补差并直达 awaiting_merge
+	t.Run("fast tier skips PM review while arch hold still auto-remediates", func(t *testing.T) {
+		rcRoot, _ := initTempWorkflowRepo(t)
+		var accCalls, pmCalls, deltaCalls atomic.Int32
+		factory := &mockRunnerFactory{
+			onStart: func(ctx context.Context, opts StreamStartOpts) (StreamSession, error) {
+				return &mockStreamSession{
+					sid:     "s-" + opts.Role + "-" + opts.UnitID,
+					workDir: opts.WorkDir,
+					onTurn: func(ctx context.Context, text string) (StreamTurnResult, error) {
+						switch opts.Role {
+						case wfRolePM:
+							return StreamTurnResult{Text: "spec"}, nil
+						case wfRoleArchitect:
+							nonce := extractPromptToken(text, `nonce 必须原样填 "`, `"`)
+							return StreamTurnResult{Text: fmt.Sprintf(`<wf-plan>{"nonce":"%s","summary":"1u","architecture":"arch","features":[{"id":"f1","title":"F1","summary":"","dependsOn":[]}],"units":[{"id":"u1","featureId":"f1","title":"U1","brief":"u1","acceptance":[],"hintPaths":[],"dependsOn":[],"suggestedTests":[]}]}</wf-plan>`, nonce)}, nil
+						case wfRoleDeveloper:
+							fname := "u1.txt"
+							if opts.UnitID != "" {
+								fname = opts.UnitID + ".txt"
+							}
+							_ = os.WriteFile(filepath.Join(opts.WorkDir, fname), []byte("fast "+opts.UnitID+"\n"), 0o644)
+							tok := extractPromptToken(text, "[WF_DONE:", "]")
+							return StreamTurnResult{Text: fmt.Sprintf("ok [WF_DONE:%s]", tok)}, nil
+						}
+						return StreamTurnResult{Text: "ok"}, nil
+					},
+				}, nil
+			},
+			onHeadless: func(ctx context.Context, opts HeadlessReviewOpts) (HeadlessReviewOutput, error) {
+				switch opts.Schema {
+				case finalAcceptanceSchema:
+					if accCalls.Add(1) == 1 {
+						b, _ := json.Marshal(map[string]any{
+							"verdict":  "hold",
+							"summary":  "fast 档位检测到边界空指针",
+							"blockers": []string{"未判空"},
+						})
+						return HeadlessReviewOutput{StructuredOutput: b}, nil
+					}
+					return mockApproveHeadlessJSON(opts), nil
+				case wfPMReviewSchemaJSON:
+					pmCalls.Add(1)
+					return mockApproveHeadlessJSON(opts), nil
+				case wfDeltaPlanSchemaJSON:
+					n := deltaCalls.Add(1)
+					b, _ := json.Marshal(map[string]any{
+						"summary":            "修复边界空指针",
+						"architecture_delta": "",
+						"features":           []map[string]any{},
+						"units": []map[string]any{{
+							"id":             fmt.Sprintf("fastfix%d-u1", n),
+							"featureId":      fmt.Sprintf("gap-r%d", n),
+							"title":          "补充判空逻辑",
+							"brief":          "加上判空保护",
+							"acceptance":     []string{"空输入不崩溃"},
+							"hintPaths":      []string{},
+							"dependsOn":      []string{},
+							"suggestedTests": []any{},
+						}},
+					})
+					return HeadlessReviewOutput{StructuredOutput: b}, nil
+				default:
+					return mockApproveHeadlessJSON(opts), nil
+				}
+			},
+		}
+		s := newTestWorkflowServer(t, rcRoot, factory)
+		preset := defaultWorkflowPreset()
+		preset.RequirePlanApproval = false
+		preset.Reviewers = []ReviewerSlot{{ID: "r1", Name: "R1", Enabled: true, Role: RoleEndpoint{Agent: agentCodex}}}
+		task, err := s.workflows.createTask(ctx, CreateWorkflowReq{Project: "demo-app", Prompt: "fast hold auto fix", Tier: wfTierFast, RoleConfig: &preset})
+		if err != nil {
+			t.Fatal(err)
+		}
+		waitUntil(t, 5*time.Second, func() bool {
+			c, _ := s.workflows.store.get(task.ID)
+			return c.Status == wfTaskAwaitingConfirm
+		})
+		cur, _ := s.workflows.store.get(task.ID)
+		if _, err := s.workflows.confirmSpec(task.ID, ConfirmSpecReq{ExpectedVersion: cur.Version, SpecText: "spec", Tier: wfTierFast}); err != nil {
+			t.Fatal(err)
+		}
+		waitUntil(t, 12*time.Second, func() bool {
+			c, _ := s.workflows.store.get(task.ID)
+			return c.Status == wfTaskAwaitingMerge
+		})
+		done, _ := s.workflows.store.get(task.ID)
+		if pmCalls.Load() != 0 || done.PMReviewVerdict != "skipped" || done.PMReviewRound != 0 {
+			t.Fatalf("fast tier must skip PM review completely: pmCalls=%d verdict=%s round=%d", pmCalls.Load(), done.PMReviewVerdict, done.PMReviewRound)
+		}
+		if accCalls.Load() != 2 || deltaCalls.Load() != 1 || done.ArchHoldRemediationsUsed != 1 {
+			t.Fatalf("fast tier should still auto-remediate arch hold: acc=%d delta=%d archUsed=%d", accCalls.Load(), deltaCalls.Load(), done.ArchHoldRemediationsUsed)
+		}
+		// 校验两轮验收报告产物名不覆盖（99-acceptance.md 与 99-acceptance-r2.md）
+		accNames := map[string]bool{}
+		for _, a := range done.Artifacts {
+			if a.Kind == "acceptance" {
+				accNames[a.Name] = true
+			}
+		}
+		if !accNames["99-acceptance.md"] || !accNames["99-acceptance-r2.md"] {
+			t.Fatalf("expected non-overlapping acceptance artifact names across fast hold remediation, got %+v", accNames)
+		}
+	})
+
+	// D. 架构师 hold 连续超限止损后，人工点击 continue_major_replan 仅追加 1 轮额度；若仍 hold 则再次暂停不无限循环
+	t.Run("arch hold stop-loss and single extra round grant on continue_major_replan", func(t *testing.T) {
+		rcRoot, _ := initTempWorkflowRepo(t)
+		var deltaCalls atomic.Int32
+		factory := &mockRunnerFactory{
+			onStart: func(ctx context.Context, opts StreamStartOpts) (StreamSession, error) {
+				return &mockStreamSession{
+					sid:     "s-" + opts.Role + "-" + opts.UnitID,
+					workDir: opts.WorkDir,
+					onTurn: func(ctx context.Context, text string) (StreamTurnResult, error) {
+						switch opts.Role {
+						case wfRolePM:
+							return StreamTurnResult{Text: "spec"}, nil
+						case wfRoleArchitect:
+							nonce := extractPromptToken(text, `nonce 必须原样填 "`, `"`)
+							return StreamTurnResult{Text: fmt.Sprintf(`<wf-plan>{"nonce":"%s","summary":"1u","architecture":"arch","features":[{"id":"f1","title":"F1","summary":"","dependsOn":[]}],"units":[{"id":"u1","featureId":"f1","title":"U1","brief":"u1","acceptance":[],"hintPaths":[],"dependsOn":[],"suggestedTests":[]}]}</wf-plan>`, nonce)}, nil
+						case wfRoleDeveloper:
+							fname := "u1.txt"
+							if opts.UnitID != "" {
+								fname = opts.UnitID + ".txt"
+							}
+							_ = os.WriteFile(filepath.Join(opts.WorkDir, fname), []byte("v "+opts.UnitID+"\n"), 0o644)
+							tok := extractPromptToken(text, "[WF_DONE:", "]")
+							return StreamTurnResult{Text: fmt.Sprintf("ok [WF_DONE:%s]", tok)}, nil
+						}
+						return StreamTurnResult{Text: "ok"}, nil
+					},
+				}, nil
+			},
+			onHeadless: func(ctx context.Context, opts HeadlessReviewOpts) (HeadlessReviewOutput, error) {
+				switch opts.Schema {
+				case finalAcceptanceSchema:
+					b, _ := json.Marshal(map[string]any{
+						"verdict":  "hold",
+						"summary":  "持续存在底层架构冲突",
+						"blockers": []string{"锁序未收敛"},
+					})
+					return HeadlessReviewOutput{StructuredOutput: b}, nil
+				case wfDeltaPlanSchemaJSON:
+					n := deltaCalls.Add(1)
+					b, _ := json.Marshal(map[string]any{
+						"summary":            fmt.Sprintf("尝试修复 #%d", n),
+						"architecture_delta": "",
+						"features":           []map[string]any{},
+						"units": []map[string]any{{
+							"id":             fmt.Sprintf("stop%d-u1", n),
+							"featureId":      fmt.Sprintf("gap-r%d", n),
+							"title":          fmt.Sprintf("补差 #%d", n),
+							"brief":          "尝试解决锁序",
+							"acceptance":     []string{"无死锁"},
+							"hintPaths":      []string{},
+							"dependsOn":      []string{},
+							"suggestedTests": []any{},
+						}},
+					})
+					return HeadlessReviewOutput{StructuredOutput: b}, nil
+				default:
+					return mockApproveHeadlessJSON(opts), nil
+				}
+			},
+		}
+		s := newTestWorkflowServer(t, rcRoot, factory)
+		preset := defaultWorkflowPreset()
+		preset.RequirePlanApproval = false
+		preset.Reviewers = []ReviewerSlot{{ID: "r1", Name: "R1", Enabled: true, Role: RoleEndpoint{Agent: agentCodex}}}
+		task, err := s.workflows.createTask(ctx, CreateWorkflowReq{Project: "demo-app", Prompt: "stop loss", Tier: wfTierFast, RoleConfig: &preset})
+		if err != nil {
+			t.Fatal(err)
+		}
+		waitUntil(t, 5*time.Second, func() bool {
+			c, _ := s.workflows.store.get(task.ID)
+			return c.Status == wfTaskAwaitingConfirm
+		})
+		cur, _ := s.workflows.store.get(task.ID)
+		if _, err := s.workflows.confirmSpec(task.ID, ConfirmSpecReq{ExpectedVersion: cur.Version, SpecText: "spec", Tier: wfTierFast}); err != nil {
+			t.Fatal(err)
+		}
+		waitUntil(t, 15*time.Second, func() bool {
+			c, _ := s.workflows.store.get(task.ID)
+			return c.Status == wfTaskPaused && c.PauseKind == wfPauseHold
+		})
+		held1, _ := s.workflows.store.get(task.ID)
+		if held1.ArchHoldRemediationsUsed != 2 || held1.HoldSource != "architect" || deltaCalls.Load() != 2 {
+			t.Fatalf("expected stop-loss after 2 auto-remediations, got used=%d source=%s delta=%d", held1.ArchHoldRemediationsUsed, held1.HoldSource, deltaCalls.Load())
+		}
+		// 人工点一次 continue_major_replan：仅追加 1 轮，再次 hold 后应停在 3/3
+		if _, err := s.workflows.acceptanceAction(ctx, task.ID, AcceptanceActionReq{
+			ExpectedVersion: held1.Version,
+			Action:          "continue_major_replan",
+			Note:            "再试一轮",
+		}); err != nil {
+			t.Fatalf("continue_major_replan failed: %v", err)
+		}
+		waitUntil(t, 12*time.Second, func() bool {
+			c, _ := s.workflows.store.get(task.ID)
+			return c.Status == wfTaskPaused && c.PauseKind == wfPauseHold && c.ArchHoldRemediationsUsed == 3
+		})
+		held2, _ := s.workflows.store.get(task.ID)
+		if held2.ArchHoldExtraBudget != 1 || deltaCalls.Load() != 3 || held2.PMReviewRound != 0 {
+			t.Fatalf("expected exactly 1 extra arch hold round without triggering fast PM review: extra=%d delta=%d pmRound=%d", held2.ArchHoldExtraBudget, deltaCalls.Load(), held2.PMReviewRound)
+		}
+	})
 }
