@@ -3305,6 +3305,19 @@ func isNonEmptyJSONObject(raw json.RawMessage) bool {
 	return json.Unmarshal(trimmed, &m) == nil && len(m) > 0
 }
 
+// headlessRunErr 把无头调用的进程错误转成可读原因：自身超时被终止时明确写出时限，
+// 避免只看到 "signal: killed" 难以判断是超时还是被外部杀掉。
+func headlessRunErr(agent string, parent, rctx context.Context, timeout time.Duration, err error, stderr string) error {
+	if parent.Err() == nil && errors.Is(rctx.Err(), context.DeadlineExceeded) {
+		limit := timeout.String()
+		if timeout >= time.Minute && timeout%time.Minute == 0 {
+			limit = fmt.Sprintf("%d 分钟", int(timeout/time.Minute))
+		}
+		return fmt.Errorf("%s 审查超时：%s内未完成已终止 (%v)", agent, limit, err)
+	}
+	return fmt.Errorf("%s 审查失败: %v (%s)", agent, err, oneLine(stderr, 200))
+}
+
 func runClaudeHeadlessJSON(ctx context.Context, bin string, opts HeadlessReviewOpts) (HeadlessReviewOutput, error) {
 	timeout := opts.Timeout
 	if timeout <= 0 {
@@ -3345,7 +3358,7 @@ func runClaudeHeadlessJSON(ctx context.Context, bin string, opts HeadlessReviewO
 	rawOut := out.String()
 	rawErr := errBuf.String()
 	if err != nil {
-		return HeadlessReviewOutput{RawLog: rawOut + "\n" + rawErr}, fmt.Errorf("claude 审查失败: %v (%s)", err, oneLine(rawErr, 200))
+		return HeadlessReviewOutput{RawLog: rawOut + "\n" + rawErr}, headlessRunErr("claude", ctx, rctx, timeout, err, rawErr)
 	}
 	var doc struct {
 		IsError          bool            `json:"is_error"`
@@ -3453,7 +3466,7 @@ func runAgyHeadlessJSON(ctx context.Context, bin string, opts HeadlessReviewOpts
 			rawLogs.WriteString(rawErr)
 		}
 		if err != nil {
-			return HeadlessReviewOutput{RawLog: rawLogs.String()}, fmt.Errorf("agy 审查失败: %v (%s)", err, oneLine(rawErr, 200))
+			return HeadlessReviewOutput{RawLog: rawLogs.String()}, headlessRunErr("agy", ctx, rctx, timeout, err, rawErr)
 		}
 		var doc struct {
 			ConversationID   string          `json:"conversation_id"`
@@ -3545,7 +3558,7 @@ func runCodexHeadlessJSON(ctx context.Context, bin string, opts HeadlessReviewOp
 	err = cmd.Run()
 	rawLog := out.String() + "\n" + errBuf.String()
 	if err != nil {
-		return HeadlessReviewOutput{RawLog: rawLog}, fmt.Errorf("codex 审查失败: %v (%s)", err, oneLine(errBuf.String(), 200))
+		return HeadlessReviewOutput{RawLog: rawLog}, headlessRunErr("codex", ctx, rctx, timeout, err, errBuf.String())
 	}
 	data, err := os.ReadFile(outFile)
 	if err != nil || !isNonEmptyJSONObject(data) {

@@ -3991,9 +3991,14 @@ func (h *workflowHub) runReviewAndConverge(ctx context.Context, task *WorkflowTa
 			return "cancelled", "", "", "", ""
 		}
 		if arbErr != nil {
-			return "block", "", "", wfUnitRunnerError, "架构师重设仲裁失败（未判通过，点击「重试」将对原候选重跑审查）: " + arbErr.Error()
-		}
-		if decision == "confirm_redesign" {
+			if p0 == 0 && p1 == 0 {
+				return "block", "", "", wfUnitRunnerError, "架构师重设仲裁失败（未判通过，点击「重试」将对原候选重跑审查）: " + arbErr.Error()
+			}
+			// 仲裁重试后仍失败但仍有阻断项：既不判通过也不重设，按审查意见在当前分支继续修复，
+			// 重设建议附在反馈里供参考；之后的轮次预算 / 震荡检测照常生效（超限会再由架构师兜底）。
+			log.Printf("workflow 单元 %s 架构师仲裁失败，按审查意见继续修复: %v", unitID, arbErr)
+			summaryMD += formatUnarbitratedRedesign(redesignRevs, arbErr)
+		} else if decision == "confirm_redesign" {
 			rollbacksLeft := taskNow.RoleConfig.MaxRollbacks - uNow.RollbackCount
 			t, err := h.store.update(task.ID, 0, func(t *WorkflowTask) error {
 				cu := t.findUnit(unitID)
@@ -4116,6 +4121,10 @@ func (h *workflowHub) updateSingleReview(taskID, unitID string, gen, codingRound
 		h.broadcastTask(t)
 	}
 }
+
+// wfArchitectHeadlessTimeout 架构师无头调用（仲裁 / 兜底指导 / 终验）单次时限：
+// 架构师通常是高推理强度模型，还要读快照里的代码，5~10 分钟不够用。
+const wfArchitectHeadlessTimeout = 15 * time.Minute
 
 var (
 	errArchBudgetExhausted = errors.New("架构师兜底介入次数已用完")
@@ -4309,7 +4318,7 @@ func (h *workflowHub) runArchGuidance(ctx context.Context, task *WorkflowTask, w
 		Endpoint:      task.RoleConfig.Architect,
 		Prompt:        prompt,
 		Schema:        wfArchGuidanceSchemaJSON,
-		Timeout:       10 * time.Minute,
+		Timeout:       wfArchitectHeadlessTimeout,
 		AgyExtraAllow: h.effectiveAgyExtraAllow(task.ID, task),
 	})
 	if err != nil {
@@ -4392,16 +4401,32 @@ func (h *workflowHub) arbitrateRedesign(ctx context.Context, task *WorkflowTask,
 			workDir = tmpDir
 		}
 	}
+	prompt := buildArchitectArbitrationPrompt(task, u, rd)
+	// 仲裁失败会让单元停下：超时、瞬时错误或非法输出都自动重试一次
+	var lastErr error
+	for try := 1; try <= 2; try++ {
+		decision, redesignPlan, lastErr = h.runArbitration(ctx, task, workDir, prompt, fallbackPlan)
+		if lastErr == nil || ctx.Err() != nil {
+			break
+		}
+		log.Printf("workflow 架构师仲裁第 %d 次调用失败: %v", try, lastErr)
+	}
+	if ctx.Err() != nil {
+		return "", "", ctx.Err()
+	}
+	return decision, redesignPlan, lastErr
+}
+
+func (h *workflowHub) runArbitration(ctx context.Context, task *WorkflowTask, workDir, prompt, fallbackPlan string) (string, string, error) {
 	out, err := h.factory.RunHeadlessJSON(ctx, HeadlessReviewOpts{
 		WorkDir:       workDir,
 		Endpoint:      task.RoleConfig.Architect,
-		Prompt:        buildArchitectArbitrationPrompt(task, u, rd),
+		Prompt:        prompt,
 		Schema:        wfArbitrationSchemaJSON,
-		Timeout:       5 * time.Minute,
+		Timeout:       wfArchitectHeadlessTimeout,
 		AgyExtraAllow: h.effectiveAgyExtraAllow(task.ID, task),
 	})
 	if err != nil {
-		log.Printf("workflow 架构师仲裁调用失败: %v", err)
 		return "", "", err
 	}
 	var doc struct {
@@ -4636,6 +4661,24 @@ func isOscillating(rounds []*WorkflowRound, attempt int) bool {
 	}
 	// 连续两轮未关闭 P0+P1 数量均未缩小
 	return totals[n-1] >= totals[n-2] && totals[n-2] >= totals[n-3]
+}
+
+// formatUnarbitratedRedesign 仲裁失败时附在修复反馈后的说明：审查员的重设建议仅供参考，不触发重设。
+func formatUnarbitratedRedesign(revs []*WorkflowReview, arbErr error) string {
+	var b strings.Builder
+	b.WriteString("\n\n## 审查员的重设建议（架构师仲裁未完成，仅供参考）\n")
+	fmt.Fprintf(&b, "架构师仲裁连续失败（%s），本轮不做回滚重设：请在当前分支上修复上面的阻断项；若下列建议指出的结构性问题确实是阻断项的根因，可在本单元范围内按其方向做最小调整。\n", oneLine(arbErr.Error(), 160))
+	for _, rv := range revs {
+		plan := strings.TrimSpace(rv.RedesignPlan)
+		if plan == "" {
+			continue
+		}
+		if clipped, truncated := truncateHeadUTF8(plan, wfMaxReviewerGuideBytes); truncated {
+			plan = clipped + "\n…（已截断）"
+		}
+		fmt.Fprintf(&b, "\n### %s (`%s`)\n%s\n", rv.SlotName, rv.Agent, plan)
+	}
+	return b.String()
 }
 
 func formatReviewSummaryMarkdown(u *WorkflowUnit, round int, reviews []*WorkflowReview, issues []WorkflowIssue, p0, p1, p2 int) string {
@@ -4899,7 +4942,7 @@ func (h *workflowHub) runIntegrationAndAcceptance(taskID string) {
 		Endpoint:      t.RoleConfig.Architect,
 		Prompt:        buildArchitectFinalAcceptancePrompt(t, specText, diffStat, diffPatch, intLog),
 		Schema:        finalAcceptanceSchema,
-		Timeout:       10 * time.Minute,
+		Timeout:       wfArchitectHeadlessTimeout,
 		AgyExtraAllow: h.effectiveAgyExtraAllow(t.ID, t),
 	})
 	h.slots.release()

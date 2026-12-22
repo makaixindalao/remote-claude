@@ -25,6 +25,8 @@ type archEscalationHarness struct {
 	onReview     func(n int32, prompt string) map[string]any
 	onArch       func(n int32, prompt string) map[string]any
 	onDevWrite   func(workDir, prompt string, n int32)
+	arbCalls     atomic.Int32
+	onArbitrate  func(n int32, prompt string) (map[string]any, error)
 }
 
 func (h *archEscalationHarness) factory() *mockRunnerFactory {
@@ -61,7 +63,16 @@ func (h *archEscalationHarness) factory() *mockRunnerFactory {
 				return mockApproveHeadlessJSON(opts), nil
 			}
 			if opts.Schema == wfArbitrationSchemaJSON {
-				b, _ := json.Marshal(map[string]any{"decision": "confirm_redesign", "reason": "off-track", "redesign_plan": "ARB-PLAN: restructure a.txt"})
+				n := h.arbCalls.Add(1)
+				doc := map[string]any{"decision": "confirm_redesign", "reason": "off-track", "redesign_plan": "ARB-PLAN: restructure a.txt"}
+				if h.onArbitrate != nil {
+					d, err := h.onArbitrate(n, opts.Prompt)
+					if err != nil {
+						return HeadlessReviewOutput{}, err
+					}
+					doc = d
+				}
+				b, _ := json.Marshal(doc)
 				return HeadlessReviewOutput{StructuredOutput: b}, nil
 			}
 			if opts.Schema == wfArchGuidanceSchemaJSON {
@@ -474,5 +485,107 @@ func TestArchEscalation_ConfigAndOscillationReset(t *testing.T) {
 	u.Rounds[1].ArchGuidance = "CUR-GUIDE"
 	if p := buildReviewerPrompt(task, u, 2, "", "", "", ""); !strings.Contains(p, "CUR-GUIDE") {
 		t.Fatal("reviewer prompt must include current attempt guidance")
+	}
+}
+
+func redesignProposalDoc(prompt string) map[string]any {
+	d := requestChangesDoc(prompt)
+	d["verdict"] = "rollback_and_redesign"
+	d["redesign_plan"] = "REV-PLAN: rebuild a.txt from scratch"
+	return d
+}
+
+// 架构师仲裁瞬时失败一次 → 自动重试拿到裁定，不转人工
+func TestArchEscalation_ArbitrationRetriesOnce(t *testing.T) {
+	rcRoot, _ := initTempWorkflowRepo(t)
+	h := &archEscalationHarness{}
+	h.onReview = func(n int32, prompt string) map[string]any {
+		if n == 1 {
+			return redesignProposalDoc(prompt)
+		}
+		return approveDoc(prompt)
+	}
+	h.onArbitrate = func(n int32, prompt string) (map[string]any, error) {
+		if n == 1 {
+			return nil, fmt.Errorf("claude 审查超时：15 分钟内未完成已终止 (signal: killed)")
+		}
+		return map[string]any{"decision": "fix_locally", "reason": "local fix is enough", "redesign_plan": ""}, nil
+	}
+	s := newTestWorkflowServer(t, rcRoot, h.factory())
+	taskID := startArchEscalationTask(t, s, archTestPreset(5, 3))
+
+	c := waitUnitStatus(t, s, taskID, 15*time.Second, wfTaskAwaitingMerge, wfUnitWaitingHuman, wfUnitRunnerError)
+	if c.Status != wfTaskAwaitingMerge {
+		b, _ := json.MarshalIndent(c.findUnit("u1"), "", "  ")
+		t.Fatalf("expected task to finish after arbitration retry, got task=%s\n%s", c.Status, string(b))
+	}
+	if got := h.arbCalls.Load(); got != 2 {
+		t.Fatalf("expected arbitration to be retried exactly once, calls=%d", got)
+	}
+	if u := c.findUnit("u1"); u.Attempt != 1 || u.RollbackCount != 0 {
+		t.Fatalf("fix_locally must not start a new attempt, attempt=%d rollbacks=%d", u.Attempt, u.RollbackCount)
+	}
+}
+
+// 仲裁重试后仍失败、但仍有 P1：不判通过、不重设，按审查意见继续修复（重设建议附在反馈里）
+func TestArchEscalation_ArbitrationFailureWithBlockersKeepsFixing(t *testing.T) {
+	rcRoot, _ := initTempWorkflowRepo(t)
+	h := &archEscalationHarness{}
+	h.onReview = func(n int32, prompt string) map[string]any {
+		if n == 1 {
+			return redesignProposalDoc(prompt)
+		}
+		return approveDoc(prompt)
+	}
+	h.onArbitrate = func(n int32, prompt string) (map[string]any, error) {
+		return nil, fmt.Errorf("claude 审查超时：15 分钟内未完成已终止 (signal: killed)")
+	}
+	s := newTestWorkflowServer(t, rcRoot, h.factory())
+	taskID := startArchEscalationTask(t, s, archTestPreset(5, 3))
+
+	c := waitUnitStatus(t, s, taskID, 15*time.Second, wfTaskAwaitingMerge, wfUnitWaitingHuman, wfUnitRunnerError)
+	if c.Status != wfTaskAwaitingMerge {
+		b, _ := json.MarshalIndent(c.findUnit("u1"), "", "  ")
+		t.Fatalf("expected unit to keep fixing after arbitration failure, got task=%s\n%s", c.Status, string(b))
+	}
+	if got := h.arbCalls.Load(); got != 2 {
+		t.Fatalf("expected 2 arbitration attempts, calls=%d", got)
+	}
+	u := c.findUnit("u1")
+	if u.Attempt != 1 || u.RollbackCount != 0 {
+		t.Fatalf("failed arbitration must not trigger redesign, attempt=%d rollbacks=%d", u.Attempt, u.RollbackCount)
+	}
+	if h.devCalls.Load() != 2 {
+		t.Fatalf("expected one fix turn after round 1, dev turns=%d", h.devCalls.Load())
+	}
+	h.mu.Lock()
+	fixPrompt := h.devPrompts[1]
+	h.mu.Unlock()
+	for _, want := range []string{"a.txt wrong", "架构师仲裁未完成", "REV-PLAN", "15 分钟内未完成"} {
+		if !strings.Contains(fixPrompt, want) {
+			t.Fatalf("fix prompt should contain %q:\n%s", want, fixPrompt)
+		}
+	}
+	if u.Rounds[0].Verdict != "request_changes" {
+		t.Fatalf("round 1 should be recorded as request_changes, got %q", u.Rounds[0].Verdict)
+	}
+}
+
+func TestHeadlessRunErr_DistinguishesTimeout(t *testing.T) {
+	parent := context.Background()
+	rctx, cancel := context.WithTimeout(parent, time.Nanosecond)
+	defer cancel()
+	<-rctx.Done()
+	err := headlessRunErr("claude", parent, rctx, 15*time.Minute, fmt.Errorf("signal: killed"), "Syncing config…")
+	if !strings.Contains(err.Error(), "claude 审查超时：15 分钟内未完成已终止") {
+		t.Fatalf("timeout should be explicit, got %v", err)
+	}
+	cancelled, cancelParent := context.WithCancel(parent)
+	cancelParent()
+	rctx2, cancel2 := context.WithTimeout(cancelled, time.Hour)
+	defer cancel2()
+	err = headlessRunErr("codex", cancelled, rctx2, 15*time.Minute, fmt.Errorf("signal: killed"), "boom")
+	if !strings.Contains(err.Error(), "codex 审查失败: signal: killed (boom)") {
+		t.Fatalf("parent cancellation must not be reported as timeout, got %v", err)
 	}
 }
