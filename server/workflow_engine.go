@@ -5849,7 +5849,8 @@ func (h *workflowHub) runIntegrationAndAcceptance(ctx context.Context, taskID st
 			if archErr == nil || ctx.Err() != nil {
 				break
 			}
-			if _, okRetry := workflowTransientRetryable(t.RoleConfig.Architect.Agent, archErr.Error()); !okRetry || accTry >= 2 {
+			// 瞬时故障或单次超时（多为 agy 命令被拒反复续跑耗光时限）都自动再跑一次，免得终验直接暂停等人恢复
+			if _, okRetry := workflowTransientRetryable(t.RoleConfig.Architect.Agent, archErr.Error()); !(okRetry || isHeadlessTimeout(archErr)) || accTry >= 2 {
 				break
 			}
 			if serr := workflowSleepCtx(ctx, h.retryBackoff(accTry)); serr != nil {
@@ -5887,7 +5888,8 @@ func (h *workflowHub) runIntegrationAndAcceptance(ctx context.Context, taskID st
 				if pmErr == nil || ctx.Err() != nil {
 					break
 				}
-				if _, okRetry := workflowTransientRetryable(t.RoleConfig.PM.Agent, pmErr.Error()); !okRetry || pmTry >= 2 {
+				// 瞬时故障或单次超时（多为 agy 命令被拒反复续跑耗光时限）都自动再跑一次，免得终验直接暂停等人恢复
+				if _, okRetry := workflowTransientRetryable(t.RoleConfig.PM.Agent, pmErr.Error()); !(okRetry || isHeadlessTimeout(pmErr)) || pmTry >= 2 {
 					break
 				}
 				if serr := workflowSleepCtx(ctx, h.retryBackoff(pmTry)); serr != nil {

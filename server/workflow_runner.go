@@ -3323,13 +3323,23 @@ func isNonEmptyJSONObject(raw json.RawMessage) bool {
 
 // headlessRunErr 把无头调用的进程错误转成可读原因：自身超时被终止时明确写出时限，
 // 避免只看到 "signal: killed" 难以判断是超时还是被外部杀掉。
+// headlessTimeoutError 无头调用自身时限耗尽（不是上层取消）。调用方据此决定是否值得自动再跑一次。
+type headlessTimeoutError struct{ msg string }
+
+func (e *headlessTimeoutError) Error() string { return e.msg }
+
+func isHeadlessTimeout(err error) bool {
+	var te *headlessTimeoutError
+	return errors.As(err, &te)
+}
+
 func headlessRunErr(agent string, parent, rctx context.Context, timeout time.Duration, err error, stderr string) error {
 	if parent.Err() == nil && errors.Is(rctx.Err(), context.DeadlineExceeded) {
 		limit := timeout.String()
 		if timeout >= time.Minute && timeout%time.Minute == 0 {
 			limit = fmt.Sprintf("%d 分钟", int(timeout/time.Minute))
 		}
-		return fmt.Errorf("%s 审查超时：%s内未完成已终止 (%v)", agent, limit, err)
+		return &headlessTimeoutError{msg: fmt.Sprintf("%s 审查超时：%s内未完成已终止 (%v)", agent, limit, err)}
 	}
 	return fmt.Errorf("%s 审查失败: %v (%s)", agent, err, oneLine(stderr, 200))
 }
@@ -3409,7 +3419,17 @@ func agyHeadlessDeniedContinuePrompt() string {
 		"并严格按照提供的 JSON Schema 返回最终 JSON 结论。"
 }
 
+// agyHeadlessShellRules 附在每个 agy 无头只读调用（审查 / 需求复审 / 仲裁 / 兜底 / 终验）的提示词末尾。
+// agy 很爱把多条命令用 && / for / $(...) 拼成一条，只读白名单按前缀匹配，这类命令一律被拒；
+// 每被拒一次就要续跑一轮，常常把 15 分钟时限耗光。
+const agyHeadlessShellRules = "\n\n## 无头只读运行须知（务必遵守）\n" +
+	"当前是无头只读运行，无法弹窗申请权限。查看代码优先用内置只读工具（read_file / grep_search / find_by_name / list_dir）。" +
+	"确需执行 shell 时每次只执行一条简单命令：不要用 &&、||、;、管道、for / while 循环、$(...) 命令替换、子 shell、重定向或多行脚本，" +
+	"git 后也不要加 --no-optional-locks 等全局参数；也不要执行 node / npm / go / python / dotnet 等构建、测试或解释器命令。" +
+	"这类命令会被自动拒绝，反复被拒会导致本次任务超时失败。\n"
+
 func runAgyHeadlessJSON(ctx context.Context, bin string, opts HeadlessReviewOpts) (HeadlessReviewOutput, error) {
+	opts.Prompt += agyHeadlessShellRules
 	timeout := opts.Timeout
 	if timeout <= 0 {
 		timeout = 15 * time.Minute
