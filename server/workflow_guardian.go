@@ -2163,7 +2163,7 @@ func (h *workflowHub) guardianResumeTask(ctx context.Context, taskID string, cfg
 		pGen := h.bumpPlanGen(taskID)
 		restoreOnFail := len(t.Units) > 0 && strings.TrimSpace(t.PlanDigest) != "" && strings.TrimSpace(t.IntegrationBranch) == ""
 		rootCtx := h.taskContext(taskID)
-		archCtx, archTurn, finishArch := h.registerChannelTurn(taskID, "architect", "architect-plan", archTok, rootCtx)
+		archCtx, archTurn, finishArch := h.registerChannelTurn(taskID, "architect", wfTurnArchitectPlan, archTok, rootCtx)
 		if latest, ok := h.store.get(taskID); ok {
 			t = latest
 		}
@@ -2326,7 +2326,7 @@ func (h *workflowHub) guardianNudgeRoleChannel(ctx context.Context, taskID, chan
 		restoreOnFail := len(task.Units) > 0 && strings.TrimSpace(task.PlanDigest) != ""
 		actTok := h.beginChannelActivity(taskID, "architect", "守护者已发收束纠偏，架构师继续规划…")
 		pGen := h.bumpPlanGen(taskID)
-		archCtx, archTurn, finishArch := h.registerChannelTurn(taskID, "architect", "architect-plan", actTok, rootCtx)
+		archCtx, archTurn, finishArch := h.registerChannelTurn(taskID, "architect", wfTurnArchitectPlan, actTok, rootCtx)
 		release()
 		if !h.spawnTaskGoroutine(taskID, "", "guardian-nudge-arch", func() {
 			defer finishArch()

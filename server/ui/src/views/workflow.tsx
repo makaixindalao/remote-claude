@@ -1812,7 +1812,7 @@ function GateActionBar({
   const handleActionError = (e: unknown) => {
     const msg = e instanceof Error ? e.message : String(e)
     toast.error(msg)
-    if (msg.includes('期望版本') || msg.includes('状态已更新') || msg.includes('状态已变更') || msg.includes('主线分支')) {
+    if (msg.includes('期望版本') || msg.includes('仍在生成') || msg.includes('状态已更新') || msg.includes('状态已变更') || msg.includes('主线分支')) {
       void onRefresh()
     }
   }
@@ -1820,10 +1820,12 @@ function GateActionBar({
   if (isTaskArchived(task)) return null
 
   if (task.status === 'awaiting_confirm') {
+    const pmGenerating = Boolean(task.channelActivity?.pm)
     const latestPMSpec = extractLatestPMSpecCandidate(task.messages?.pm)
     const specTrim = specText.trim()
     const rawTrim = task.rawPrompt.trim()
     const specNeedsPMRescue =
+      !pmGenerating &&
       Boolean(latestPMSpec) &&
       latestPMSpec !== specTrim &&
       (specTrim === rawTrim || Boolean(task.lastError))
@@ -1850,8 +1852,8 @@ function GateActionBar({
       <div className="shrink-0 max-h-[45vh] space-y-2.5 overflow-y-auto border-t border-(--rc-waiting)/40 bg-(--rc-waiting)/[0.04] p-3">
         <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
           <span className="inline-flex items-center gap-1.5 font-medium text-(--rc-waiting)">
-            <AlertCircleIcon className="size-3.5 shrink-0" />
-            <span>待确认需求规格（可继续与 PM 沟通或编辑）</span>
+            {pmGenerating ? <Loader2Icon className="size-3.5 shrink-0 animate-spin" /> : <AlertCircleIcon className="size-3.5 shrink-0" />}
+            <span>{pmGenerating ? '产品经理正在回复，完成后可确认需求' : '待确认需求规格（可继续与 PM 沟通或编辑）'}</span>
           </span>
           <div className="flex items-center gap-1.5">
             <Button
@@ -1908,7 +1910,7 @@ function GateActionBar({
           />
         )}
         <div className="flex justify-end">
-          <Button size="sm" variant="cta" disabled={busy} onClick={() => void confirmSpec()}>
+          <Button size="sm" variant="cta" disabled={busy || pmGenerating} onClick={() => void confirmSpec()}>
             {busy ? <Loader2Icon className="size-3.5 animate-spin" /> : <CheckIcon className="size-3.5" />}
             确认需求并交给架构师
           </Button>
@@ -1918,6 +1920,7 @@ function GateActionBar({
   }
 
   if (task.status === 'awaiting_plan_approval') {
+    const architectGenerating = Boolean(task.channelActivity?.architect)
     const planKey = task.planDigest ? `${task.id}:${task.planDigest}` : ''
     const approveSuggested = Boolean(planKey && approvedPlanKey === planKey)
     const suggestedItems = task.units.flatMap((u) =>
@@ -1950,8 +1953,8 @@ function GateActionBar({
       <div className="shrink-0 max-h-[45vh] space-y-2.5 overflow-y-auto border-t border-(--rc-waiting)/40 bg-(--rc-waiting)/[0.04] p-3 text-xs">
         <div className="flex items-center justify-between gap-2">
           <span className="inline-flex items-center gap-1.5 font-medium text-(--rc-waiting)">
-            <AlertCircleIcon className="size-3.5" />
-            架构师计划待审批 · {task.features.length} 特性 / {task.units.length} 单元
+            {architectGenerating ? <Loader2Icon className="size-3.5 shrink-0 animate-spin" /> : <AlertCircleIcon className="size-3.5 shrink-0" />}
+            {architectGenerating ? '架构师正在回复，完成后可批准计划' : '架构师计划待审批'} · {task.features.length} 特性 / {task.units.length} 单元
           </span>
           <span className="font-mono text-muted-foreground tabular-nums">并发上限 {task.roleConfig.maxConcurrentAgents}</span>
         </div>
@@ -1976,7 +1979,7 @@ function GateActionBar({
           </div>
         )}
         <div className="flex justify-end">
-          <Button size="sm" variant="cta" disabled={busy} onClick={() => void approvePlan()}>
+          <Button size="sm" variant="cta" disabled={busy || architectGenerating} onClick={() => void approvePlan()}>
             {busy ? <Loader2Icon className="size-3.5 animate-spin" /> : <PlayIcon className="size-3.5" />}
             批准计划并启动并行开发
           </Button>

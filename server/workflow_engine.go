@@ -30,12 +30,21 @@ type wfUnitHandle struct {
 	done   chan struct{}
 }
 
+// wfTurnArchitectPlan 架构师规划 turn 的 kind（区别于普通对话 architect-chat）
+const wfTurnArchitectPlan = "architect-plan"
+
+var (
+	errPMGenerating        = errors.New("产品经理仍在生成回复，请等本轮完成后再确认需求")
+	errArchitectGenerating = errors.New("架构师仍在生成回复，请等本轮完成后再批准计划")
+)
+
 type wfChannelTurn struct {
 	tok         uint64
 	cancel      context.CancelFunc
 	done        chan struct{}
 	kind        string
 	interrupted *atomic.Bool
+	settled     atomic.Bool // 本轮产出已落库（仅剩收尾清理），不再阻挡需求确认门禁
 }
 
 type wfSessionMeta struct {
@@ -483,6 +492,19 @@ func (h *workflowHub) registerChannelTurn(taskID, channel, kind string, tok uint
 		})
 	}
 	return ctx, ct, finish
+}
+
+// channelGenerating 该频道是否仍有尚未产出结论的在途/排队 turn，供需求确认与计划审批门禁判定能否进入下一步。
+// 已被打断的 turn 不会再落库产出；规划 turn 由任务状态把关（离开 planning 即已落库，重规划会先切回 planning），均不计入。
+func (h *workflowHub) channelGenerating(taskID, channel string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for ct := range h.channelTurns[taskID+":"+channel] {
+		if ct.kind != wfTurnArchitectPlan && !ct.interrupted.Load() && !ct.settled.Load() {
+			return true
+		}
+	}
+	return false
 }
 
 // interruptChannelTurn 中断该频道当前所有在途/排队的 PM/架构师 turn（保留磁盘 NativeSessionID 供 --resume 续接）。
@@ -2112,6 +2134,9 @@ func (h *workflowHub) runPMTurnRegistered(ctx context.Context, turn *wfChannelTu
 		})
 		enteredConfirmOnErr := false
 		if t, uerr := h.store.update(taskID, 0, func(t *WorkflowTask) error {
+			if turn != nil {
+				turn.settled.Store(true)
+			}
 			t.LastError = errMsg
 			if t.Status == wfTaskIntake || t.Status == wfTaskAwaitingConfirm {
 				// 兜底保留 PM 在出错前已经产出的实质性长方案（>=120 字符），不采用短开场白；本轮产出更新长方案时同步刷新
@@ -2150,6 +2175,10 @@ func (h *workflowHub) runPMTurnRegistered(ctx context.Context, turn *wfChannelTu
 	suggested := detectSuggestedTier(res.Text)
 	enteredConfirm := false
 	if t, uerr := h.store.update(taskID, 0, func(t *WorkflowTask) error {
+		// 与规格写入同一事务标记：确认门禁要么看到仍在生成，要么看到最新规格与新版本号
+		if turn != nil {
+			turn.settled.Store(true)
+		}
 		t.LastError = ""
 		if t.Status == wfTaskIntake || t.Status == wfTaskAwaitingConfirm {
 			if res.Text != "" {
@@ -2508,7 +2537,7 @@ func (h *workflowHub) sendChannelMessageWithMode(taskID, channel, text, mode str
 			}
 			actTok := h.beginChannelActivity(taskID, "architect", label)
 			pGen := h.bumpPlanGen(taskID)
-			archCtx, archTurn, finishArch := h.registerChannelTurn(taskID, "architect", "architect-plan", actTok, rootCtx)
+			archCtx, archTurn, finishArch := h.registerChannelTurn(taskID, "architect", wfTurnArchitectPlan, actTok, rootCtx)
 			if !h.spawnTaskGoroutine(taskID, "", "arch-steer-plan", func() {
 				defer finishArch()
 				defer h.clearChannelActivity(taskID, "architect", actTok)
@@ -2704,12 +2733,19 @@ func (h *workflowHub) confirmSpec(taskID string, req ConfirmSpecReq) (*WorkflowT
 		return nil, err
 	}
 	defer h.endTaskOp(taskID)
+	// 与发消息共用频道串行锁（锁序 taskOp -> steerMu），避免刚发出、尚未登记的追问漏判
+	steerMu := h.sessionLock(taskID + ":pm:steer")
+	steerMu.Lock()
+	defer steerMu.Unlock()
 	task, ok := h.store.get(taskID)
 	if !ok {
 		return nil, os.ErrNotExist
 	}
 	if task.ArchivedAt > 0 {
 		return nil, errTaskArchived
+	}
+	if h.channelGenerating(taskID, "pm") {
+		return nil, errPMGenerating
 	}
 	specText := strings.TrimSpace(req.SpecText)
 	if specText == "" {
@@ -2731,6 +2767,9 @@ func (h *workflowHub) confirmSpec(taskID string, req ConfirmSpecReq) (*WorkflowT
 			(t.Status == wfTaskPaused && (t.PausedFromStatus == wfTaskIntake || t.PausedFromStatus == wfTaskAwaitingConfirm || len(t.Units) == 0))
 		if !canConfirm {
 			return fmt.Errorf("当前任务状态 %s 不能确认需求规格", t.Status)
+		}
+		if h.channelGenerating(taskID, "pm") {
+			return errPMGenerating
 		}
 		if req.RoleConfig != nil {
 			cfg := *req.RoleConfig
@@ -2758,13 +2797,13 @@ func (h *workflowHub) confirmSpec(taskID string, req ConfirmSpecReq) (*WorkflowT
 	if err != nil {
 		return nil, err
 	}
-	// 先静默中断仍在途的 PM 轮次，防止迟到错误在确认后污染 LastError，再关闭 PM 管道释放内存
+	// 静默清掉仍在收尾或打断后未退出的 PM 轮次，防止迟到错误在确认后污染 LastError，再关闭 PM 管道释放内存
 	_ = h.interruptChannelTurn(taskID, "pm")
 	h.closeSession(taskID, "pm")
 	archTok := h.beginChannelActivity(taskID, "architect", "正在启动架构师…")
 	pGen := h.bumpPlanGen(taskID)
 	rootCtx := h.taskContext(taskID)
-	archCtx, archTurn, finishArch := h.registerChannelTurn(taskID, "architect", "architect-plan", archTok, rootCtx)
+	archCtx, archTurn, finishArch := h.registerChannelTurn(taskID, "architect", wfTurnArchitectPlan, archTok, rootCtx)
 	if latest, ok := h.store.get(taskID); ok {
 		updated = latest
 	}
@@ -2785,7 +2824,7 @@ func (h *workflowHub) confirmSpec(taskID string, req ConfirmSpecReq) (*WorkflowT
 func (h *workflowHub) runArchitectPlanning(taskID, specText string) {
 	pGen := h.bumpPlanGen(taskID)
 	rootCtx := h.taskContext(taskID)
-	archCtx, archTurn, finishArch := h.registerChannelTurn(taskID, "architect", "architect-plan", 0, rootCtx)
+	archCtx, archTurn, finishArch := h.registerChannelTurn(taskID, "architect", wfTurnArchitectPlan, 0, rootCtx)
 	defer finishArch()
 	h.runArchitectPlanningRegistered(archCtx, archTurn, taskID, specText, "", pGen, false)
 }
@@ -3112,6 +3151,9 @@ func (h *workflowHub) approvePlan(ctx context.Context, taskID string, req Approv
 		}
 	}
 	defer release()
+	steerMu := h.sessionLock(taskID + ":architect:steer")
+	steerMu.Lock()
+	defer steerMu.Unlock()
 	snap, ok := h.store.get(taskID)
 	if !ok {
 		return nil, os.ErrNotExist
@@ -3121,6 +3163,10 @@ func (h *workflowHub) approvePlan(ctx context.Context, taskID string, req Approv
 	}
 	if snap.Status != wfTaskAwaitingPlanApproval && !(snap.Status == wfTaskPaused && snap.PausedFromStatus == wfTaskAwaitingPlanApproval) {
 		return nil, fmt.Errorf("当前任务状态 %s 不能审批计划", snap.Status)
+	}
+	// 架构师还在答复追问时，结论可能要求重规划，不能拿旧方案直接开工
+	if h.channelGenerating(taskID, "architect") {
+		return nil, errArchitectGenerating
 	}
 	// 先初始化集成分支，确保成功后再原子切换到 executing，避免分支失败留死状态
 	intBranch, intSHA, err := h.git.createIntegrationBranch(ctx, snap.ProjectPath, snap.ShortID, snap.BaseSHA)
@@ -7423,7 +7469,7 @@ func (h *workflowHub) controlTask(taskID, action string) (*WorkflowTask, error) 
 			pGen := h.bumpPlanGen(taskID)
 			restoreOnFail := len(t.Units) > 0 && strings.TrimSpace(t.PlanDigest) != "" && strings.TrimSpace(t.IntegrationBranch) == ""
 			rootCtx := h.taskContext(taskID)
-			archCtx, archTurn, finishArch := h.registerChannelTurn(taskID, "architect", "architect-plan", archTok, rootCtx)
+			archCtx, archTurn, finishArch := h.registerChannelTurn(taskID, "architect", wfTurnArchitectPlan, archTok, rootCtx)
 			if latest, ok := h.store.get(taskID); ok {
 				t = latest
 			}
