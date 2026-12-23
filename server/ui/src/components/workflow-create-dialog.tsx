@@ -164,7 +164,7 @@ export function WorkflowCreateDialog({ open, onOpenChange, defaultProject }: Pro
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-xl">
+      <DialogContent className="max-h-[calc(100dvh-2rem-env(safe-area-inset-top)-env(safe-area-inset-bottom))] overflow-y-auto sm:max-w-xl">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
             <LayersIcon className="size-4 text-primary" />
@@ -334,7 +334,7 @@ export function WorkflowCreateDialog({ open, onOpenChange, defaultProject }: Pro
                       setIdleInput(String(clamped))
                       setGuardian((cur) => ({ ...cur, idleTimeoutMinutes: clamped }))
                     }}
-                    className="h-8 text-xs tabular-nums"
+                    className="h-8 tabular-nums md:text-xs"
                   />
                 </div>
               </div>

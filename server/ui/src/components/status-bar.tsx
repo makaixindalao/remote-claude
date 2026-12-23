@@ -367,7 +367,7 @@ export function StatusBar() {
   if (!showCtx && !hasLimits && !runningTasks) return null
 
   return (
-    <div data-slot="status-bar" className="flex h-8 shrink-0 items-center gap-3 overflow-x-auto border-t bg-background px-4 font-mono text-2xs [scrollbar-width:none] md:px-5">
+    <div data-slot="status-bar" className="flex h-[calc(2rem+env(safe-area-inset-bottom))] shrink-0 items-center gap-3 overflow-x-auto border-t bg-background px-4 pb-[env(safe-area-inset-bottom)] font-mono text-2xs [scrollbar-width:none] md:px-5">
       {paneTitle && (
         <>
           <span className="flex max-w-32 shrink-0 items-center gap-1.5 truncate font-sans text-muted-foreground" title={`当前栏：${paneTitle}`}>

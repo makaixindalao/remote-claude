@@ -26,12 +26,13 @@ export function PageHeader({ title, subtitle, children, rename }: { title: React
       data-pane-drag={tiled && !editing ? pane.id : undefined}
       data-current={(tiled && pane.focused) || undefined}
       // 当前栏的页头底下压一道主题色的线（像选中的标签页），换栏时淡入淡出
-      className="@container/header relative flex h-14 shrink-0 items-center gap-2 border-b px-3 after:pointer-events-none after:absolute after:inset-x-0 after:-bottom-px after:h-0.5 after:bg-primary after:opacity-0 after:transition-opacity after:duration-200 data-current:after:opacity-100 md:gap-2.5 md:px-5"
+      // 手机端留出顶部安全区（刘海 / 灵动岛 / 状态栏），避免左上角侧栏按钮过于靠上无法点击
+      className="@container/header relative z-10 flex shrink-0 items-center gap-2 border-b bg-background pr-[max(0.75rem,env(safe-area-inset-right))] pl-[max(0.75rem,env(safe-area-inset-left))] max-sm:pt-[calc(env(safe-area-inset-top)+0.5rem)] max-sm:pb-2 sm:h-[calc(3.5rem+env(safe-area-inset-top))] sm:pt-[env(safe-area-inset-top)] after:pointer-events-none after:absolute after:inset-x-0 after:-bottom-px after:h-0.5 after:bg-primary after:opacity-0 after:transition-opacity after:duration-200 data-current:after:opacity-100 md:gap-2.5 md:px-5"
     >
       {/* 侧栏的开关只在最左上角那一栏的页头里 */}
       {pane.first && (
         <>
-          <SidebarTrigger className="-ml-1" />
+          <SidebarTrigger className="shrink-0 sm:-ml-1" />
           <Separator orientation="vertical" className="mr-1 data-[orientation=vertical]:h-4 max-sm:hidden" />
         </>
       )}

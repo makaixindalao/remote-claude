@@ -3,6 +3,7 @@ import {
   AlertCircleIcon,
   ArchiveIcon,
   ArchiveRestoreIcon,
+  ArrowLeftIcon,
   BotIcon,
   CheckCircle2Icon,
   CheckIcon,
@@ -13,6 +14,7 @@ import {
   EllipsisVerticalIcon,
   FastForwardIcon,
   FileTextIcon,
+  FolderIcon,
   GitBranchIcon,
   GitMergeIcon,
   HandIcon,
@@ -42,7 +44,7 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible'
-import { DropdownMenu, DropdownMenuContent, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
 import { Input } from '@/components/ui/input'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Skeleton } from '@/components/ui/skeleton'
@@ -307,7 +309,14 @@ export function WorkflowView({ id, initialUnit }: { id: string; initialUnit?: st
   if (error && !task) {
     return (
       <>
-        <PageHeader title="编排任务" />
+        <PageHeader title="编排任务">
+          <Button size="sm" variant="outline" asChild className="sm:hidden">
+            <a href={href.home()}>
+              <ArrowLeftIcon className="size-3.5" />
+              <span>退出</span>
+            </a>
+          </Button>
+        </PageHeader>
         <NotFound
           title="无法加载任务"
           actions={
@@ -330,7 +339,14 @@ export function WorkflowView({ id, initialUnit }: { id: string; initialUnit?: st
   if (!task) {
     return (
       <>
-        <PageHeader title="加载编排任务…" />
+        <PageHeader title="加载编排任务…">
+          <Button size="sm" variant="outline" asChild className="sm:hidden">
+            <a href={href.home()}>
+              <ArrowLeftIcon className="size-3.5" />
+              <span>退出</span>
+            </a>
+          </Button>
+        </PageHeader>
         <div className="grid flex-1 gap-4 p-4 md:grid-cols-12">
           <Skeleton className="h-full min-h-64 rounded-xl md:col-span-5" />
           <Skeleton className="h-full min-h-64 rounded-xl md:col-span-7" />
@@ -352,7 +368,7 @@ export function WorkflowView({ id, initialUnit }: { id: string; initialUnit?: st
     : []
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+    <>
       <PageHeader
         title={task.title}
         subtitle={
@@ -424,10 +440,24 @@ export function WorkflowView({ id, initialUnit }: { id: string; initialUnit?: st
           </button>
         )}
 
+        <Button
+          size="sm"
+          variant="outline"
+          asChild
+          className="sm:hidden"
+          title="退出编排任务并返回总览"
+        >
+          <a href={href.home()}>
+            <ArrowLeftIcon className="size-3.5" />
+            <span>退出</span>
+          </a>
+        </Button>
+
         {!archived && !isTerminal && !isMerging && (
           <Button
             size="sm"
             variant="outline"
+            className="hidden sm:inline-flex"
             onClick={() => void handleControl(isPaused ? 'resume' : 'pause')}
             title={isPaused ? '恢复任务调度' : '暂停新调度'}
           >
@@ -437,7 +467,7 @@ export function WorkflowView({ id, initialUnit }: { id: string; initialUnit?: st
         )}
 
         {!archived && !isTerminal && !isMerging && (
-          <Button size="sm" variant="outline" onClick={() => void handleControl('cancel')} title="取消任务">
+          <Button size="sm" variant="outline" className="hidden sm:inline-flex" onClick={() => void handleControl('cancel')} title="取消任务">
             <SquareIcon className="size-3.5" />
             <span className="hidden @2xl/header:inline">取消</span>
           </Button>
@@ -447,7 +477,7 @@ export function WorkflowView({ id, initialUnit }: { id: string; initialUnit?: st
           <Button
             size="sm"
             variant={archived ? 'outline' : 'ghost'}
-            className={!archived ? 'text-muted-foreground hover:text-foreground' : undefined}
+            className={cn('hidden sm:inline-flex', !archived && 'text-muted-foreground hover:text-foreground')}
             onClick={() => void handleArchive(!archived)}
             title={archived ? '取消归档' : '归档任务（保留记录与分支，活跃任务同时暂停）'}
           >
@@ -460,7 +490,7 @@ export function WorkflowView({ id, initialUnit }: { id: string; initialUnit?: st
           <Button
             size="sm"
             variant="ghost"
-            className="text-muted-foreground hover:text-destructive"
+            className="hidden text-muted-foreground hover:text-destructive sm:inline-flex"
             onClick={() => void handleDelete()}
             title="删除任务并清理专属分支"
           >
@@ -475,13 +505,57 @@ export function WorkflowView({ id, initialUnit }: { id: string; initialUnit?: st
             <Button
               variant="ghost"
               size="icon-sm"
-              aria-label="显示选项"
+              aria-label="编排任务操作"
               className={cn('text-muted-foreground', !pane.compact && 'sm:hidden')}
             >
               <EllipsisVerticalIcon />
             </Button>
           </DropdownMenuTrigger>
           <DropdownMenuContent align="end" className="w-56">
+            <DropdownMenuItem asChild className="sm:hidden">
+              <a href={href.home()}>
+                <ArrowLeftIcon />
+                返回总览
+              </a>
+            </DropdownMenuItem>
+            <DropdownMenuItem asChild className="sm:hidden">
+              <a href={href.project(task.project)}>
+                <FolderIcon />
+                进入项目 · {projectName(task.project)}
+              </a>
+            </DropdownMenuItem>
+            {!archived && (!isTerminal || (task.guardian?.logs?.length ?? 0) > 0) && (
+              <DropdownMenuItem className="sm:hidden" onClick={() => selectChannel('guardian', 'chat')}>
+                {task.roleConfig.guardian?.enabled ? <ShieldCheckIcon /> : <ShieldIcon />}
+                流程守护
+              </DropdownMenuItem>
+            )}
+            <DropdownMenuSeparator className="sm:hidden" />
+            {!archived && !isTerminal && !isMerging && (
+              <DropdownMenuItem className="sm:hidden" onClick={() => void handleControl(isPaused ? 'resume' : 'pause')}>
+                {isPaused ? <PlayIcon /> : <PauseIcon />}
+                {isPaused ? '继续调度' : '暂停调度'}
+              </DropdownMenuItem>
+            )}
+            {!archived && !isTerminal && !isMerging && (
+              <DropdownMenuItem className="sm:hidden" onClick={() => void handleControl('cancel')}>
+                <SquareIcon />
+                取消任务
+              </DropdownMenuItem>
+            )}
+            {!isMerging && (
+              <DropdownMenuItem className="sm:hidden" onClick={() => void handleArchive(!archived)}>
+                {archived ? <ArchiveRestoreIcon /> : <ArchiveIcon />}
+                {archived ? '取消归档' : '归档任务'}
+              </DropdownMenuItem>
+            )}
+            {!isMerging && (
+              <DropdownMenuItem variant="destructive" className="sm:hidden" onClick={() => void handleDelete()}>
+                <Trash2Icon />
+                删除任务
+              </DropdownMenuItem>
+            )}
+            <DropdownMenuSeparator className="sm:hidden" />
             <ViewMenuItems terminal={false} translate={false} separator={false} />
           </DropdownMenuContent>
         </DropdownMenu>
@@ -610,7 +684,7 @@ export function WorkflowView({ id, initialUnit }: { id: string; initialUnit?: st
           </section>
         )}
       </div>
-    </div>
+    </>
   )
 }
 
@@ -1179,7 +1253,7 @@ function LeftInspectorPane({
           />
 
           {/* 底部输入区 */}
-          <div className="shrink-0 space-y-2 border-t bg-background p-2.5">
+          <div className="shrink-0 space-y-2 border-t bg-background p-2.5 pb-[max(0.625rem,env(safe-area-inset-bottom))]">
             {canSend ? (
               <>
                 {(showInFlightSteer || showReplanToggle || canWrapUpPlan) && (
@@ -1274,7 +1348,7 @@ function LeftInspectorPane({
                                 : '向架构师补充技术约束或提问…'
                               : `向 ${selectedUnit?.id} 开发代理发送接管指令…`
                     }
-                    className="max-h-36 min-h-10 resize-none overflow-y-auto text-sm"
+                    className="max-h-36 min-h-10 resize-none overflow-y-auto md:text-sm"
                   />
                   <Button
                     size="icon"
@@ -1938,7 +2012,7 @@ function GateActionBar({
               specDirtyRef.current = true
               setSpecText(e.target.value)
             }}
-            className="field-sizing-fixed h-36 max-h-60 min-h-20 resize-y overflow-y-auto bg-background text-xs"
+            className="field-sizing-fixed h-36 max-h-60 min-h-20 resize-y overflow-y-auto bg-background md:text-xs"
             placeholder="确认交给架构师的需求摘要…"
           />
         )}
@@ -2139,7 +2213,7 @@ function GateActionBar({
           onChange={(e) => setAcceptanceNote(e.target.value)}
           disabled={busy}
           placeholder="可选：补充给程序员或架构师的补差指示…"
-          className="h-8 bg-background text-xs"
+          className="h-8 bg-background md:text-xs"
         />
 
         <div className="flex flex-wrap items-center justify-end gap-2">
@@ -2367,7 +2441,7 @@ function UnitReviewInspector({
                   value={redesignText}
                   onChange={(e) => setRedesignText(e.target.value)}
                   placeholder="输入新的实现方案或避坑指导（将基于干净 checkpoint 创建 Attempt +1，旧分支自动留档）…"
-                  className="field-sizing-fixed max-h-36 min-h-16 resize-y overflow-y-auto bg-background text-xs"
+                  className="field-sizing-fixed max-h-36 min-h-16 resize-y overflow-y-auto bg-background md:text-xs"
                 />
                 <div className="flex justify-end gap-1.5">
                   <Button size="xs" variant="ghost" onClick={() => setShowRedesign(false)}>
@@ -2966,7 +3040,7 @@ function RightDispatchBoard({
                   value={search}
                   onChange={(e) => onSearchChange(e.target.value)}
                   placeholder="筛选单元…"
-                  className="h-7 pl-8 text-xs"
+                  className="h-7 pl-8 md:text-xs"
                 />
               </div>
             )}

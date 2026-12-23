@@ -48,7 +48,7 @@ const (
 	upgradeConfirmBy = 10 * time.Minute
 )
 
-var releaseFileRe = regexp.MustCompile(`^(linux|darwin)-(amd64|arm64)$`)
+var releaseFileRe = regexp.MustCompile(`^(linux|darwin|windows)-(amd64|arm64)$`)
 
 type releaseFile struct {
 	SHA256 string `json:"sha256"`
