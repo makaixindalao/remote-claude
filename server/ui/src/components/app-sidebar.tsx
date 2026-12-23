@@ -64,7 +64,7 @@ import { useData, type SessionFilter } from '@/hooks/use-data'
 import { useIsMobile } from '@/hooks/use-mobile'
 import { useReorderSlide } from '@/hooks/use-reorder-slide'
 import { archiveWorkflowTask, deleteWorkflowTask, useWorkflowList } from '@/hooks/use-workflows'
-import { TASK_STATUS_LABEL, isTaskArchived, isTaskWaiting, type WorkflowTaskSummary } from '@/lib/workflow'
+import { isTaskArchived, isTaskWaiting, taskStatusLabel, type WorkflowTaskSummary } from '@/lib/workflow'
 import { agentOf } from '@/lib/agents'
 import { foldChats, useChatOrder, useHoldOrder, useUnfolded } from '@/lib/chat-order'
 import { hasChatDrag, isPinned, pinKey, pinnedChats, readChatDrag, setChatDrag, startChatDrag, useChatDrag, type PinnedItem } from '@/lib/pins'
@@ -362,7 +362,7 @@ function WorkflowTaskItem({
           onClick={onNavigate}
           title={[
             t.title,
-            `${projectName(t.project)} · ${TASK_STATUS_LABEL[t.status] ?? t.status}${archived ? '（已归档）' : ''}`,
+            `${projectName(t.project)} · ${taskStatusLabel(t)}${archived ? '（已归档）' : ''}`,
             !archived && t.liveActivity ? `当前：${t.liveActivity}` : '',
             !archived && t.liveNote ? `最新播报：${t.liveNote}` : '',
           ]
@@ -391,7 +391,7 @@ function WorkflowTaskItem({
               {t.title}
             </div>
             <div className="flex items-center gap-1.5 truncate text-xs text-muted-foreground tabular-nums">
-              <span className={cn(!archived && waiting && 'font-medium text-(--rc-waiting)')}>{TASK_STATUS_LABEL[t.status] ?? t.status}</span>
+              <span className={cn(!archived && waiting && 'font-medium text-(--rc-waiting)')}>{taskStatusLabel(t)}</span>
               {t.totalUnits > 0 ? (
                 <span>
                   · {t.doneUnits}/{t.totalUnits}

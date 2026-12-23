@@ -663,6 +663,10 @@ func (s *claudeTextStream) handleEvent(raw json.RawMessage) {
 		return
 	}
 	switch e.Type {
+	case "message_start":
+		// 上一条消息的完整文本必先于下一条 message_start 到达；仍没等到的是上游断流后被丢弃的半截输出，
+		// 先收尾，否则重新输出的完整文本会错配到这条残块上
+		s.finish()
 	case "content_block_start":
 		s.closeCur()
 		switch e.ContentBlock.Type {
@@ -761,7 +765,7 @@ func (s *claudeTextStream) complete(final string) bool {
 	return true
 }
 
-// finish 回合结束（含取消/进程退出）时收尾所有仍在流式中的消息，避免界面一直转圈
+// finish 收尾所有仍在流式中的消息（回合结束、取消、进程退出，或断流后重新输出），避免界面一直转圈
 func (s *claudeTextStream) finish() {
 	if !s.enabled {
 		return

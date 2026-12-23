@@ -358,6 +358,30 @@ func buildArchitectPlanPrompt(task *WorkflowTask, specText, nonce string) string
 %s`, task.Project, tierNote, nonce, nonce, specText)
 }
 
+// planSchemaHint 规划块的紧凑格式模板，用于续接与纠偏时防止新会话缺 Schema
+func planSchemaHint(nonce string) string {
+	return fmt.Sprintf(`<wf-plan>
+{
+  "nonce": "%s",
+  "summary": "一句话架构总结",
+  "architecture": "完整 Markdown 架构设计与跨模块契约",
+  "features": [{"id": "f1", "title": "...", "summary": "...", "dependsOn": []}],
+  "units": [{"id": "u1", "featureId": "f1", "title": "...", "brief": "...", "acceptance": ["..."], "hintPaths": ["..."], "dependsOn": [], "suggestedTests": [{"name": "...", "cwd": ".", "argv": ["..."], "timeoutSeconds": 300}]}]
+}
+</wf-plan>`, nonce)
+}
+
+func buildPlanFixPrompt(parseErr error, nonce string) string {
+	return fmt.Sprintf("你上一条输出的 <wf-plan> JSON 校验未通过：%v。请仅修正格式并重新输出完整的 <wf-plan>...</wf-plan>，nonce 必须为 %q，确保所有 ID 均为合法 ASCII（[A-Za-z0-9_-]）且无缺失依赖与循环依赖。\n\n要求格式：\n%s", parseErr, nonce, planSchemaHint(nonce))
+}
+
+// buildPlanDiscussionNote 待审批期间附在用户消息后的说明：答疑不必重发几十 KB 的规划块，要改方案则必须给出完整新块供系统替换。
+func buildPlanDiscussionNote(nonce string) string {
+	return fmt.Sprintf(`
+
+（系统说明：当前方案正在等待用户审批。本轮只是答疑、方案不需要改动时，直接回答即可，不要重复输出规划块；若结论需要改动方案，请在回复最后输出改好的完整 <wf-plan>...</wf-plan>，格式同前，nonce 仍为 "%s"，系统会用它替换待审批方案，再由用户批准。）`, nonce)
+}
+
 func buildDeveloperPrompt(task *WorkflowTask, u *WorkflowUnit, archText, nonce string, round int, feedback string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, `你是项目 "%s" 的程序员（Developer），正在独立 worktree (%s) 中完成执行单元 [%s] %s（Attempt %d · Round %d）。

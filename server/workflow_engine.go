@@ -2,8 +2,6 @@ package main
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1154,6 +1152,7 @@ func (h *workflowHub) recoverOnStart() {
 		if changed {
 			_, _ = h.store.put(t)
 		}
+		h.adoptPlanFromHistory(t.ID)
 		if t.ArchivedAt == 0 && !isTerminalWorkflowStatus(t.Status) {
 			hasActiveTask = true
 		}
@@ -2631,7 +2630,11 @@ func (h *workflowHub) runAdHocRoleTurnRegistered(ctx context.Context, turn *wfCh
 	} else if u := task.findUnit(unitID); u != nil {
 		resumeID = u.DevSessionID
 	}
-	res, err := h.sendTurnManaged(ctx, task, channel, role, unitID, workDir, resumeID, ep, text)
+	prompt := text
+	if role == wfRoleArchitect && isPlanPendingApproval(task) {
+		prompt += buildPlanDiscussionNote(h.pendingPlanNonce(task))
+	}
+	res, err := h.sendTurnManaged(ctx, task, channel, role, unitID, workDir, resumeID, ep, prompt)
 	if (turn != nil && turn.interrupted.Load()) || ctx.Err() != nil {
 		return
 	}
@@ -2643,6 +2646,8 @@ func (h *workflowHub) runAdHocRoleTurnRegistered(ctx context.Context, turn *wfCh
 		h.appendMsg(taskID, channel, WorkflowMsg{
 			ID: "e-" + randHexStr(8), Role: "system", Text: "执行出错: " + errMsg, IsError: true, At: time.Now().UnixMilli(),
 		})
+	} else if role == wfRoleArchitect {
+		h.settleChatPlanRevision(ctx, turn, taskID, res.Text)
 	}
 	h.store.flush(taskID)
 	if latest, ok := h.store.get(taskID); ok {
@@ -2868,15 +2873,7 @@ func (h *workflowHub) runArchitectPlanningRegistered(ctx context.Context, turn *
 	if strings.TrimSpace(steeringText) != "" {
 		fullSpec = strings.TrimSpace(specText) + "\n\n## 用户补充约束\n" + strings.TrimSpace(steeringText)
 	}
-	compactSchemaHint := fmt.Sprintf(`<wf-plan>
-{
-  "nonce": "%s",
-  "summary": "一句话架构总结",
-  "architecture": "完整 Markdown 架构设计与跨模块契约",
-  "features": [{"id": "f1", "title": "...", "summary": "...", "dependsOn": []}],
-  "units": [{"id": "u1", "featureId": "f1", "title": "...", "brief": "...", "acceptance": ["..."], "hintPaths": ["..."], "dependsOn": [], "suggestedTests": [{"name": "...", "cwd": ".", "argv": ["..."], "timeoutSeconds": 300}]}]
-}
-</wf-plan>`, nonce)
+	compactSchemaHint := planSchemaHint(nonce)
 
 	promptFn := func(resumed bool) string {
 		if !resumed || strings.TrimSpace(steeringText) == "" {
@@ -2913,7 +2910,7 @@ func (h *workflowHub) runArchitectPlanningRegistered(ctx context.Context, turn *
 	plan, parseErr := parseAndValidatePlan(res.Text, nonce)
 	if parseErr != nil {
 		// 一次自动纠偏重问架构师输出严格 JSON（附带完整字段模板，防止回退新会话缺 Schema）
-		fixPrompt := fmt.Sprintf("你上一条输出的 <wf-plan> JSON 校验未通过：%v。请仅修正格式并重新输出完整的 <wf-plan>...</wf-plan>，nonce 必须为 %q，确保所有 ID 均为合法 ASCII（[A-Za-z0-9_-]）且无缺失依赖与循环依赖。\n\n要求格式：\n%s", parseErr, nonce, compactSchemaHint)
+		fixPrompt := buildPlanFixPrompt(parseErr, nonce)
 		tNow, ok2 := h.store.get(taskID)
 		if !ok2 || (turn != nil && turn.interrupted.Load()) || ctx.Err() != nil || !h.isCurrentPlanGen(taskID, planGen) {
 			return
@@ -2936,15 +2933,8 @@ func (h *workflowHub) runArchitectPlanningRegistered(ctx context.Context, turn *
 		return
 	}
 
-	archDoc := plan.Architecture
-	if strings.TrimSpace(archDoc) == "" {
-		archDoc = plan.Summary
-	}
-	archArt, _ := h.store.writeArtifact(taskID, "arch", "02-arch.md", "", 0, "text/markdown; charset=utf-8", []byte(archDoc))
-	planBytes, _ := json.MarshalIndent(plan, "", "  ")
-	planArt, _ := h.store.writeArtifact(taskID, "plan", "03-plan.json", "", 0, "application/json", planBytes)
-	sum := sha256.Sum256(planBytes)
-	digest := hex.EncodeToString(sum[:8])
+	planBytes, digest := encodeArchitectPlan(plan)
+	archArt, planArt := h.writePlanArtifacts(taskID, plan, planBytes)
 
 	// 若无需人工审批，先初始化集成分支成功后再切换为 executing，保证 executing 必有 IntegrationBranch
 	tCur, ok := h.store.get(taskID)
@@ -2964,7 +2954,6 @@ func (h *workflowHub) runArchitectPlanningRegistered(ctx context.Context, turn *
 		}
 	}
 
-	now := time.Now().UnixMilli()
 	updated, err := h.store.update(taskID, 0, func(t *WorkflowTask) error {
 		if (turn != nil && turn.interrupted.Load()) || ctx.Err() != nil || !h.isCurrentPlanGen(taskID, planGen) {
 			return errors.New("stale or interrupted planning turn")
@@ -2972,54 +2961,7 @@ func (h *workflowHub) runArchitectPlanningRegistered(ctx context.Context, turn *
 		if t.Status != wfTaskPlanning || t.ArchivedAt > 0 {
 			return errors.New("task no longer planning")
 		}
-		t.ArchitectStep = wfArchDispatch
-		t.PlanDigest = digest
-		if archArt != nil {
-			t.ArchArtifactID = archArt.ID
-			t.Artifacts = append(t.Artifacts, archArt)
-		}
-		if planArt != nil {
-			t.PlanArtifactID = planArt.ID
-			t.Artifacts = append(t.Artifacts, planArt)
-		}
-		t.Features = nil
-		if len(plan.Features) == 0 {
-			t.Features = append(t.Features, &WorkflowFeature{
-				ID: "f1", Seq: 1, Title: t.Title, Summary: plan.Summary, Status: "pending",
-			})
-		} else {
-			for i, f := range plan.Features {
-				t.Features = append(t.Features, &WorkflowFeature{
-					ID: f.ID, Seq: i + 1, Title: f.Title, Summary: f.Summary, DependsOn: f.DependsOn, Status: "pending",
-				})
-			}
-		}
-		t.Units = nil
-		for i, u := range plan.Units {
-			fid := u.FeatureID
-			if fid == "" {
-				fid = t.Features[0].ID
-			}
-			// 仅继承已批准的项目级 TestSteps；架构师建议的 SuggestedTests 须经人工在计划审批页放行
-			approvedTests := slices.Clone(t.RoleConfig.TestSteps)
-			t.Units = append(t.Units, &WorkflowUnit{
-				ID:             u.ID,
-				FeatureID:      fid,
-				Seq:            i + 1,
-				Title:          u.Title,
-				Brief:          u.Brief,
-				Acceptance:     u.Acceptance,
-				HintPaths:      u.HintPaths,
-				DependsOn:      u.DependsOn,
-				SuggestedTests: u.SuggestedTests,
-				ApprovedTests:  approvedTests,
-				Status:         wfUnitQueued,
-				ActiveActor:    "none",
-				Generation:     1,
-				Attempt:        1,
-				UpdatedAt:      now,
-			})
-		}
+		applyArchitectPlan(t, plan, digest, archArt, planArt)
 		if autoExec {
 			t.IntegrationBranch = intBranch
 			t.IntegrationSHA = intSHA
@@ -3030,7 +2972,7 @@ func (h *workflowHub) runArchitectPlanningRegistered(ctx context.Context, turn *
 		} else {
 			t.Status = wfTaskAwaitingPlanApproval
 			t.PausedFromStatus = ""
-			t.WaitingReason = fmt.Sprintf("架构师已拆出 %d 个特性、%d 个执行单元，请审阅拆分方案与建议测试命令后批准执行", len(t.Features), len(t.Units))
+			t.WaitingReason = planWaitingReason(t)
 		}
 		return nil
 	})
@@ -3043,6 +2985,59 @@ func (h *workflowHub) runArchitectPlanningRegistered(ctx context.Context, turn *
 		h.scheduleUnits(taskID)
 	} else if updated.Status == wfTaskAwaitingPlanApproval {
 		h.notifyWorkflow(updated, "waiting", "", "架构计划待审批 · "+updated.Title, updated.WaitingReason, "gate:plan:"+updated.PlanDigest)
+	}
+}
+
+// applyArchitectPlan 把校验通过的架构计划写入任务（产物、摘要、特性与执行单元），首次规划与讨论改稿共用。
+func applyArchitectPlan(t *WorkflowTask, plan *ArchitectPlanDoc, digest string, archArt, planArt *WorkflowArtifact) {
+	now := time.Now().UnixMilli()
+	t.ArchitectStep = wfArchDispatch
+	t.PlanDigest = digest
+	if archArt != nil {
+		t.ArchArtifactID = archArt.ID
+		t.Artifacts = append(t.Artifacts, archArt)
+	}
+	if planArt != nil {
+		t.PlanArtifactID = planArt.ID
+		t.Artifacts = append(t.Artifacts, planArt)
+	}
+	t.Features = nil
+	if len(plan.Features) == 0 {
+		t.Features = append(t.Features, &WorkflowFeature{
+			ID: "f1", Seq: 1, Title: t.Title, Summary: plan.Summary, Status: "pending",
+		})
+	} else {
+		for i, f := range plan.Features {
+			t.Features = append(t.Features, &WorkflowFeature{
+				ID: f.ID, Seq: i + 1, Title: f.Title, Summary: f.Summary, DependsOn: f.DependsOn, Status: "pending",
+			})
+		}
+	}
+	t.Units = nil
+	for i, u := range plan.Units {
+		fid := u.FeatureID
+		if fid == "" {
+			fid = t.Features[0].ID
+		}
+		// 仅继承已批准的项目级 TestSteps；架构师建议的 SuggestedTests 须经人工在计划审批页放行
+		approvedTests := slices.Clone(t.RoleConfig.TestSteps)
+		t.Units = append(t.Units, &WorkflowUnit{
+			ID:             u.ID,
+			FeatureID:      fid,
+			Seq:            i + 1,
+			Title:          u.Title,
+			Brief:          u.Brief,
+			Acceptance:     u.Acceptance,
+			HintPaths:      u.HintPaths,
+			DependsOn:      u.DependsOn,
+			SuggestedTests: u.SuggestedTests,
+			ApprovedTests:  approvedTests,
+			Status:         wfUnitQueued,
+			ActiveActor:    "none",
+			Generation:     1,
+			Attempt:        1,
+			UpdatedAt:      now,
+		})
 	}
 }
 
@@ -3161,7 +3156,7 @@ func (h *workflowHub) approvePlan(ctx context.Context, taskID string, req Approv
 	if snap.ArchivedAt > 0 {
 		return nil, errTaskArchived
 	}
-	if snap.Status != wfTaskAwaitingPlanApproval && !(snap.Status == wfTaskPaused && snap.PausedFromStatus == wfTaskAwaitingPlanApproval) {
+	if !isPlanPendingApproval(snap) {
 		return nil, fmt.Errorf("当前任务状态 %s 不能审批计划", snap.Status)
 	}
 	// 架构师还在答复追问时，结论可能要求重规划，不能拿旧方案直接开工
@@ -3177,7 +3172,7 @@ func (h *workflowHub) approvePlan(ctx context.Context, taskID string, req Approv
 		if t.ArchivedAt > 0 {
 			return errTaskArchived
 		}
-		if t.Status != wfTaskAwaitingPlanApproval && !(t.Status == wfTaskPaused && t.PausedFromStatus == wfTaskAwaitingPlanApproval) {
+		if !isPlanPendingApproval(t) {
 			return fmt.Errorf("当前任务状态 %s 不能审批计划", t.Status)
 		}
 		if req.PlanDigest != "" && t.PlanDigest != "" && req.PlanDigest != t.PlanDigest {
@@ -7381,7 +7376,7 @@ func (h *workflowHub) controlTask(taskID, action string) (*WorkflowTask, error) 
 				return nil
 			case wfTaskAwaitingPlanApproval:
 				t.Status = wfTaskAwaitingPlanApproval
-				t.WaitingReason = fmt.Sprintf("架构师已拆出 %d 个特性、%d 个执行单元，请审阅拆分方案与建议测试命令后批准执行", len(t.Features), len(t.Units))
+				t.WaitingReason = planWaitingReason(t)
 				return nil
 			case wfTaskAwaitingMerge:
 				t.Status = wfTaskAwaitingMerge

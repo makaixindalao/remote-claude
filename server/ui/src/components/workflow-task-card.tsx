@@ -10,7 +10,7 @@ import { timeAgo } from '@/lib/format'
 import { href } from '@/lib/route'
 import { cn } from '@/lib/utils'
 import {
-  TASK_STATUS_LABEL,
+  taskStatusLabel,
   channelRoleShortLabel,
   formatElapsedCompact,
   formatHeartbeat,
@@ -115,7 +115,7 @@ export function WorkflowTaskCard({
             </>
           )}
           <span className={cn(!archived && waiting && 'font-medium text-(--rc-waiting)', !archived && done && 'text-(--rc-done)')}>
-            {TASK_STATUS_LABEL[task.status] ?? task.status}
+            {taskStatusLabel(task)}
           </span>
           <span>·</span>
           <span className="shrink-0">{timeAgo(archived ? (task.archivedAt ?? task.updatedAt) : task.updatedAt)}</span>

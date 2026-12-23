@@ -58,7 +58,7 @@ import { href, navigate } from '@/lib/route'
 import { cn } from '@/lib/utils'
 import {
   ARCH_STEPS,
-  TASK_STATUS_LABEL,
+  taskStatusLabel,
   UNIT_STATUS_LABEL,
   channelRoleShortLabel,
   isTaskWaiting,
@@ -636,7 +636,7 @@ const TaskSummaryNode = memo(function TaskSummaryNode({ data }: NodeProps<Node<T
           <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-muted-foreground">
             <span className="font-mono">{task.shortId}</span>
             <span>·</span>
-            <span>{TASK_STATUS_LABEL[task.status] ?? task.status}</span>
+            <span>{taskStatusLabel(task)}</span>
           </div>
         </div>
         <button
@@ -1376,7 +1376,7 @@ function OverviewCanvasInner({ project, tasks }: { project: string; tasks: Workf
                     className="inline-flex max-w-52 items-center gap-1.5 rounded-lg border border-(--rc-waiting)/30 bg-(--rc-waiting)/8 px-2 py-1 text-left transition-colors hover:bg-(--rc-waiting)/15"
                   >
                     <span className="truncate font-medium text-foreground">{t.title}</span>
-                    <span className="shrink-0 text-[10px] text-(--rc-waiting)">{TASK_STATUS_LABEL[t.status]}</span>
+                    <span className="shrink-0 text-[10px] text-(--rc-waiting)">{taskStatusLabel(t)}</span>
                   </button>
                 ))}
               </div>

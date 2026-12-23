@@ -1165,7 +1165,9 @@ func (t *WorkflowTask) summary() WorkflowTaskSummary {
 		ArchivedAt:      t.ArchivedAt,
 	}
 	if t.ArchivedAt == 0 {
-		if t.Status == wfTaskAwaitingConfirm || t.Status == wfTaskAwaitingPlanApproval || t.Status == wfTaskAwaitingMerge ||
+		// PM / 架构师仍在回复时还轮不到用户确认，不计入「待我处理」
+		if (t.Status == wfTaskAwaitingConfirm && t.ChannelActivity["pm"] == "") ||
+			(t.Status == wfTaskAwaitingPlanApproval && t.ChannelActivity["architect"] == "") || t.Status == wfTaskAwaitingMerge ||
 			(t.Status == wfTaskPaused && t.PauseKind == wfPauseHold) {
 			s.WaitingCount++
 		}

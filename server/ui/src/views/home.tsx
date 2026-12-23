@@ -45,7 +45,7 @@ import { quietFor, timeAgo, timeUntil } from '@/lib/format'
 import { statusText } from '@/lib/palette'
 import { cn } from '@/lib/utils'
 import { href, hrefOn, termName } from '@/lib/route'
-import { TASK_STATUS_LABEL, isTaskWaiting } from '@/lib/workflow'
+import { isTaskWaiting, taskStatusLabel } from '@/lib/workflow'
 
 const WorkflowOverviewCanvas = lazy(() =>
   import('@/components/workflow-canvas').then((m) => ({ default: m.WorkflowOverviewCanvas })),
@@ -180,7 +180,7 @@ export function HomeView() {
                     >
                       <span className="truncate font-medium text-foreground">{t.title}</span>
                       <span className="shrink-0 text-muted-foreground">{projectName(t.project)}</span>
-                      <span className="shrink-0 font-medium text-(--rc-waiting)">{TASK_STATUS_LABEL[t.status] ?? t.status}</span>
+                      <span className="shrink-0 font-medium text-(--rc-waiting)">{taskStatusLabel(t)}</span>
                     </a>
                   ))}
                 </div>

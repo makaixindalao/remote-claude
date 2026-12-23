@@ -504,6 +504,20 @@ export const TASK_STATUS_LABEL: Record<string, string> = {
   failed: '已失败',
 }
 
+type GateLiveFields = { status: string; liveActivity?: string; channelActivity?: Record<string, string> }
+
+/** 状态停在待确认 / 待审批，但 PM / 架构师仍在回复：还轮不到用户操作（总览摘要看 liveActivity，详情看 channelActivity）。 */
+export function isGateGenerating(t: GateLiveFields): boolean {
+  if (t.status === 'awaiting_confirm') return Boolean(t.channelActivity?.pm || t.liveActivity)
+  if (t.status === 'awaiting_plan_approval') return Boolean(t.channelActivity?.architect || t.liveActivity)
+  return false
+}
+
+export function taskStatusLabel(t: GateLiveFields): string {
+  if (isGateGenerating(t)) return t.status === 'awaiting_confirm' ? '产品经理回复中' : '架构师回复中'
+  return TASK_STATUS_LABEL[t.status] ?? t.status
+}
+
 export const UNIT_STATUS_LABEL: Record<string, string> = {
   queued: '排队中',
   waiting_dependencies: '等待依赖',
@@ -545,8 +559,9 @@ export function isTaskArchived(t: { archivedAt?: number }): boolean {
   return Boolean(t.archivedAt && t.archivedAt > 0)
 }
 
-export function isTaskWaiting(t: Pick<WorkflowTaskSummary, 'status' | 'waitingCount' | 'archivedAt'>): boolean {
+export function isTaskWaiting(t: Pick<WorkflowTaskSummary, 'status' | 'waitingCount' | 'archivedAt' | 'liveActivity'>): boolean {
   if (isTaskArchived(t)) return false
+  if (isGateGenerating(t)) return t.waitingCount > 0
   return (
     t.waitingCount > 0 ||
     t.status === 'awaiting_confirm' ||

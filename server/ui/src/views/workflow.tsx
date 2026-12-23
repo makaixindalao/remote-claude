@@ -70,7 +70,7 @@ import { cn } from '@/lib/utils'
 import { useView, type ToolMode } from '@/lib/view'
 import {
   ARCH_STEPS,
-  TASK_STATUS_LABEL,
+  taskStatusLabel,
   UNIT_STATUS_LABEL,
   WRAP_UP_PLAN_PROMPT,
   archStepIndex,
@@ -362,7 +362,7 @@ export function WorkflowView({ id, initialUnit }: { id: string; initialUnit?: st
             <span>·</span>
             <span className="font-mono">{task.shortId}</span>
             <span>·</span>
-            <span>{TASK_STATUS_LABEL[task.status] ?? task.status}</span>
+            <span>{taskStatusLabel(task)}</span>
             {archived && (
               <Badge variant="secondary" className="px-1.5 py-0 text-[10px]">
                 已归档
@@ -1624,7 +1624,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
         {(body || !plan) && (
           <Markdown text={body || (msg.streaming ? '…' : '')} streaming={msg.streaming} className="text-sm leading-relaxed" />
         )}
-        {plan && <PlanBlockFold raw={plan.raw} closed={plan.closed} />}
+        {plan && <PlanBlockFold raw={plan.raw} closed={plan.closed} streaming={Boolean(msg.streaming)} />}
       </div>
     </div>
   )
@@ -1652,7 +1652,7 @@ function splitPlanBlock(text: string): { body: string; plan: { raw: string; clos
   return { body, plan: { raw, closed: close >= 0 } }
 }
 
-function PlanBlockFold({ raw, closed }: { raw: string; closed: boolean }) {
+function PlanBlockFold({ raw, closed, streaming }: { raw: string; closed: boolean; streaming: boolean }) {
   const [open, setOpen] = useState(false)
   const size = raw.length >= 1024 ? `${(raw.length / 1024).toFixed(1)} KB` : `${raw.length} 字符`
   return (
@@ -1662,7 +1662,11 @@ function PlanBlockFold({ raw, closed }: { raw: string; closed: boolean }) {
       className="rounded-lg border border-dashed bg-muted/20 px-3 py-1.5 text-xs text-muted-foreground"
     >
       <summary className="cursor-pointer select-none">
-        {closed ? `规划块 <wf-plan>（JSON · ${size}），拆分结果见「产物」` : `正在输出规划块 <wf-plan>…（${size}）`}
+        {closed
+          ? `规划块 <wf-plan>（JSON · ${size}），拆分结果见「产物」`
+          : streaming
+            ? `正在输出规划块 <wf-plan>…（${size}）`
+            : `规划块 <wf-plan> 中途断开，未输出完（${size}），以后面的回复为准`}
       </summary>
       {open && (
         <pre className="mt-1.5 max-h-96 overflow-auto font-mono text-[11px] leading-relaxed break-all whitespace-pre-wrap">{raw}</pre>
