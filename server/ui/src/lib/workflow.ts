@@ -573,6 +573,9 @@ export function isTaskWaiting(t: Pick<WorkflowTaskSummary, 'status' | 'waitingCo
 export const WRAP_UP_PLAN_PROMPT =
   '请停止继续大范围扫描，基于目前已完成的代码调研，立即整理架构设计并按格式输出完整方案与 <wf-plan> 规划块。'
 
+export const PM_CONTINUE_PROMPT =
+  '你上一轮没有产出需求规格。请基于已经读过的内容继续，不用从头重查，完成需求梳理，并给出需要我确认的问题和规格摘要。'
+
 export function preferredChannelForTask(task: WorkflowTask): string {
   if (task.channelActivity?.pm && !task.channelActivity?.architect) return 'pm'
   if (task.channelActivity?.architect) return 'architect'

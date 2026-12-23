@@ -323,6 +323,8 @@ func buildPMInitialPrompt(project, rawPrompt string) string {
 %s`, project, rawPrompt)
 }
 
+const pmContinuePrompt = "刚才你这一轮因服务重启或任务暂停被中断。请基于已经读过的内容继续，不用从头重查，完成需求梳理，并给出需要用户确认的问题和规格摘要。"
+
 func buildArchitectPlanPrompt(task *WorkflowTask, specText, nonce string) string {
 	tierNote := "由你根据真实工程复杂度全权决定特性数量（N）和执行单元数量（M），没有任何数量上限限制；尽量识别可并行的独立单元并明确串行依赖（dependsOn）。"
 	if task.Tier == wfTierFast {

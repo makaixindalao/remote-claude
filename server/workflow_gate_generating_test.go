@@ -120,3 +120,78 @@ func TestWorkflowGatesRejectWhileGenerating(t *testing.T) {
 	}
 	_, _ = h.controlTask(task.ID, "cancel")
 }
+
+// PM 首轮没做完就遇到重启或暂停：不得变成待确认，恢复后续接原会话做完；没有任何产出时不能拿原始需求直接确认。
+func TestWorkflowIntakeInterruptedContinuesPM(t *testing.T) {
+	root := t.TempDir()
+	initTestRepo(t, root, "demo-app")
+	started, release := make(chan struct{}, 4), make(chan struct{})
+	prompts, resumes := make(chan string, 8), make(chan string, 8)
+	s := newTestWorkflowServer(t, root, &roleHookFactory{
+		onStart: func(opts StreamStartOpts) StreamSession {
+			resumes <- opts.ResumeID
+			bs := &blockingTestSession{sid: "sid-pm", workDir: opts.WorkDir, alive: true, cb: opts.CB}
+			bs.onTurn = func(ctx context.Context, text string, cb StreamCallbacks) (StreamTurnResult, error) {
+				cb.OnSessionID("sid-pm")
+				prompts <- text
+				started <- struct{}{}
+				select {
+				case <-release:
+					return StreamTurnResult{SessionID: "sid-pm", Text: "完整规格"}, nil
+				case <-ctx.Done():
+					return StreamTurnResult{SessionID: "sid-pm", IsError: true, Error: ctx.Err().Error()}, ctx.Err()
+				}
+			}
+			return bs
+		},
+	})
+	h := s.workflows
+	task, err := h.createTask(context.Background(), CreateWorkflowReq{Project: "demo-app", Prompt: "原始需求"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	get := func() *WorkflowTask { cur, _ := h.store.get(task.ID); return cur }
+	waitSignal(t, started, "first turn")
+	<-prompts
+	<-resumes
+
+	// 暂停 → 恢复：回到 intake 并续接原会话
+	if _, err := h.controlTask(task.ID, "pause"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.confirmSpec(task.ID, ConfirmSpecReq{SpecText: "原始需求"}); err == nil {
+		t.Fatal("raw prompt must not be confirmable before PM produced anything")
+	}
+	waitFor(t, func() bool { return !h.channelGenerating(task.ID, "pm") }, "paused turn exited")
+	if _, err := h.confirmSpec(task.ID, ConfirmSpecReq{SpecText: "原始需求"}); !errors.Is(err, errPMNoSpec) {
+		t.Fatalf("want errPMNoSpec, got %v", err)
+	}
+	if got, err := h.controlTask(task.ID, "resume"); err != nil || got.Status != wfTaskIntake {
+		t.Fatalf("resume should return to intake: %v %+v", err, got)
+	}
+	waitSignal(t, started, "continued after resume")
+	if p, r := <-prompts, <-resumes; p != pmContinuePrompt || r != "sid-pm" {
+		t.Fatalf("should continue the original session, resume=%q prompt=%q", r, p)
+	}
+
+	// 服务重启：在途 turn 被掐断后按启动流程对账，仍是 intake 并自动续跑
+	h.shutdown()
+	waitFor(t, func() bool { return !h.channelGenerating(task.ID, "pm") }, "turn cut by shutdown")
+	h.mu.Lock()
+	h.shuttingDown = false // 复用同一个 hub 模拟新进程
+	h.mu.Unlock()
+	h.recoverOnStart()
+	waitSignal(t, started, "continued after restart")
+	if p, r := <-prompts, <-resumes; get().Status != wfTaskIntake || p != pmContinuePrompt || r != "sid-pm" {
+		t.Fatalf("restart must keep intake and continue: status=%s resume=%q prompt=%q", get().Status, r, p)
+	}
+	release <- struct{}{}
+	waitFor(t, func() bool { return get().Status == wfTaskAwaitingConfirm }, "awaiting_confirm")
+	if get().SpecSummary != "完整规格" {
+		t.Fatalf("unexpected spec %q", get().SpecSummary)
+	}
+	if _, err := h.confirmSpec(task.ID, ConfirmSpecReq{}); err != nil {
+		t.Fatalf("confirm after PM finished: %v", err)
+	}
+	_, _ = h.controlTask(task.ID, "cancel")
+}

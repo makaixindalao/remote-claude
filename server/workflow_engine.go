@@ -33,6 +33,7 @@ const wfTurnArchitectPlan = "architect-plan"
 
 var (
 	errPMGenerating        = errors.New("产品经理仍在生成回复，请等本轮完成后再确认需求")
+	errPMNoSpec            = errors.New("产品经理还没有产出需求规格，请先让产品经理完成梳理；想跳过的话，请自己编辑好规格再确认")
 	errArchitectGenerating = errors.New("架构师仍在生成回复，请等本轮完成后再批准计划")
 )
 
@@ -1056,6 +1057,7 @@ func (h *workflowHub) spawnTaskGoroutine(taskID, unitID, label string, fn func()
 func (h *workflowHub) recoverOnStart() {
 	var toSchedule []string
 	var restartGuardian []string
+	var toContinuePM []string
 	hasActiveTask := false
 	for _, t := range h.store.allTasks() {
 		changed := false
@@ -1146,8 +1148,10 @@ func (h *workflowHub) recoverOnStart() {
 			t.WaitingReason = "rcweb 重启中断了主线合并操作，请重新确认合并"
 			changed = true
 		case wfTaskIntake:
-			t.Status = wfTaskAwaitingConfirm
-			changed = true
+			// 首轮还没有任何规格，不能当成待确认；保持 intake，稍后续接原会话做完
+			if t.ArchivedAt == 0 {
+				toContinuePM = append(toContinuePM, t.ID)
+			}
 		}
 		if changed {
 			_, _ = h.store.put(t)
@@ -1171,6 +1175,9 @@ func (h *workflowHub) recoverOnStart() {
 		h.spawnTaskGoroutine(id, "", "recover-schedule", func() {
 			h.scheduleUnits(id)
 		})
+	}
+	for _, tid := range toContinuePM {
+		h.continuePMIntake(tid)
 	}
 	for _, tid := range restartGuardian {
 		h.triggerGuardianHook(tid, "hook:restart_interrupted", "task", guardianSignal{
@@ -2206,6 +2213,19 @@ func (h *workflowHub) runPMTurnRegistered(ctx context.Context, turn *wfChannelTu
 	}
 }
 
+// continuePMIntake 首轮需求沟通被重启或暂停打断、还没有规格时，续接原会话让产品经理做完，不把半截状态当成待确认。
+func (h *workflowHub) continuePMIntake(taskID string) {
+	actTok := h.beginChannelActivity(taskID, "pm", "正在恢复产品经理…")
+	ctx, turn, finish := h.registerChannelTurn(taskID, "pm", "pm", actTok, h.taskContext(taskID))
+	if !h.spawnTaskGoroutine(taskID, "", "pm-continue", func() {
+		defer finish()
+		h.runPMTurnRegistered(ctx, turn, taskID, pmContinuePrompt, false, actTok)
+	}) {
+		h.clearChannelActivity(taskID, "pm", actTok)
+		finish()
+	}
+}
+
 func detectSuggestedTier(text string) string {
 	low := strings.ToLower(text)
 	switch {
@@ -2756,8 +2776,9 @@ func (h *workflowHub) confirmSpec(taskID string, req ConfirmSpecReq) (*WorkflowT
 	if specText == "" {
 		specText = strings.TrimSpace(task.SpecSummary)
 	}
-	if specText == "" {
-		specText = task.RawPrompt
+	// PM 什么都没产出时，原始需求原样交给架构师等于跳过需求沟通；用户自己写了规格才放行
+	if strings.TrimSpace(task.SpecSummary) == "" && (specText == "" || specText == strings.TrimSpace(task.RawPrompt)) {
+		return nil, errPMNoSpec
 	}
 	art, err := h.store.writeArtifact(taskID, "spec", "01-spec.md", "", 0, "text/markdown; charset=utf-8", []byte(specText))
 	if err != nil {
@@ -7372,6 +7393,11 @@ func (h *workflowHub) controlTask(taskID, action string) (*WorkflowTask, error) 
 
 			switch orig {
 			case wfTaskIntake, wfTaskAwaitingConfirm:
+				if orig == wfTaskIntake && strings.TrimSpace(t.SpecSummary) == "" {
+					t.Status = wfTaskIntake
+					nextAction = "pm"
+					return nil
+				}
 				t.Status = wfTaskAwaitingConfirm
 				return nil
 			case wfTaskAwaitingPlanApproval:
@@ -7491,6 +7517,11 @@ func (h *workflowHub) controlTask(taskID, action string) (*WorkflowTask, error) 
 		h.ensureWatchdog()
 		h.broadcastTask(t)
 		switch nextAction {
+		case "pm":
+			h.continuePMIntake(taskID)
+			if latest, ok := h.store.get(taskID); ok {
+				t = latest
+			}
 		case "integrate":
 			if launchAccept != nil {
 				launchAccept("resume-integrate", func(ctx context.Context, gen uint64) bool {

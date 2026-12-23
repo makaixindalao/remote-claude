@@ -77,6 +77,7 @@ import {
   canReplanTask,
   channelStartedAtOf,
   countOpenBlockingIssues,
+  PM_CONTINUE_PROMPT,
   extractLatestPMSpecCandidate,
   formatElapsedCompact,
   formatHeartbeat,
@@ -1833,6 +1834,20 @@ function GateActionBar({
       Boolean(latestPMSpec) &&
       latestPMSpec !== specTrim &&
       (specTrim === rawTrim || Boolean(task.lastError))
+    // PM 没有任何产出时不能拿原始需求直接确认；自己改写过规格才放行（与服务端同规则）
+    const pmNoSpec = !pmGenerating && !task.specSummary?.trim()
+    const confirmBlocked = pmGenerating || (pmNoSpec && (!specTrim || specTrim === rawTrim))
+    const continuePM = async () => {
+      setBusy(true)
+      try {
+        onTaskChange(await workflowApi.sendMessage(task.id, 'pm', PM_CONTINUE_PROMPT))
+        onSelectChannel?.('pm', 'chat')
+      } catch (e) {
+        handleActionError(e)
+      } finally {
+        setBusy(false)
+      }
+    }
     const specLenLabel = specTrim.length >= 1000 ? `${(specTrim.length / 1000).toFixed(1)}k 字` : `${specTrim.length} 字`
 
     const confirmSpec = async () => {
@@ -1857,7 +1872,13 @@ function GateActionBar({
         <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
           <span className="inline-flex items-center gap-1.5 font-medium text-(--rc-waiting)">
             {pmGenerating ? <Loader2Icon className="size-3.5 shrink-0 animate-spin" /> : <AlertCircleIcon className="size-3.5 shrink-0" />}
-            <span>{pmGenerating ? '产品经理正在回复，完成后可确认需求' : '待确认需求规格（可继续与 PM 沟通或编辑）'}</span>
+            <span>
+              {pmGenerating
+                ? '产品经理正在回复，完成后可确认需求'
+                : pmNoSpec
+                  ? '产品经理还没有产出需求规格，请让它继续，或自己编辑规格后确认'
+                  : '待确认需求规格（可继续与 PM 沟通或编辑）'}
+            </span>
           </span>
           <div className="flex items-center gap-1.5">
             <Button
@@ -1913,8 +1934,14 @@ function GateActionBar({
             placeholder="确认交给架构师的需求摘要…"
           />
         )}
-        <div className="flex justify-end">
-          <Button size="sm" variant="cta" disabled={busy || pmGenerating} onClick={() => void confirmSpec()}>
+        <div className="flex justify-end gap-2">
+          {pmNoSpec && (
+            <Button size="sm" variant="outline" disabled={busy} onClick={() => void continuePM()}>
+              <PlayIcon className="size-3.5" />
+              让产品经理继续
+            </Button>
+          )}
+          <Button size="sm" variant="cta" disabled={busy || confirmBlocked} onClick={() => void confirmSpec()}>
             {busy ? <Loader2Icon className="size-3.5 animate-spin" /> : <CheckIcon className="size-3.5" />}
             确认需求并交给架构师
           </Button>
