@@ -3231,3 +3231,119 @@ func TestWorkflowPartialReviewerErrorWithBlockersProceedsToFix(t *testing.T) {
 		t.Fatalf("round 1 must be recorded as request_changes: %+v", u1.Rounds)
 	}
 }
+
+func TestWorkflowMergeIntegrationToBase_DirtyReportingAndRcWfExclusion(t *testing.T) {
+	rcRoot, projDir := initTempWorkflowRepo(t)
+	ctx := context.Background()
+	g := newWfGitManager()
+
+	baseBranchOut, err := wfGitCmd(ctx, projDir, "symbolic-ref", "--short", "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseBranch := strings.TrimSpace(baseBranchOut)
+	baseSHA, err := g.headSHA(ctx, projDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	intBr, _, err := g.createIntegrationBranch(ctx, projDir, "merge-dirty", baseSHA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, wtDir, err := g.createAttemptWorktree(ctx, rcRoot, projDir, "demo-app", "merge-dirty", "u1", 1, 1, baseSHA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wtDir, "feature.txt"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	candSHA, _, err := g.stageAndCommitWorktree(ctx, wtDir, "add feature", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	intSHA, conflicts, err := g.reverseMergeAndAdvance(ctx, projDir, wtDir, intBr, candSHA, "u1")
+	if err != nil || len(conflicts) > 0 {
+		t.Fatalf("advance integration branch failed: err=%v conflicts=%v", err, conflicts)
+	}
+
+	// 1. 已追踪文件有未提交改动：报错必须明确带出主工作区路径、具体文件名与集成分支名
+	origReadme, err := os.ReadFile(filepath.Join(projDir, "README.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(projDir, "README.md"), []byte("dirty edit\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := g.mergeIntegrationToBase(ctx, projDir, baseBranch, baseSHA, intBr, intSHA); err == nil {
+		t.Fatal("expected mergeIntegrationToBase to reject dirty tracked file")
+	} else {
+		msg := err.Error()
+		if !strings.Contains(msg, projDir) || !strings.Contains(msg, "M README.md") || !strings.Contains(msg, intBr) {
+			t.Fatalf("expected error to include repoDir, dirty file and integration branch, got: %s", msg)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(projDir, "README.md"), origReadme, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. 未跟踪中文目录：报错必须以可读 UTF-8 展示而非八进制转义
+	cnDir := filepath.Join(projDir, "参考文档")
+	if err := os.MkdirAll(cnDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cnDir, "说明.md"), []byte("note\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := g.mergeIntegrationToBase(ctx, projDir, baseBranch, baseSHA, intBr, intSHA); err == nil {
+		t.Fatal("expected mergeIntegrationToBase to reject untracked directory")
+	} else {
+		msg := err.Error()
+		if !strings.Contains(msg, "?? 参考文档/") {
+			t.Fatalf("expected readable UTF-8 untracked dir in error, got: %s", msg)
+		}
+		if strings.Contains(msg, `\345`) {
+			t.Fatalf("expected no octal-escaped UTF-8 path in error, got: %s", msg)
+		}
+	}
+	if err := os.RemoveAll(cnDir); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. 主工作区残留 .rc-wf/ 内部目录（即便 info/exclude 未排除）：不应误判为脏改动，应正常合入
+	commonDir, err := g.gitCommonDir(ctx, projDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(commonDir, "info", "exclude"), []byte(""), 0o644)
+	if err := os.MkdirAll(filepath.Join(projDir, ".rc-wf"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(projDir, ".rc-wf", "tmp.json"), []byte("{}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mergedSHA, err := g.mergeIntegrationToBase(ctx, projDir, baseBranch, baseSHA, intBr, intSHA)
+	if err != nil {
+		t.Fatalf("expected mergeIntegrationToBase to ignore .rc-wf/ and succeed, got: %v", err)
+	}
+	if mergedSHA != intSHA {
+		t.Fatalf("expected fast-forward mergedSHA=%s, got %s", intSHA, mergedSHA)
+	}
+}
+
+func TestWorkflowDirtyStatusHelpers(t *testing.T) {
+	lines := parseDirtyStatusLines("?? .rc-wf/\n?? .rc-wf/scratch.txt\n?? .rc-wf\n?? .rc-wf-extra/a.txt\n M deploy.sh\nR  .rc-wf/a -> keep.txt\n")
+	if len(lines) != 3 {
+		t.Fatalf("expected 3 dirty lines, got %d: %q", len(lines), lines)
+	}
+	if lines[0] != "?? .rc-wf-extra/a.txt" || lines[1] != " M deploy.sh" || lines[2] != "R  .rc-wf/a -> keep.txt" {
+		t.Fatalf("unexpected parsed dirty lines: %q", lines)
+	}
+	short := formatDirtySummary([]string{" M deploy.sh", "?? 参考文档/"}, 180)
+	if short != "M deploy.sh; ?? 参考文档/" {
+		t.Fatalf("unexpected short summary: %q", short)
+	}
+	long := formatDirtySummary([]string{" M file-one.go", " M file-two.go", " M file-three.go"}, 20)
+	if !strings.HasSuffix(long, "… 等共 3 项") {
+		t.Fatalf("expected truncated count suffix, got: %q", long)
+	}
+}

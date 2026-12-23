@@ -1814,10 +1814,18 @@ function GateActionBar({
     if (task.suggestedTier) setTier(task.suggestedTier)
   }, [task.suggestedTier])
 
-  const handleActionError = (e: unknown) => {
+  const handleActionError = (e: unknown, forceRefresh = false) => {
     const msg = e instanceof Error ? e.message : String(e)
     toast.error(msg)
-    if (msg.includes('期望版本') || msg.includes('仍在生成') || msg.includes('状态已更新') || msg.includes('状态已变更') || msg.includes('主线分支')) {
+    if (
+      forceRefresh ||
+      msg.includes('期望版本') ||
+      msg.includes('仍在生成') ||
+      msg.includes('状态已更新') ||
+      msg.includes('状态已变更') ||
+      msg.includes('主线分支') ||
+      msg.includes('主工作区')
+    ) {
       void onRefresh()
     }
   }
@@ -2204,7 +2212,7 @@ function GateActionBar({
           toast.success(`已合入主线分支 ${task.baseBranch}`)
         }
       } catch (e) {
-        handleActionError(e)
+        handleActionError(e, true)
       } finally {
         setBusy(false)
       }
@@ -2223,6 +2231,11 @@ function GateActionBar({
           {baseMoved && (
             <p className="rounded-md bg-(--rc-waiting)/12 px-2 py-1 text-(--rc-waiting) tabular-nums">
               提示：{task.baseBranch} 已从 {task.baseSha.slice(0, 8)} 前进至 {liveBaseSha.slice(0, 8)}，合入时将确认并尝试 --no-ff 合并。
+            </p>
+          )}
+          {task.lastError && (
+            <p className="rounded-md bg-(--rc-error)/8 px-2 py-1.5 font-mono text-(--rc-error) break-all">
+              {task.lastError}
             </p>
           )}
         </div>

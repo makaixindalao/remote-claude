@@ -290,12 +290,8 @@ func (g *wfGitManager) verifyWorktreeBranch(ctx context.Context, repoDir, wtDir,
 	return nil
 }
 
-// worktreeDirtyLines 返回工作树内所有已追踪修改、暂存改动及未跟踪文件（仅忽略 .rc-wf/ 内部目录）。
-func (g *wfGitManager) worktreeDirtyLines(ctx context.Context, wtDir string) ([]string, error) {
-	out, err := wfGitCmd(ctx, wtDir, "status", "--porcelain", "--untracked-files=all")
-	if err != nil {
-		return nil, err
-	}
+// parseDirtyStatusLines 解析 git status --porcelain 输出，忽略内部工作流元目录 .rc-wf/。
+func parseDirtyStatusLines(out string) []string {
 	var dirty []string
 	for _, rawLine := range strings.Split(out, "\n") {
 		line := strings.TrimRight(rawLine, "\r")
@@ -306,13 +302,51 @@ func (g *wfGitManager) worktreeDirtyLines(ctx context.Context, wtDir string) ([]
 		if len(line) > 3 {
 			pathPart = strings.TrimSpace(line[3:])
 		}
+		unquoted := strings.Trim(pathPart, `"`)
 		// 忽略内部工作流元目录 .rc-wf/
-		if pathPart == ".rc-wf" || strings.HasPrefix(pathPart, ".rc-wf/") {
+		if !strings.Contains(pathPart, " -> ") && (unquoted == ".rc-wf" || strings.HasPrefix(unquoted, ".rc-wf/")) {
 			continue
 		}
 		dirty = append(dirty, line)
 	}
-	return dirty, nil
+	return dirty
+}
+
+func formatDirtySummary(dirty []string, maxRunes int) string {
+	items := make([]string, 0, len(dirty))
+	for _, line := range dirty {
+		s := strings.TrimSpace(line)
+		s = strings.ReplaceAll(s, "\t", " ")
+		if s != "" {
+			items = append(items, s)
+		}
+	}
+	joined := strings.Join(items, "; ")
+	if maxRunes > 0 {
+		runes := []rune(joined)
+		if len(runes) > maxRunes {
+			return string(runes[:maxRunes]) + fmt.Sprintf("… 等共 %d 项", len(items))
+		}
+	}
+	return joined
+}
+
+func (g *wfGitManager) dirtyStatusLines(ctx context.Context, dir, untrackedMode string) ([]string, error) {
+	out, err := wfGitCmd(ctx, dir, "-c", "core.quotePath=false", "status", "--porcelain", "--untracked-files="+untrackedMode)
+	if err != nil {
+		return nil, err
+	}
+	return parseDirtyStatusLines(out), nil
+}
+
+// worktreeDirtyLines 返回工作树内所有已追踪修改、暂存改动及未跟踪文件（仅忽略 .rc-wf/ 内部目录）。
+func (g *wfGitManager) worktreeDirtyLines(ctx context.Context, wtDir string) ([]string, error) {
+	return g.dirtyStatusLines(ctx, wtDir, "all")
+}
+
+// mainWorktreeDirtyLines 检查主工作区未提交改动与未跟踪项（折叠未跟踪目录、正常展示中文路径、忽略 .rc-wf/）。
+func (g *wfGitManager) mainWorktreeDirtyLines(ctx context.Context, repoDir string) ([]string, error) {
+	return g.dirtyStatusLines(ctx, repoDir, "normal")
 }
 
 // verifyTrackedAndHeadUnchanged 验证集成 worktree 的 HEAD、暂存区与已追踪文件未相对 lockedSHA 发生漂移。
@@ -404,7 +438,7 @@ func (g *wfGitManager) createIntegrationWorktree(ctx context.Context, rcRoot, re
 			return "", "", fmt.Errorf("检查集成 worktree 状态失败: %w", derr)
 		}
 		if len(dirty) > 0 {
-			return "", "", fmt.Errorf("集成 worktree 存在未提交改动（%s），拒绝自动丢弃现场，请先人工检查或清理", oneLine(strings.Join(dirty, "; "), 160))
+			return "", "", fmt.Errorf("集成 worktree 存在未提交改动（%s），拒绝自动丢弃现场，请先人工检查或清理", formatDirtySummary(dirty, 160))
 		}
 		if _, err := wfGitCmd(ctx, wtDir, "checkout", "--detach", lockedSHA); err != nil {
 			return "", "", fmt.Errorf("切换集成 worktree 到锁定提交 %s 失败: %w", shortSHA(lockedSHA), err)
@@ -542,11 +576,11 @@ func (g *wfGitManager) stageAndCommitWorktree(ctx context.Context, wtDir, messag
 		}
 	}
 
-	st, err := wfGitCmd(ctx, wtDir, "status", "--porcelain")
+	dirtyAfterStage, err := g.worktreeDirtyLines(ctx, wtDir)
 	if err != nil {
 		return "", false, err
 	}
-	if strings.TrimSpace(st) == "" && !merging {
+	if len(dirtyAfterStage) == 0 && !merging {
 		head, err := wfGitCmd(ctx, wtDir, "rev-parse", "HEAD")
 		return strings.TrimSpace(head), false, err
 	}
@@ -602,7 +636,7 @@ func (g *wfGitManager) reverseMergeAndAdvance(ctx context.Context, repoDir, wtDi
 		return "", nil, derr
 	}
 	if len(dirty) > 0 {
-		return "", nil, fmt.Errorf("审查后工作区存在未提交改动或新增文件（%s），请重新生成候选并审查后再合入", oneLine(strings.Join(dirty, "; "), 160))
+		return "", nil, fmt.Errorf("审查后工作区存在未提交改动或新增文件（%s），请重新生成候选并审查后再合入", formatDirtySummary(dirty, 160))
 	}
 	// 3. 验证 HEAD 与已审查 candidateSHA 一致
 	curHead, err := g.headSHA(ctx, wtDir)
@@ -688,12 +722,12 @@ func (g *wfGitManager) mergeIntegrationToBase(ctx context.Context, repoDir, base
 	if err != nil || strings.TrimSpace(curBr) != baseBranch {
 		return "", fmt.Errorf("主工作区当前不在 %s 分支（当前: %s），已安全保留集成分支 %s，请切回后手动合并", baseBranch, strings.TrimSpace(curBr), integrationBranch)
 	}
-	dirty, err := wfGitCmd(ctx, repoDir, "status", "--porcelain")
+	dirty, err := g.mainWorktreeDirtyLines(ctx, repoDir)
 	if err != nil {
 		return "", err
 	}
-	if strings.TrimSpace(dirty) != "" {
-		return "", fmt.Errorf("主工作区有未提交改动，拒绝自动合并；集成分支 %s 已完整保留", integrationBranch)
+	if len(dirty) > 0 {
+		return "", fmt.Errorf("主工作区（%s）有未提交改动（%s），拒绝自动合并；集成分支 %s 已完整保留", repoDir, formatDirtySummary(dirty, 180), integrationBranch)
 	}
 	curSHA, err := g.headSHA(ctx, repoDir)
 	if err != nil {
