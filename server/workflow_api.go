@@ -114,6 +114,7 @@ func (s *Server) handleWorkflowPresetsSave(w http.ResponseWriter, r *http.Reques
 	var body struct {
 		Project          string               `json:"project"`
 		Reset            bool                 `json:"reset"`
+		ApplyToActive    bool                 `json:"applyToActive"`
 		Preset           WorkflowPresetConfig `json:"preset"`
 		AgyAllowCommands *[]string            `json:"agyAllowCommands,omitempty"`
 		AgyAllowAdd      []string             `json:"agyAllowAdd,omitempty"`
@@ -128,10 +129,16 @@ func (s *Server) handleWorkflowPresetsSave(w http.ResponseWriter, r *http.Reques
 			writeErr(w, http.StatusInternalServerError, err.Error())
 			return
 		}
+		effective := s.workflowPreset(body.Project)
+		synced := 0
+		if body.ApplyToActive && s.workflows != nil {
+			synced = s.workflows.syncActiveWorkflowPresets(body.Project, effective)
+		}
 		writeJSON(w, map[string]any{
 			"ok":                      true,
-			"preset":                  s.workflowPreset(body.Project),
+			"preset":                  effective,
 			"inherited":               true,
+			"syncedTasks":             synced,
 			"agyAllowCommands":        s.workflowAgyAllowCommands(),
 			"agyBuiltInAllowCommands": agyPlanBuiltInAllowCommands(),
 		})
@@ -175,10 +182,15 @@ func (s *Server) handleWorkflowPresetsSave(w http.ResponseWriter, r *http.Reques
 			return
 		}
 	}
+	synced := 0
+	if body.ApplyToActive && s.workflows != nil {
+		synced = s.workflows.syncActiveWorkflowPresets(body.Project, saved)
+	}
 	writeJSON(w, map[string]any{
 		"ok":                      true,
 		"preset":                  saved,
 		"inherited":               false,
+		"syncedTasks":             synced,
 		"agyAllowCommands":        allowOut,
 		"agyBuiltInAllowCommands": agyPlanBuiltInAllowCommands(),
 	})

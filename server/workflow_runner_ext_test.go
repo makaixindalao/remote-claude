@@ -433,3 +433,190 @@ func TestWorkflowOmpRejectsMaxEffort(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestOpencodeHeadlessJSONLargeOutputPreservesTailJSON(t *testing.T) {
+	// 模拟 opencode read 工具输出超过 5MB 后再吐出最终 JSON 结论，不得被 4MB 缓冲截断丢弃
+	ocBin := writeFakeExec(t, `
+cat >/dev/null
+python3 -c '
+import json
+pad = "X" * 65536
+for i in range(85):
+    print(json.dumps({"type":"tool_use","part":{"tool":"read","state":{"status":"completed","output":pad}}}), flush=True)
+print(json.dumps({"type":"text","part":{"text":json.dumps({"verdict":"approve","summary":"ok","issues":[]})}}), flush=True)
+print(json.dumps({"type":"step_finish","part":{"reason":"stop"}}), flush=True)
+'
+`)
+	out, err := runOpencodeHeadlessJSON(context.Background(), nil, ocBin, HeadlessReviewOpts{
+		WorkDir:  t.TempDir(),
+		Endpoint: RoleEndpoint{Agent: agentOpencode, Model: "cch/deepseek-flash-v4.1", Effort: "max"},
+		Prompt:   "review",
+	})
+	if err != nil {
+		t.Fatalf("expected large opencode output to succeed, got err=%v", err)
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal(out.StructuredOutput, &parsed); err != nil || parsed["verdict"] != "approve" {
+		t.Fatalf("unexpected structured output: %s (err=%v)", string(out.StructuredOutput), err)
+	}
+	if !strings.Contains(out.RawLog, "omitted") || !strings.Contains(out.RawLog, "approve") {
+		t.Fatalf("expected RawLog to preserve tail verdict after omission marker")
+	}
+}
+
+func TestOpencodeHeadlessJSONIdleTimeout(t *testing.T) {
+	prevIdle := opencodeHeadlessIdleTimeout
+	opencodeHeadlessIdleTimeout = 200 * time.Millisecond
+	defer func() { opencodeHeadlessIdleTimeout = prevIdle }()
+
+	ocBin := writeFakeExec(t, `
+cat >/dev/null
+echo '{"type":"step_start","part":{"type":"step-start"}}'
+sleep 30
+`)
+	start := time.Now()
+	_, err := runOpencodeHeadlessJSON(context.Background(), nil, ocBin, HeadlessReviewOpts{
+		WorkDir:  t.TempDir(),
+		Endpoint: RoleEndpoint{Agent: agentOpencode, Model: "cch/deepseek-flash-v4.1"},
+		Prompt:   "review",
+		Timeout:  10 * time.Second,
+	})
+	if err == nil {
+		t.Fatal("expected idle timeout error")
+	}
+	if !isHeadlessTimeout(err) || !strings.Contains(err.Error(), "静默超时") {
+		t.Fatalf("expected headless idle timeout error, got %v", err)
+	}
+	if time.Since(start) > 3*time.Second {
+		t.Fatalf("idle timeout took too long: %v", time.Since(start))
+	}
+}
+
+func TestOpencodeHeadlessJSONPostStopGrace(t *testing.T) {
+	prevGrace := opencodePostStopGrace
+	prevIdle := opencodeHeadlessIdleTimeout
+	opencodePostStopGrace = 150 * time.Millisecond
+	opencodeHeadlessIdleTimeout = 5 * time.Second
+	defer func() {
+		opencodePostStopGrace = prevGrace
+		opencodeHeadlessIdleTimeout = prevIdle
+	}()
+
+	// 模拟 opencode standalone 输出最终 JSON 和 step_finish(stop) 后私有服务挂住不退出
+	ocBin := writeFakeExec(t, `
+cat >/dev/null
+echo '{"type":"text","part":{"text":"{\"verdict\":\"approve\",\"summary\":\"done\",\"issues\":[]}"}}'
+echo '{"type":"step_finish","part":{"reason":"stop"}}'
+sleep 30
+`)
+	start := time.Now()
+	out, err := runOpencodeHeadlessJSON(context.Background(), nil, ocBin, HeadlessReviewOpts{
+		WorkDir:  t.TempDir(),
+		Endpoint: RoleEndpoint{Agent: agentOpencode, Model: "cch/deepseek-flash-v4.1"},
+		Prompt:   "review",
+		Timeout:  10 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("expected post-stop graceful capture, got err=%v", err)
+	}
+	if !strings.Contains(string(out.StructuredOutput), `"verdict":"approve"`) {
+		t.Fatalf("unexpected structured output: %s", string(out.StructuredOutput))
+	}
+	if time.Since(start) > 3*time.Second {
+		t.Fatalf("post-stop grace took too long: %v", time.Since(start))
+	}
+}
+
+func TestWorkflowPresetsSyncToActiveTasks(t *testing.T) {
+	stateDir := t.TempDir()
+	s := &Server{
+		cfg:      &Config{Root: t.TempDir()},
+		settings: newSettingsStore(stateDir),
+	}
+	h := &workflowHub{
+		s:                s,
+		store:            newWorkflowStore(stateDir),
+		ws:               newWfWSHub(),
+		slots:            newWfSlotPool(),
+		guardianSlots:    newWfSlotPool(),
+		taskRoots:        map[string]*wfTaskRoot{},
+		unitActive:       map[string]*wfUnitHandle{},
+		sessions:         map[string]StreamSession{},
+		sessionMeta:      map[string]wfSessionMeta{},
+		sessLocks:        map[string]*sync.Mutex{},
+		channelTurnSems:  map[string]chan struct{}{},
+		perms:            map[string]wfPermEntry{},
+		taskWgs:          map[string]*sync.WaitGroup{},
+		taskOps:          map[string]string{},
+		taskCancelling:   map[string]bool{},
+		schedulePending:  map[string]bool{},
+		unitOps:          map[string]string{},
+		channelGen:       map[string]uint64{},
+		channelTok:       map[string]uint64{},
+		channelTurns:     map[string]map[*wfChannelTurn]struct{}{},
+		channelLive:      map[string]*wfChannelLive{},
+		planGen:          map[string]uint64{},
+		acceptGen:        map[string]uint64{},
+		acceptActive:     map[string]*wfUnitHandle{},
+		guardianRunning:  map[string]bool{},
+		guardianCancel:   map[string]context.CancelFunc{},
+		guardianPending:  map[string]*wfGuardianPending{},
+		guardianFollowup: map[string]*wfGuardianFollowup{},
+		guardianCfgGen:   map[string]uint64{},
+		guardianCooldown: map[string]time.Time{},
+		guardianEscSig:   map[string]string{},
+		notifiedKeys:     map[string]time.Time{},
+		shuttingDown:     true, // 阻止测试中真实拉起后台调度 goroutine
+	}
+	s.workflows = h
+
+	task := &WorkflowTask{
+		ID:                 "wf-sync-test",
+		ShortID:            "sync01",
+		Project:            "zhima-browser",
+		Status:             wfTaskExecuting,
+		ArchitectSessionID: "old-claude-arch-sid",
+		RoleConfig:         defaultWorkflowPreset(),
+		Units: []*WorkflowUnit{
+			{
+				ID:           "u19",
+				Status:       wfUnitRunnerError,
+				FailedPhase:  "reviewing",
+				CandidateSHA: "abc1234",
+				LastError:    "Claude 审查失败",
+			},
+		},
+	}
+	if _, err := h.store.put(task); err != nil {
+		t.Fatal(err)
+	}
+
+	next := defaultWorkflowPreset()
+	next.Architect = RoleEndpoint{Agent: agentAgy, Effort: "xhigh", PermissionMode: "plan"}
+	next.Reviewers = []ReviewerSlot{
+		{ID: "codex-rev", Name: "Codex 审查", Enabled: true, Role: RoleEndpoint{Agent: agentCodex, Model: "gpt-6.3-astra", Effort: "xhigh", PermissionMode: "read-only"}},
+		{ID: "claude-rev", Name: "Claude 审查", Enabled: false, Role: RoleEndpoint{Agent: agentClaude, Model: "opus", Effort: "xhigh", PermissionMode: "dontAsk"}},
+		{ID: "rev-4", Name: "opencode", Enabled: true, Role: RoleEndpoint{Agent: agentOpencode, Model: "cch/deepseek-flash-v4.1", Effort: "max", PermissionMode: "plan"}},
+	}
+	synced := h.syncActiveWorkflowPresets("", next)
+	if synced != 1 {
+		t.Fatalf("expected 1 synced task, got %d", synced)
+	}
+	got, ok := h.store.get("wf-sync-test")
+	if !ok {
+		t.Fatal("task missing")
+	}
+	if got.ArchitectSessionID != "" {
+		t.Fatalf("expected ArchitectSessionID cleared on agent change, got %q", got.ArchitectSessionID)
+	}
+	if got.RoleConfig.Architect.Agent != agentAgy {
+		t.Fatalf("expected architect=agy, got %q", got.RoleConfig.Architect.Agent)
+	}
+	enabled := got.RoleConfig.enabledReviewers()
+	if len(enabled) != 2 || enabled[1].Role.Agent != agentOpencode || enabled[1].Role.Model != "cch/deepseek-flash-v4.1" {
+		t.Fatalf("unexpected enabled reviewers: %+v", enabled)
+	}
+	if got.Units[0].Status != wfUnitQueued || got.Units[0].FailedPhase != "reviewing" {
+		t.Fatalf("expected u19 requeued for reviewing, got status=%s failedPhase=%s", got.Units[0].Status, got.Units[0].FailedPhase)
+	}
+}

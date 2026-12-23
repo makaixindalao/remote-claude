@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -3432,6 +3433,7 @@ func (h *workflowHub) runUnitLifecycle(ctx context.Context, taskID, unitID strin
 
 	conflictRetries := 0
 
+roundLoop:
 	for {
 		if ctx.Err() != nil {
 			return
@@ -3798,44 +3800,65 @@ func (h *workflowHub) runUnitLifecycle(ctx context.Context, taskID, unitID strin
 		if len(enabledRevs) == 0 {
 			approvedToMerge = true
 		} else {
-			uCur := t.findUnit(unitID)
-			if uCur == nil || uCur.Generation != gen {
-				return
-			}
-			reviewRoundNum := uCur.ReviewRound + 1
-			outcome, nextFeedback, redesignPlan, blockStatus, blockReason := h.runReviewAndConverge(ctx, t, unitID, gen, roundNum, reviewRoundNum, archText, testLog)
-			if ctx.Err() != nil {
-				return
-			}
-			switch outcome {
-			case "approve":
-				approvedToMerge = true
-			case "fix":
-				if _, uerr := h.store.update(taskID, 0, func(t *WorkflowTask) error {
-					cu := t.findUnit(unitID)
-					if cu == nil || cu.Generation != gen {
-						return errors.New("stale generation")
+			reviewRestarted := false
+		reviewLoop:
+			for {
+				uCur := t.findUnit(unitID)
+				if uCur == nil || uCur.Generation != gen {
+					return
+				}
+				reviewRoundNum := uCur.ReviewRound + 1
+				outcome, nextFeedback, redesignPlan, blockStatus, blockReason := h.runReviewAndConverge(ctx, t, unitID, gen, roundNum, reviewRoundNum, archText, testLog)
+				if ctx.Err() != nil {
+					return
+				}
+				switch outcome {
+				case "restart_review":
+					if !reviewRestarted {
+						reviewRestarted = true
+						fresh, okFresh := h.store.get(taskID)
+						if !okFresh {
+							return
+						}
+						t = fresh
+						if len(t.RoleConfig.enabledReviewers()) == 0 {
+							approvedToMerge = true
+							break reviewLoop
+						}
+						continue reviewLoop
 					}
-					cu.PendingFeedback = nextFeedback
-					return nil
-				}); uerr != nil {
+					h.markUnitBlocked(taskID, unitID, gen, wfUnitRunnerError, "reviewing", cmp.Or(blockReason, "审查员配置已更新，请重试审查"))
+					return
+				case "approve":
+					approvedToMerge = true
+					break reviewLoop
+				case "fix":
+					if _, uerr := h.store.update(taskID, 0, func(t *WorkflowTask) error {
+						cu := t.findUnit(unitID)
+						if cu == nil || cu.Generation != gen {
+							return errors.New("stale generation")
+						}
+						cu.PendingFeedback = nextFeedback
+						return nil
+					}); uerr != nil {
+						return
+					}
+					continue roundLoop
+				case "redesign":
+					if !h.redesignUnit(ctx, taskID, unitID, gen, redesignPlan) {
+						return
+					}
+					continue roundLoop
+				case "cancelled":
+					return
+				default:
+					fp := "reviewing"
+					if blockStatus != wfUnitRunnerError {
+						fp = "review_changes"
+					}
+					h.markUnitBlocked(taskID, unitID, gen, blockStatus, fp, blockReason)
 					return
 				}
-				continue
-			case "redesign":
-				if !h.redesignUnit(ctx, taskID, unitID, gen, redesignPlan) {
-					return
-				}
-				continue
-			case "cancelled":
-				return
-			default:
-				fp := "reviewing"
-				if blockStatus != wfUnitRunnerError {
-					fp = "review_changes"
-				}
-				h.markUnitBlocked(taskID, unitID, gen, blockStatus, fp, blockReason)
-				return
 			}
 		}
 
@@ -4397,6 +4420,12 @@ func (h *workflowHub) runReviewAndConverge(ctx context.Context, task *WorkflowTa
 		}
 	}
 	if failedIdx := failedReviewIdx(results); len(failedIdx) > 0 && completedReviewBlockers(results, u.OpenIssues) == 0 {
+		// 若运行期间用户已同步修改了该任务的审查员配置（例如把故障的 Claude 换成了 OpenCode），
+		// 不要继续重跑已经禁用/替换掉的旧审查员，直接改用最新审查员配置重审本轮。
+		if freshTask, okFresh := h.store.get(task.ID); okFresh && !sameReviewerSlots(enabled, freshTask.RoleConfig.enabledReviewers()) {
+			log.Printf("workflow 单元 %s 第 %d 轮审查期间审查员配置已更新，改用最新审查员重审", unitID, reviewRoundNum)
+			return "restart_review", "", "", "", ""
+		}
 		log.Printf("workflow 单元 %s 第 %d 轮审查有 %d 位审查员异常且其余未发现阻断项，自动重跑异常审查员一次", unitID, reviewRoundNum, len(failedIdx))
 		runSlots(failedIdx, true)
 		if ctx.Err() != nil {
@@ -8381,6 +8410,118 @@ func (h *workflowHub) cancelUnit(taskID, unitID string) error {
 	case <-time.After(waitDur):
 		return fmt.Errorf("等待单元 %s 旧执行器退出超时，暂拒绝交接执行权，请稍后重试", unitID)
 	}
+}
+
+func sameReviewerSlots(a, b []ReviewerSlot) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// syncActiveWorkflowPresets 将刚保存的工作流角色与审查员配置同步到对应作用域下全部进行中（未归档且非终态）的编排任务：
+//   - 更新 Reviewers、Architect/PM/Developer、Guardian 与并发/收敛参数；
+//   - 若 PM/Architect/Developer 切换了底层 CLI，则清理旧会话 ID 并关闭空闲旧会话，避免跨 CLI 复用会话失败；
+//   - 若启用的审查员发生变化且任务正在执行中，将因审查器异常卡在 runner_error/reviewing 的单元自动重新入队复审。
+func (h *workflowHub) syncActiveWorkflowPresets(project string, cfg WorkflowPresetConfig) int {
+	if h == nil || h.store == nil {
+		return 0
+	}
+	synced := 0
+	for _, snap := range h.store.allTasks() {
+		if snap == nil || snap.ArchivedAt > 0 || isTerminalWorkflowStatus(snap.Status) {
+			continue
+		}
+		if project != "" {
+			if snap.Project != project {
+				continue
+			}
+		} else if h.s != nil && h.s.hasProjectWorkflowPreset(snap.Project) {
+			continue
+		}
+		var (
+			closePM   bool
+			closeArch bool
+			requeue   bool
+		)
+		updated, err := h.store.update(snap.ID, 0, func(t *WorkflowTask) error {
+			if t.ArchivedAt > 0 || isTerminalWorkflowStatus(t.Status) {
+				return errors.New("skip terminal or archived")
+			}
+			nextCfg := cfg.clone()
+			prevEnabled := t.RoleConfig.enabledReviewers()
+			nextEnabled := nextCfg.enabledReviewers()
+			revsChanged := !sameReviewerSlots(prevEnabled, nextEnabled)
+
+			if normAgent(t.RoleConfig.PM.Agent) != normAgent(nextCfg.PM.Agent) {
+				t.PMSessionID = ""
+				closePM = true
+			}
+			t.RoleConfig.PM = nextCfg.PM
+
+			if normAgent(t.RoleConfig.Architect.Agent) != normAgent(nextCfg.Architect.Agent) {
+				t.ArchitectSessionID = ""
+				closeArch = true
+			}
+			t.RoleConfig.Architect = nextCfg.Architect
+
+			if normAgent(t.RoleConfig.Developer.Agent) != normAgent(nextCfg.Developer.Agent) {
+				for _, u := range t.Units {
+					switch u.Status {
+					case wfUnitWaitingDeps, wfUnitQueued, wfUnitWaitingHuman, wfUnitRunnerError, wfUnitEnvironmentBlocked, wfUnitPaused:
+						u.DevSessionID = ""
+					}
+				}
+			}
+			t.RoleConfig.Developer = nextCfg.Developer
+
+			t.RoleConfig.Reviewers = nextCfg.Reviewers
+			t.RoleConfig.Guardian = nextCfg.Guardian
+			t.RoleConfig.MaxConcurrentAgents = nextCfg.MaxConcurrentAgents
+			t.RoleConfig.MaxFixRounds = nextCfg.MaxFixRounds
+			t.RoleConfig.MaxRollbacks = nextCfg.MaxRollbacks
+			t.RoleConfig.MaxArchInterventions = nextCfg.MaxArchInterventions
+			t.RoleConfig.MaxPMReviewRounds = nextCfg.MaxPMReviewRounds
+
+			if revsChanged && t.Status == wfTaskExecuting {
+				for _, u := range t.Units {
+					if u.Status == wfUnitRunnerError && u.FailedPhase == "reviewing" && !u.HumanTakeover && u.TerminalChatID == "" {
+						u.Generation++
+						u.Status = wfUnitQueued
+						u.WaitingReason = ""
+						u.LastError = ""
+						u.ActiveActor = "reviewer"
+						u.Activity = "审查员配置已更新，重新排队审查"
+						requeue = true
+					}
+				}
+				if requeue {
+					recomputeFeatureStatuses(t)
+				}
+			}
+			return nil
+		})
+		if err != nil || updated == nil {
+			continue
+		}
+		synced++
+		if closePM && h.currentChannelToken(updated.ID, wfRolePM) == 0 {
+			h.closeSession(updated.ID, wfRolePM)
+		}
+		if closeArch && h.currentChannelToken(updated.ID, wfRoleArchitect) == 0 {
+			h.closeSession(updated.ID, wfRoleArchitect)
+		}
+		h.broadcastTask(updated)
+		if requeue {
+			h.scheduleUnits(updated.ID)
+		}
+	}
+	return synced
 }
 
 func roleDisplayName(role string) string {

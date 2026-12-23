@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -11,6 +12,7 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -1138,6 +1140,90 @@ func (oc *opencodeStreamSession) Close() error {
 	return nil
 }
 
+var (
+	// OpenCode 无头审查默认静默超时：连续 5 分钟无任何事件/错误输出即判定卡死，提前终止进程组释放并发槽位（仍受总硬上限约束）。
+	opencodeHeadlessIdleTimeout = 5 * time.Minute
+	// OpenCode standalone 进程在发出 step_finish(reason="stop") 且已拿到合法 JSON 后的最大收尾宽限期，防止私有 server 挂住不退出。
+	opencodePostStopGrace = 15 * time.Second
+)
+
+const opencodeHeadlessReadOnlyNote = "\n\n---\n[只读无头审查约束] 当前为非交互只读代码审查：严禁修改或新建任何文件（含 plan 目录），严禁运行完整构建或测试套件（如 go test / cargo test / npm test / pytest）及任何交互式或耗时命令；请仅使用只读工具核查代码与已提供的 diff/测试日志，不要向用户提问。\n"
+
+// wfHeadTailLog 保留日志头部与尾部（防止 opencode read 双份回显超过 4MB 时截断末尾的最终 JSON 结论与错误）。
+type wfHeadTailLog struct {
+	mu       sync.Mutex
+	headMax  int
+	tailMax  int
+	head     bytes.Buffer
+	tail     []byte
+	dropped  int
+	overflow bool
+}
+
+func newWfHeadTailLog(headMax, tailMax int) *wfHeadTailLog {
+	return &wfHeadTailLog{headMax: headMax, tailMax: tailMax}
+}
+
+func (l *wfHeadTailLog) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	orig := len(p)
+	if !l.overflow {
+		rem := l.headMax - l.head.Len()
+		if len(p) <= rem {
+			l.head.Write(p)
+			return orig, nil
+		}
+		if rem > 0 {
+			l.head.Write(p[:rem])
+			p = p[rem:]
+		}
+		l.overflow = true
+	}
+	if l.tailMax <= 0 {
+		l.dropped += len(p)
+		return orig, nil
+	}
+	if len(p) >= l.tailMax {
+		l.dropped += len(l.tail) + (len(p) - l.tailMax)
+		l.tail = append(l.tail[:0], p[len(p)-l.tailMax:]...)
+		return orig, nil
+	}
+	need := len(l.tail) + len(p) - l.tailMax
+	if need > 0 {
+		l.dropped += need
+		copy(l.tail, l.tail[need:])
+		l.tail = l.tail[:len(l.tail)-need]
+	}
+	l.tail = append(l.tail, p...)
+	return orig, nil
+}
+
+func (l *wfHeadTailLog) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !l.overflow {
+		return l.head.String()
+	}
+	var sb strings.Builder
+	sb.Write(l.head.Bytes())
+	fmt.Fprintf(&sb, "\n... [omitted %d bytes in middle of opencode log] ...\n", l.dropped)
+	sb.Write(l.tail)
+	return sb.String()
+}
+
+type wfActivityWriter struct {
+	dst  io.Writer
+	last *atomic.Int64
+}
+
+func (w wfActivityWriter) Write(p []byte) (int, error) {
+	if len(p) > 0 && w.last != nil {
+		w.last.Store(time.Now().UnixNano())
+	}
+	return w.dst.Write(p)
+}
+
 func runOpencodeHeadlessJSON(ctx context.Context, s *Server, bin string, opts HeadlessReviewOpts) (HeadlessReviewOutput, error) {
 	timeout := opts.Timeout
 	if timeout <= 0 {
@@ -1154,9 +1240,9 @@ func runOpencodeHeadlessJSON(ctx context.Context, s *Server, bin string, opts He
 		return HeadlessReviewOutput{}, err
 	}
 
-	prompt := opts.Prompt
+	prompt := opts.Prompt + opencodeHeadlessReadOnlyNote
 	if strings.TrimSpace(opts.Schema) != "" {
-		prompt += "\n\n---\nSTRICT OUTPUT REQUIREMENT: Reply ONLY with a single valid JSON object matching this JSON Schema (no markdown fences or commentary outside JSON):\n" + opts.Schema + "\n"
+		prompt += "\nSTRICT OUTPUT REQUIREMENT: Reply ONLY with a single valid JSON object matching this JSON Schema (no markdown fences or commentary outside JSON):\n" + opts.Schema + "\n"
 	}
 	args := []string{"run", "--standalone", "--format", "json", "--archived", "--agent", "plan"}
 	if modelArg != "" {
@@ -1168,23 +1254,83 @@ func runOpencodeHeadlessJSON(ctx context.Context, s *Server, bin string, opts He
 	cmd.Env = cleanAgentChildEnv(s, agentOpencode)
 	cmd.Stdin = strings.NewReader(prompt)
 	configureProcGroupCancel(cmd)
-	out := newLimitedBuffer(4 << 20)
-	errBuf := newLimitedBuffer(512 << 10)
-	cmd.Stdout = out
-	cmd.Stderr = errBuf
-	err = cmd.Run()
-	rawOut := out.String()
-	rawErr := errBuf.String()
+
+	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		return HeadlessReviewOutput{RawLog: rawOut + "\n" + rawErr}, headlessRunErr("opencode", ctx, rctx, timeout, err, rawErr)
+		return HeadlessReviewOutput{}, err
+	}
+	var lastAct atomic.Int64
+	lastAct.Store(time.Now().UnixNano())
+	errBuf := newLimitedBuffer(512 << 10)
+	cmd.Stderr = wfActivityWriter{dst: errBuf, last: &lastAct}
+	if err := cmd.Start(); err != nil {
+		return HeadlessReviewOutput{}, fmt.Errorf("启动 opencode 失败: %w", err)
 	}
 
+	idleLim := opencodeHeadlessIdleTimeout
+	if idleLim <= 0 || idleLim > timeout {
+		idleLim = timeout
+	}
+	postStopGrace := opencodePostStopGrace
+	if postStopGrace <= 0 {
+		postStopGrace = 15 * time.Second
+	}
+
+	var (
+		idleTimedOut atomic.Bool
+		gracefulStop atomic.Bool
+		stopSeen     atomic.Bool
+		stopAt       atomic.Int64
+		hasValidJSON atomic.Bool
+		hasErrEvent  atomic.Bool
+		watchDone    = make(chan struct{})
+	)
+	go func() {
+		tick := idleLim / 4
+		if postStopGrace/2 > 0 && postStopGrace/2 < tick {
+			tick = postStopGrace / 2
+		}
+		if tick > 2*time.Second {
+			tick = 2 * time.Second
+		}
+		if tick < 20*time.Millisecond {
+			tick = 20 * time.Millisecond
+		}
+		ticker := time.NewTicker(tick)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-watchDone:
+				return
+			case <-rctx.Done():
+				return
+			case now := <-ticker.C:
+				if stopSeen.Load() && hasValidJSON.Load() && !hasErrEvent.Load() {
+					if sa := stopAt.Load(); sa > 0 && now.Sub(time.Unix(0, sa)) >= postStopGrace {
+						gracefulStop.Store(true)
+						cancel()
+						return
+					}
+				}
+				if la := lastAct.Load(); la > 0 && now.Sub(time.Unix(0, la)) >= idleLim {
+					idleTimedOut.Store(true)
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+
+	rawLog := newWfHeadTailLog(512<<10, 1536<<10)
 	var texts []string
 	var errMsg string
-	for _, line := range strings.Split(rawOut, "\n") {
-		line = strings.TrimSpace(line)
+	readErr := eachLine(stdout, 32<<20, func(b []byte) bool {
+		lastAct.Store(time.Now().UnixNano())
+		_, _ = rawLog.Write(b)
+		_, _ = rawLog.Write([]byte{'\n'})
+		line := strings.TrimSpace(string(b))
 		if line == "" {
-			continue
+			return true
 		}
 		var ev struct {
 			Type  string          `json:"type"`
@@ -1192,19 +1338,61 @@ func runOpencodeHeadlessJSON(ctx context.Context, s *Server, bin string, opts He
 			Error json.RawMessage `json:"error"`
 		}
 		if json.Unmarshal([]byte(line), &ev) != nil {
-			continue
+			return true
 		}
 		switch ev.Type {
+		case "step_start":
+			stopSeen.Store(false)
+			stopAt.Store(0)
 		case "text":
 			var p struct {
 				Text string `json:"text"`
 			}
 			if json.Unmarshal(ev.Part, &p) == nil && p.Text != "" {
 				texts = append(texts, p.Text)
+				if isNonEmptyJSONObject(extractLastJSONObject(strings.Join(texts, "\n"))) {
+					hasValidJSON.Store(true)
+				}
+			}
+		case "step_finish":
+			var p struct {
+				Reason string `json:"reason"`
+			}
+			if json.Unmarshal(ev.Part, &p) == nil && p.Reason == "stop" {
+				stopAt.Store(time.Now().UnixNano())
+				stopSeen.Store(true)
 			}
 		case "error":
 			errMsg = cmp.Or(strings.TrimSpace(jsonText(ev.Error)), "opencode 执行出错")
+			hasErrEvent.Store(true)
 		}
+		return true
+	})
+	close(watchDone)
+	waitErr := cmd.Wait()
+	rawOut := rawLog.String()
+	rawErr := errBuf.String()
+
+	if gracefulStop.Load() && errMsg == "" {
+		joined := strings.TrimSpace(strings.Join(texts, "\n"))
+		if so := extractLastJSONObject(joined); isNonEmptyJSONObject(so) {
+			return HeadlessReviewOutput{
+				RawLog:           rawOut,
+				StructuredOutput: so,
+				ActualModel:      cmp.Or(opts.Endpoint.Model, strings.Split(modelArg, "#")[0]),
+			}, nil
+		}
+	}
+	if idleTimedOut.Load() && ctx.Err() == nil {
+		return HeadlessReviewOutput{RawLog: rawOut + "\n" + rawErr}, &headlessTimeoutError{
+			msg: fmt.Sprintf("opencode 审查静默超时：连续 %s 无输出已终止", formatCompactDuration(idleLim)),
+		}
+	}
+	if waitErr != nil {
+		return HeadlessReviewOutput{RawLog: rawOut + "\n" + rawErr}, headlessRunErr("opencode", ctx, rctx, timeout, waitErr, rawErr)
+	}
+	if readErr != nil && len(texts) == 0 && errMsg == "" {
+		return HeadlessReviewOutput{RawLog: rawOut + "\n" + rawErr}, fmt.Errorf("读取 opencode 输出失败: %w", readErr)
 	}
 	if errMsg != "" {
 		return HeadlessReviewOutput{RawLog: rawOut}, fmt.Errorf("opencode 审查报错: %s", oneLine(errMsg, 200))

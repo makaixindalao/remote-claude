@@ -857,8 +857,9 @@ export const workflowApi = {
     preset: WorkflowPresetConfig,
     reset = false,
     allowPatch?: { add?: string[]; remove?: string[]; replace?: string[] },
+    applyToActive = false,
   ) => {
-    const body: Record<string, unknown> = { project, preset, reset }
+    const body: Record<string, unknown> = { project, preset, reset, applyToActive }
     if (allowPatch?.replace !== undefined) {
       body.agyAllowCommands = allowPatch.replace
     } else if (allowPatch && ((allowPatch.add?.length ?? 0) > 0 || (allowPatch.remove?.length ?? 0) > 0)) {
@@ -869,6 +870,7 @@ export const workflowApi = {
       ok: boolean
       preset: WorkflowPresetConfig
       inherited: boolean
+      syncedTasks?: number
       agyAllowCommands?: string[]
       agyBuiltInAllowCommands?: string[]
     }>('/api/workflows/presets', {

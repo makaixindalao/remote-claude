@@ -42,6 +42,7 @@ export function WorkflowSettings() {
   const [showBuiltInAllow, setShowBuiltInAllow] = useState(false)
   const [inherited, setInherited] = useState(false)
   const [useReclaude, setUseReclaude] = useState(false)
+  const [applyToActive, setApplyToActive] = useState(true)
   const [saving, setSaving] = useState(false)
   const loadSeqRef = useRef(0)
   const loadedAllowRef = useRef<string[]>([])
@@ -110,7 +111,7 @@ export function WorkflowSettings() {
     const mySeq = ++loadSeqRef.current
     setSaving(true)
     try {
-      const res = await workflowApi.savePreset(reqScope, preset, false, allowPatch)
+      const res = await workflowApi.savePreset(reqScope, preset, false, allowPatch, applyToActive)
       if (loadSeqRef.current !== mySeq) return
       const latestAllow = res.agyAllowCommands ?? nextAllow
       loadedAllowRef.current = latestAllow
@@ -120,7 +121,8 @@ export function WorkflowSettings() {
       setAgyBuiltInAllowCommands(res.agyBuiltInAllowCommands ?? agyBuiltInAllowCommands)
       setNewAllowRule('')
       setInherited(res.inherited)
-      toast.success(reqScope ? `已保存项目 ${reqScope} 的工作流配置` : '已保存全局工作流角色配置')
+      const syncNote = res.syncedTasks ? `（已同步到 ${res.syncedTasks} 个进行中的编排任务）` : ''
+      toast.success((reqScope ? `已保存项目 ${reqScope} 的工作流配置` : '已保存全局工作流角色配置') + syncNote)
     } catch (e) {
       if (loadSeqRef.current !== mySeq) return
       toast.error(e instanceof Error ? e.message : String(e))
@@ -135,7 +137,7 @@ export function WorkflowSettings() {
     const mySeq = ++loadSeqRef.current
     setSaving(true)
     try {
-      const res = await workflowApi.savePreset(reqScope, preset, true)
+      const res = await workflowApi.savePreset(reqScope, preset, true, undefined, applyToActive)
       if (loadSeqRef.current !== mySeq) return
       setPreset(res.preset)
       if (res.agyAllowCommands) {
@@ -145,7 +147,8 @@ export function WorkflowSettings() {
       }
       if (res.agyBuiltInAllowCommands) setAgyBuiltInAllowCommands(res.agyBuiltInAllowCommands)
       setInherited(res.inherited)
-      toast.success(`项目 ${reqScope} 已恢复继承全局默认配置`)
+      const syncNote = res.syncedTasks ? `（已同步到 ${res.syncedTasks} 个进行中的编排任务）` : ''
+      toast.success(`项目 ${reqScope} 已恢复继承全局默认配置${syncNote}`)
     } catch (e) {
       if (loadSeqRef.current !== mySeq) return
       toast.error(e instanceof Error ? e.message : String(e))
@@ -773,11 +776,15 @@ export function WorkflowSettings() {
             </div>
           </Section>
 
-          <div className="flex items-center gap-3 pt-2">
+          <div className="flex flex-wrap items-center gap-4 pt-2">
             <Button variant="cta" onClick={() => void save()} disabled={saving}>
               <SaveIcon className="size-3.5" />
               {saving ? '保存中…' : '保存工作流配置'}
             </Button>
+            <label className="flex cursor-pointer items-center gap-2 text-xs text-muted-foreground">
+              <Switch checked={applyToActive} onCheckedChange={setApplyToActive} />
+              <span>同时同步到进行中的编排任务（自动切用新审查员并重试审查异常单元）</span>
+            </label>
           </div>
         </>
       )}
