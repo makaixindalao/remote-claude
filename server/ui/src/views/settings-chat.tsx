@@ -47,6 +47,9 @@ type AutoApproveCfg = { secs: number; defaultSecs: number }
 
 const AUTO_CHOICES: [number, string][] = [
   [0, '不自动同意'],
+  [3, '3 秒'],
+  [5, '5 秒'],
+  [15, '15 秒'],
   [30, '30 秒'],
   [60, '60 秒'],
   [120, '2 分钟'],

@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -704,5 +705,33 @@ func TestCardTwinDialog(t *testing.T) {
 	rm.mu.Unlock()
 	if twin != "" || !settled.IsZero() {
 		t.Fatalf("框关了还记着：%q %v", twin, settled)
+	}
+}
+
+func TestAutoApproveShortDurations(t *testing.T) {
+	s := &Server{cfg: &Config{Hub: "https://hub.example"}, settings: newSettingsStore(t.TempDir())}
+	if got := s.autoApprove(); got != 0 {
+		t.Fatalf("节点未设置时默认应为 0，得到 %v", got)
+	}
+	h := &chatHub{s: s, dialogs: map[string]*dialogWatch{}, termVis: map[string]int{}}
+	for _, secs := range []int{3, 5, 15} {
+		body := fmt.Sprintf(`{"secs":%d}`, secs)
+		req := httptest.NewRequest(http.MethodPost, "/api/chat/auto-approve", strings.NewReader(body))
+		rec := httptest.NewRecorder()
+		s.handleAutoApproveSave(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("save %ds: code=%d body=%s", secs, rec.Code, rec.Body.String())
+		}
+		if got := s.autoApprove(); got != time.Duration(secs)*time.Second {
+			t.Fatalf("autoApprove = %v, want %ds", got, secs)
+		}
+		d := TUIDialog{ID: fmt.Sprintf("dlg-%d", secs), Approve: 1}
+		before := time.Now()
+		h.trackDialog("ag-test", &d)
+		wantMin := before.Add(time.Duration(secs)*time.Second - 200*time.Millisecond).UnixMilli()
+		wantMax := time.Now().Add(time.Duration(secs)*time.Second + 200*time.Millisecond).UnixMilli()
+		if d.AutoAt < wantMin || d.AutoAt > wantMax {
+			t.Fatalf("secs=%d AutoAt=%d not in [%d,%d]", secs, d.AutoAt, wantMin, wantMax)
+		}
 	}
 }

@@ -558,7 +558,7 @@ var tmuxKeyNames = map[string]string{
 	"DC": "\x1b[3~", "Delete": "\x1b[3~",
 }
 
-// tmuxKeyBytes：一个 tmux 键名对应的字节。C-x 这种是控制字符；认不出的当成原样的字（"s"、"1"）
+// tmuxKeyBytes：一个 tmux 键名对应的字节。C-x 是控制字符，M-x 是 Alt 组合键；认不出的当成原样的字（"s"、"1"）
 func tmuxKeyBytes(k string) string {
 	if b, ok := tmuxKeyNames[k]; ok {
 		return b
@@ -568,6 +568,9 @@ func tmuxKeyBytes(k string) string {
 		if c >= 'a' && c <= 'z' {
 			return string(rune(c & 0x1f))
 		}
+	}
+	if rest, ok := strings.CutPrefix(k, "M-"); ok && len(rest) == 1 {
+		return "\x1b" + rest
 	}
 	return k
 }
