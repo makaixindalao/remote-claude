@@ -504,8 +504,12 @@ func fileHasConflictMarkers(path string) bool {
 		return false
 	}
 	defer f.Close()
+	return hasConflictMarkers(f)
+}
+
+func hasConflictMarkers(src io.Reader) bool {
 	// 只看行首，行再长也不影响
-	r := bufio.NewReaderSize(f, 64<<10)
+	r := bufio.NewReaderSize(src, 64<<10)
 	for lineStart := true; ; {
 		chunk, err := r.ReadSlice('\n')
 		if lineStart && (bytes.HasPrefix(chunk, []byte("<<<<<<<")) || bytes.HasPrefix(chunk, []byte(">>>>>>>"))) {

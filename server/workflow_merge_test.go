@@ -1425,3 +1425,56 @@ func TestSnapshotRejectsFilesThatChangedSincePlanning(t *testing.T) {
 		t.Fatalf("err=%v", err)
 	}
 }
+
+func TestMergeMain_StopWhileWaitingForUserGit(t *testing.T) {
+	var e *mergeEnv
+	lock := ""
+	e = newMergeEnv(t, func(n int, wt, _ string) string {
+		resolveWith(t, wt, "a.txt", "ok\n")
+		_ = os.WriteFile(lock, nil, 0o644) // 用户的 git commit 停在编辑器里
+		return "ok"
+	})
+	lock = filepath.Join(e.dir, ".git", "index.lock")
+	head := e.commitMain("a.txt", "main\n")
+	if _, err := e.s.workflows.mergeMain(context.Background(), e.id, MergeMainReq{}); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, 20*time.Second, func() bool { return e.task().ChannelActivity[wfRoleMerger] == "正在写入主线…" })
+	time.AfterFunc(300*time.Millisecond, func() { _ = os.Remove(lock) })
+	tk, err := e.s.workflows.controlTask(e.id, "stop_merge")
+	if err != nil || tk.Status != wfTaskAwaitingMerge || !strings.Contains(tk.LastError, "已停止") {
+		t.Fatalf("err=%v status=%s lastError=%q", err, tk.Status, tk.LastError)
+	}
+	if e.git(e.dir, "rev-parse", "main") != head {
+		t.Fatal("main moved after stop")
+	}
+}
+
+func TestMergeMain_AgentKeepsIgnoringFeedback(t *testing.T) {
+	t.Run("markers stay staged", func(t *testing.T) {
+		e := newMergeEnv(t, func(n int, wt, _ string) string {
+			if n == 1 {
+				_, _ = wfGitCmd(context.Background(), wt, "add", "a.txt") // 带着标记暂存
+				_ = os.WriteFile(filepath.Join(wt, "a.txt"), []byte("fixed on disk only\n"), 0o644)
+			}
+			return "ok"
+		})
+		head := e.commitMain("a.txt", "main\n")
+		if tk := e.merge(); tk.Status != wfTaskAwaitingMerge || !strings.Contains(tk.LastError, "冲突标记") {
+			t.Fatalf("status=%s err=%q", tk.Status, tk.LastError)
+		}
+		if e.git(e.dir, "rev-parse", "main") != head {
+			t.Fatal("main moved")
+		}
+	})
+	t.Run("user draft dropped", func(t *testing.T) {
+		e := newMergeEnv(t, func(n int, wt, _ string) string { resolveWith(t, wt, "new.txt", "new\n"); return "ok" })
+		e.write("new.txt", "my local draft\n")
+		if tk := e.merge(); tk.Status != wfTaskAwaitingMerge || !strings.Contains(tk.LastError, "没能保留 new.txt") {
+			t.Fatalf("status=%s err=%q", tk.Status, tk.LastError)
+		}
+		if e.read("new.txt") != "my local draft\n" {
+			t.Fatal("draft overwritten")
+		}
+	})
+}

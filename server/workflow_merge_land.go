@@ -186,7 +186,10 @@ func (g *wfGitManager) lockIndex(ctx context.Context, dir string) (index string,
 		if !os.IsExist(err) {
 			return "", nil, err
 		}
-		if time.Now().After(deadline) || ctx.Err() != nil {
+		if ctx.Err() != nil {
+			return "", nil, ctx.Err()
+		}
+		if time.Now().After(deadline) {
 			return "", nil, fmt.Errorf("工作区 %s 有别的 git 操作一直没结束（%s 存在），请等它完成再合入", dir, lock)
 		}
 		time.Sleep(100 * time.Millisecond)
@@ -775,7 +778,13 @@ func (g *wfGitManager) landOnBase(parent context.Context, repoDir, baseBranch, b
 	}
 	// 主线没被检出时也占住主工作区的索引锁，免得用户恰好在这时切到主线
 	lockDir := firstNonEmpty(dir, repoDir)
-	index, unlock, err := g.lockIndex(ctx, lockDir)
+	index, unlock, err := g.lockIndex(parent, lockDir) // 等锁期间可以停止
+	if parent.Err() != nil {
+		if err == nil {
+			unlock()
+		}
+		return res, parent.Err()
+	}
 	if err != nil {
 		return res, err
 	}
@@ -791,6 +800,9 @@ func (g *wfGitManager) landOnBase(parent context.Context, repoDir, baseBranch, b
 	}
 	// prepare 锁住主线分支和 HEAD。锁住之后再核对一遍：前面看到的可能已经过时，新建分支（switch -c）也不经过 index.lock
 	prepare := func() (*wfRefTx, error) {
+		if parent.Err() != nil {
+			return nil, parent.Err() // 到这里还什么都没写，之后就要做完
+		}
 		tx, err := g.prepareRef(ctx, lockDir, "refs/heads/"+baseBranch, merged, base, "merge workflow "+taskShort)
 		if err != nil {
 			if live, _ := g.refSHA(ctx, repoDir, baseBranch); live != base {

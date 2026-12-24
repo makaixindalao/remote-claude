@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -501,9 +500,22 @@ func (m *wfMerge) unresolved(ctx context.Context, conflicts []string, asked map[
 	if len(left) > 0 {
 		return "这些文件的冲突还没标记为已解决，请解决后执行 git add（该删除的用 git rm）：\n- " + strings.Join(left, "\n- "), nil
 	}
+	out, err := wfGitIO(ctx, m.wtDir, nil, nil, "ls-files", "-s", "-z")
+	if err != nil {
+		return "", err
+	}
+	staged := parseEntries(out, 1)
 	for _, p := range conflicts {
-		if fileHasConflictMarkers(filepath.Join(m.wtDir, p)) {
-			return p + " 里还有冲突标记（<<<<<<< / >>>>>>>），请解决完。", nil
+		e, ok := staged[p]
+		if !ok {
+			continue // 解决成了删除
+		}
+		blob, err := wfGitIO(ctx, m.wtDir, nil, nil, "cat-file", "blob", e.sha)
+		if err != nil {
+			return "", err
+		}
+		if hasConflictMarkers(strings.NewReader(blob)) {
+			return p + " 暂存的内容里还有冲突标记（<<<<<<< / >>>>>>>），请解决完再 git add。", nil
 		}
 	}
 	now, err := m.h.git.unstaged(ctx, m.wtDir)
@@ -669,12 +681,12 @@ func (m *wfMerge) replayWip(ctx context.Context, wip *wfWip, onto, from, to, lay
 				dropped = append(dropped, p)
 			}
 		}
-		if len(dropped) > 0 && !askedDropped {
-			askedDropped = true
-			return "这些文件解决后和套用之前完全一样，用户的改动没有留下来：\n- " + strings.Join(dropped, "\n- ") + "\n请把用户的改动并进去；如果现有代码确实已经包含了它，说明依据并保持不变。", nil
+		if len(dropped) > 0 && askedDropped {
+			return "", fmt.Errorf("合入子代理没能保留 %s 的未提交改动，请先提交它们，或确认不要后还原，再合入", strings.Join(dropped, ", "))
 		}
 		if len(dropped) > 0 {
-			m.facts = append(m.facts, fmt.Sprintf("合入子代理认为 %s 的未提交改动已经包含在合入后的代码里，没有另外保留", strings.Join(dropped, ", ")))
+			askedDropped = true
+			return "这些文件解决后和套用之前完全一样，用户的改动没有留下来：\n- " + strings.Join(dropped, "\n- ") + "\n请把用户的改动并进去。", nil
 		}
 		done = tree
 		return "", nil
