@@ -1148,10 +1148,7 @@ func (h *workflowHub) recoverOnStart() {
 			interrupted = true
 		case wfTaskMerging:
 			t.Status = wfTaskAwaitingMerge
-			t.WaitingReason = "rcweb 重启中断了主线合入，请重新点合入"
-			if t.MergeWipRef != "" {
-				t.WaitingReason += fmt.Sprintf("；如果主工作区的未提交改动不完整，用 git stash apply %s 取回", t.MergeWipRef)
-			}
+			t.LastError = "rcweb 重启中断了合入，请重新点合入"
 			changed = true
 		case wfTaskIntake:
 			// 首轮还没有任何规格，不能当成待确认；保持 intake，稍后续接原会话做完

@@ -326,7 +326,10 @@ func TestMergeMain_FailuresLeaveMainUntouched(t *testing.T) {
 		e.commitMain("a.txt", "side\n")
 		e.git(e.dir, "checkout", "-q", "main")
 		head := e.commitMain("a.txt", "main\n")
-		_, _ = wfGitCmd(context.Background(), e.dir, "merge", "side")
+		_, _ = wfGitCmd(context.Background(), e.dir, wfMergeIdentity("merge", "side")...)
+		if !strings.Contains(e.git(e.dir, "status", "--porcelain"), "UU a.txt") {
+			t.Fatal("setup: expected a conflicted merge in the main checkout")
+		}
 		e.write("c.txt", "dirty\n")
 		e.agent = func(n int, wt, _ string) string { resolveWith(t, wt, "a.txt", "ok\n"); return "ok" }
 		e.merge()
@@ -377,5 +380,371 @@ func TestMergeMain_AlreadyInBaseCompletes(t *testing.T) {
 	e := newMergeEnv(t, nil)
 	e.commitMain("b.txt", "main\n")
 	e.git(e.dir, "merge", "-q", "--no-ff", "-m", "merged", e.task().IntegrationSHA)
+	e.wantCompleted(e.merge())
+}
+
+// changeInt 在集成分支上再加一个提交，并更新任务锁定的集成提交。
+func (e *mergeEnv) changeInt(fn func(wt string)) {
+	e.t.Helper()
+	wt := filepath.Join(e.t.TempDir(), "int2")
+	e.git(e.dir, "worktree", "add", "-q", wt, "wf/merge1/main")
+	fn(wt)
+	e.git(wt, "add", "-A")
+	e.git(wt, "commit", "-q", "-m", "feature 2")
+	sha := e.git(wt, "rev-parse", "HEAD")
+	e.git(e.dir, "worktree", "remove", "--force", wt)
+	if _, err := e.s.workflows.store.update(e.id, 0, func(t *WorkflowTask) error { t.IntegrationSHA = sha; return nil }); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+func (e *mergeEnv) status() string {
+	out, err := wfGitCmd(context.Background(), e.dir, "-c", "core.quotePath=false", "status", "--porcelain")
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return strings.TrimRight(out, "\n")
+}
+
+// refused 点合入后应当被拒绝，主线、工作区、暂存区都不变。
+func (e *mergeEnv) refused(want string) {
+	e.t.Helper()
+	head, st := e.git(e.dir, "rev-parse", "main"), e.status()
+	_, err := e.s.workflows.mergeMain(context.Background(), e.id, MergeMainReq{Cleanup: true})
+	e.wait()
+	msg := e.task().LastError
+	if e.task().Status != wfTaskAwaitingMerge || !strings.Contains(msg, want) {
+		e.t.Fatalf("want refusal containing %q, got status=%s err=%v lastError=%q", want, e.task().Status, err, msg)
+	}
+	if e.git(e.dir, "rev-parse", "main") != head || e.status() != st {
+		e.t.Fatalf("refusal must not touch anything; status now:\n%s", e.status())
+	}
+	if _, err := os.Stat(filepath.Join(e.dir, ".git", "index.lock")); err == nil {
+		e.t.Fatal("index.lock left behind")
+	}
+}
+
+func TestMergeMain_StagedLayerSurvives(t *testing.T) {
+	nine := strings.Replace(mergeBody, "9\n", "nine\n", 1)
+	one := func(s string) string { return strings.Replace(s, "1\n", "one\n", 1) }
+	t.Run("fully staged stays staged", func(t *testing.T) {
+		e := newMergeEnv(t, nil)
+		e.write("a.txt", nine)
+		e.git(e.dir, "add", "a.txt")
+		e.wantCompleted(e.merge())
+		if e.status() != "M  a.txt" || e.read("a.txt") != one(nine) {
+			t.Fatalf("status=%q a=%q", e.status(), e.read("a.txt"))
+		}
+	})
+	t.Run("staged and worktree differ", func(t *testing.T) {
+		e := newMergeEnv(t, nil)
+		e.write("a.txt", nine)
+		e.git(e.dir, "add", "a.txt")
+		e.write("a.txt", mergeBody) // 工作区改回去，改动只剩在暂存区
+		e.wantCompleted(e.merge())
+		if e.status() != "MM a.txt" || e.read("a.txt") != one(mergeBody) {
+			t.Fatalf("status=%q a=%q", e.status(), e.read("a.txt"))
+		}
+		if got := e.git(e.dir, "show", ":a.txt") + "\n"; got != one(nine) {
+			t.Fatalf("staged content=%q", got)
+		}
+	})
+	t.Run("unrelated layers with autostash configured", func(t *testing.T) {
+		e := newMergeEnv(t, nil)
+		e.git(e.dir, "config", "merge.autoStash", "true")
+		e.git(e.dir, "config", "branch.main.mergeOptions", "--squash")
+		e.write("b.txt", "staged only\n")
+		e.git(e.dir, "add", "b.txt")
+		e.write("b.txt", mergeBody)
+		e.wantCompleted(e.merge())
+		if e.status() != "MM b.txt" || e.git(e.dir, "show", ":b.txt") != "staged only" {
+			t.Fatalf("status=%q", e.status())
+		}
+	})
+}
+
+func TestMergeMain_WipFollowsRename(t *testing.T) {
+	e := newMergeEnv(t, nil)
+	e.changeInt(func(wt string) { e.git(wt, "mv", "a.txt", "renamed.txt") })
+	e.write("a.txt", strings.Replace(mergeBody, "9\n", "nine\n", 1))
+	e.wantCompleted(e.merge())
+	want := strings.Replace(strings.Replace(mergeBody, "1\n", "one\n", 1), "9\n", "nine\n", 1)
+	if e.read("renamed.txt") != want || e.status() != " M renamed.txt" {
+		t.Fatalf("renamed=%q status=%q", e.read("renamed.txt"), e.status())
+	}
+}
+
+func TestMergeMain_PathShapeConflicts(t *testing.T) {
+	t.Run("clean dir becomes file", func(t *testing.T) {
+		e := newMergeEnv(t, nil)
+		e.changeInt(func(wt string) {
+			_ = os.Remove(filepath.Join(wt, "b.txt"))
+			_ = os.MkdirAll(filepath.Join(wt, "b.txt"), 0o755)
+			_ = os.WriteFile(filepath.Join(wt, "b.txt", "x"), []byte("x"), 0o644)
+		})
+		e.wantCompleted(e.merge())
+		if e.read("b.txt/x") != "x" || e.status() != "" {
+			t.Fatalf("status=%q", e.status())
+		}
+	})
+	t.Run("tracked file replaced by dir", func(t *testing.T) {
+		e := newMergeEnv(t, nil)
+		_ = os.Remove(filepath.Join(e.dir, "a.txt"))
+		_ = os.MkdirAll(filepath.Join(e.dir, "a.txt"), 0o755)
+		e.write("a.txt/precious", "p\n")
+		e.refused("不是普通文件")
+		if e.read("a.txt/precious") != "p\n" {
+			t.Fatal("user file lost")
+		}
+	})
+	t.Run("untracked file where a dir is added", func(t *testing.T) {
+		e := newMergeEnv(t, nil)
+		e.changeInt(func(wt string) {
+			_ = os.MkdirAll(filepath.Join(wt, "sub"), 0o755)
+			_ = os.WriteFile(filepath.Join(wt, "sub", "x"), []byte("x"), 0o644)
+		})
+		e.write("sub", "mine\n")
+		e.refused("占用了合入要新建的目录")
+	})
+	t.Run("case-only collision", func(t *testing.T) {
+		e := newMergeEnv(t, nil)
+		e.write("NEW.txt", "mine\n")
+		if _, err := os.Stat(filepath.Join(e.dir, "new.txt")); err != nil {
+			t.Skip("case-sensitive filesystem")
+		}
+		e.refused("只差大小写")
+		if e.read("NEW.txt") != "mine\n" {
+			t.Fatal("user file lost")
+		}
+	})
+	t.Run("lossy clean filter", func(t *testing.T) {
+		e := newMergeEnv(t, nil)
+		e.git(e.dir, "config", "filter.strip.clean", "sed /^local-/d")
+		_ = os.WriteFile(filepath.Join(e.dir, ".git", "info", "attributes"), []byte("*.txt filter=strip\n"), 0o644)
+		e.write("new.txt", "new\nlocal-only\n")
+		e.refused("内容会变")
+		if e.read("new.txt") != "new\nlocal-only\n" {
+			t.Fatal("user file lost")
+		}
+	})
+}
+
+func TestMergeMain_LandingLocks(t *testing.T) {
+	t.Run("rebase of main in a linked worktree", func(t *testing.T) {
+		e := newMergeEnv(t, nil)
+		e.git(e.dir, "checkout", "-q", "-b", "other", "main")
+		e.commitMain("b.txt", "other\n")
+		wt := filepath.Join(t.TempDir(), "wt-main")
+		e.git(e.dir, "worktree", "add", "-q", wt, "main")
+		_ = os.WriteFile(filepath.Join(wt, "b.txt"), []byte("mine\n"), 0o644)
+		e.git(wt, "commit", "-qam", "main b")
+		_, _ = wfGitCmd(context.Background(), wt, wfMergeIdentity("rebase", "other")...)
+		e.agent = func(int, string, string) string { return "ok" }
+		e.refused("正在 rebase main")
+	})
+	t.Run("unrelated operation elsewhere does not block", func(t *testing.T) {
+		e := newMergeEnv(t, nil)
+		e.git(e.dir, "checkout", "-q", "-b", "x", "main")
+		e.commitMain("b.txt", "x\n")
+		e.git(e.dir, "checkout", "-q", "-b", "y", "main")
+		e.commitMain("b.txt", "y\n")
+		_, _ = wfGitCmd(context.Background(), e.dir, wfMergeIdentity("merge", "x")...)
+		e.wantCompleted(e.merge())
+	})
+	t.Run("stale and foreign index locks", func(t *testing.T) {
+		old := wfIndexLockWait
+		wfIndexLockWait = 200 * time.Millisecond
+		defer func() { wfIndexLockWait = old }()
+		e := newMergeEnv(t, nil)
+		lock := filepath.Join(e.dir, ".git", "index.lock")
+		_ = os.WriteFile(lock, nil, 0o644)
+		if _, err := e.s.workflows.mergeMain(context.Background(), e.id, MergeMainReq{}); err == nil || !strings.Contains(err.Error(), "别的 git 操作") {
+			t.Fatalf("foreign lock: %v", err)
+		}
+		if _, err := os.Stat(lock); err != nil {
+			t.Fatal("foreign lock must be kept")
+		}
+		_ = os.WriteFile(lock, []byte("rcweb 999999\n"), 0o644)
+		e.wantCompleted(e.merge())
+	})
+	t.Run("git is locked out while landing", func(t *testing.T) {
+		e := newMergeEnv(t, nil)
+		g, ctx := e.s.workflows.git, context.Background()
+		_, unlock, err := g.lockIndex(ctx, e.dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := wfGitCmd(ctx, e.dir, wfMergeIdentity("commit", "--allow-empty", "-m", "x")...); err == nil {
+			t.Fatal("commit must fail while the index is locked")
+		}
+		tx, err := g.prepareRef(ctx, e.dir, "refs/heads/main", e.task().IntegrationSHA, e.task().BaseSHA, "x")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := wfGitCmd(ctx, e.dir, "update-ref", "refs/heads/main", e.task().IntegrationSHA); err == nil {
+			t.Fatal("ref must be locked while prepared")
+		}
+		// switch -c 不经过 index.lock，要靠事务对 HEAD 的锁
+		if _, err := wfGitCmd(ctx, e.dir, "switch", "-c", "sneaky"); err == nil {
+			t.Fatal("switch -c must fail while the ref transaction is prepared")
+		}
+		tx.close()
+		unlock()
+		if e.git(e.dir, "rev-parse", "main") != e.task().BaseSHA {
+			t.Fatal("abandoned transaction moved main")
+		}
+	})
+}
+
+func TestMergeMain_InterruptedLandingHealsOnRetry(t *testing.T) {
+	// 模拟落地写了一半就被杀：工作区里已有部分合入内容，索引和主线没动，用户改动也在
+	e := newMergeEnv(t, nil)
+	e.write("a.txt", strings.Replace(strings.Replace(mergeBody, "1\n", "one\n", 1), "9\n", "nine\n", 1))
+	e.write("new.txt", "new\n")
+	e.wantCompleted(e.merge())
+	if e.status() != " M a.txt" || !strings.Contains(e.read("a.txt"), "nine") {
+		t.Fatalf("status=%q", e.status())
+	}
+}
+
+func TestSwapFilesKeepsLateEdits(t *testing.T) {
+	e := newMergeEnv(t, nil)
+	g, ctx := e.s.workflows.git, context.Background()
+	stage := filepath.Join(e.dir, ".rc-wf", "t")
+	for _, d := range []string{"old", "new"} {
+		_ = os.MkdirAll(filepath.Join(stage, d), 0o755)
+	}
+	raw, err := g.rawEntries(ctx, e.dir, []string{"a.txt", "b.txt", "late.txt"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{"a.txt", "b.txt", "late.txt"} {
+		_ = os.WriteFile(filepath.Join(stage, "new", p), []byte("engine\n"), 0o644)
+	}
+	e.write("a.txt", "late edit\n")
+	e.write("late.txt", "just created\n")
+	raced, err := g.swapFiles(ctx, e.dir, stage, []string{"a.txt", "b.txt", "late.txt"}, raw)
+	if err != nil || strings.Join(raced, ",") != "a.txt,late.txt" {
+		t.Fatalf("raced=%v err=%v", raced, err)
+	}
+	if e.read("a.txt") != "late edit\n" || e.read("b.txt") != "engine\n" || e.read("late.txt") != "just created\n" {
+		t.Fatalf("a=%q b=%q late=%q", e.read("a.txt"), e.read("b.txt"), e.read("late.txt"))
+	}
+}
+
+func TestMergeMain_AgentResultChecks(t *testing.T) {
+	t.Run("dropped wip is questioned", func(t *testing.T) {
+		var e *mergeEnv
+		e = newMergeEnv(t, func(n int, wt, prompt string) string {
+			if n == 1 {
+				e.git(wt, "add", "new.txt") // 二进制冲突默认留下合入版本，直接 add 等于丢掉用户的
+			} else {
+				if !strings.Contains(prompt, "没有留下来") {
+					t.Errorf("prompt=%s", prompt)
+				}
+				resolveWith(t, wt, "new.txt", "\x00user")
+			}
+			return "ok"
+		})
+		e.changeInt(func(wt string) { _ = os.WriteFile(filepath.Join(wt, "new.txt"), []byte("\x00feature"), 0o644) })
+		e.write("new.txt", "\x00user")
+		e.wantCompleted(e.merge())
+		if e.read("new.txt") != "\x00user" {
+			t.Fatalf("new=%q", e.read("new.txt"))
+		}
+	})
+	t.Run("self-committed markers and files are caught", func(t *testing.T) {
+		var e *mergeEnv
+		e = newMergeEnv(t, func(n int, wt, prompt string) string {
+			switch n {
+			case 1:
+				_ = os.WriteFile(filepath.Join(wt, "junk.bin"), []byte("x"), 0o644)
+				e.git(wt, "add", "-A")
+				e.git(wt, "commit", "-q", "--no-verify", "-m", "agent commit")
+			case 2:
+				if !strings.Contains(prompt, "junk.bin") {
+					t.Errorf("junk not reported: %s", prompt)
+				}
+				_ = os.Remove(filepath.Join(wt, "junk.bin"))
+			case 3:
+				if !strings.Contains(prompt, "冲突标记") {
+					t.Errorf("markers not reported: %s", prompt)
+				}
+				resolveWith(t, wt, "说明.txt", "both\n")
+			}
+			return "ok"
+		})
+		e.changeInt(func(wt string) { _ = os.WriteFile(filepath.Join(wt, "说明.txt"), []byte("int\n"), 0o644) })
+		e.commitMain("说明.txt", "main\n")
+		e.wantCompleted(e.merge())
+		if e.read("说明.txt") != "both\n" || strings.Contains(e.git(e.dir, "ls-files"), "junk.bin") {
+			t.Fatal("bad result")
+		}
+	})
+	t.Run("test side effects stay out of main", func(t *testing.T) {
+		e := newMergeEnv(t, func(n int, wt, _ string) string {
+			if n == 1 {
+				resolveWith(t, wt, "a.txt", "broken\n")
+			} else {
+				_ = os.WriteFile(filepath.Join(wt, "a.txt"), []byte("fixed\n"), 0o644)
+			}
+			return "ok"
+		})
+		_, _ = e.s.workflows.store.update(e.id, 0, func(t *WorkflowTask) error {
+			t.RoleConfig.TestSteps = []CommandStep{{Argv: []string{"sh", "-c", "echo gen > c.txt; echo gen > cover.out; grep -q fixed a.txt"}, TimeoutSeconds: 10}}
+			return nil
+		})
+		e.commitMain("a.txt", "main\n")
+		e.write("b.txt", "wip\n")
+		e.wantCompleted(e.merge())
+		if e.read("c.txt") != mergeBody || e.status() != " M b.txt" || strings.Contains(e.git(e.dir, "ls-files"), "cover.out") {
+			t.Fatalf("c=%q status=%q", e.read("c.txt"), e.status())
+		}
+	})
+}
+
+func TestMergeMain_KeepsWorkItDoesNotOwn(t *testing.T) {
+	var e *mergeEnv
+	e = newMergeEnv(t, func(n int, wt, _ string) string {
+		if n == 1 {
+			return "BLOCKED"
+		}
+		// 处理期间有人往集成分支加了提交
+		other := filepath.Join(t.TempDir(), "w")
+		e.git(e.dir, "worktree", "add", "-q", other, "wf/merge1/main")
+		e.git(other, "commit", "-q", "--allow-empty", "-m", "late work")
+		e.git(e.dir, "worktree", "remove", other)
+		resolveWith(t, wt, "a.txt", "ok\n")
+		return "ok"
+	})
+	e.commitMain("a.txt", "main\n")
+	e.merge()
+	base := e.s.workflows.git.worktreeBase(e.s.cfg.Root, "demo-app", "merge1")
+	entries, _ := os.ReadDir(base)
+	if len(entries) != 1 {
+		t.Fatalf("expected the failed merge worktree to be kept, got %v", entries)
+	}
+	kept := filepath.Join(base, entries[0].Name(), "manual.txt")
+	_ = os.WriteFile(kept, []byte("by hand\n"), 0o644)
+	tk := e.merge()
+	if tk.Status != wfTaskCompleted || !strings.Contains(tk.CleanupWarning, "又有新提交") {
+		t.Fatalf("status=%s warning=%q", tk.Status, tk.CleanupWarning)
+	}
+	if _, err := os.Stat(kept); err != nil {
+		t.Fatal("manual work in the earlier merge worktree was deleted")
+	}
+	if e.git(e.dir, "log", "-1", "--format=%s", "wf/merge1/main") != "late work" {
+		t.Fatal("integration branch lost")
+	}
+}
+
+func TestMergeMain_IgnoresHooksAndSigning(t *testing.T) {
+	e := newMergeEnv(t, func(int, string, string) string { return "ok" })
+	hook := filepath.Join(e.dir, ".git", "hooks", "commit-msg")
+	_ = os.MkdirAll(filepath.Dir(hook), 0o755)
+	e.commitMain("b.txt", "main\n")
+	_ = os.WriteFile(hook, []byte("#!/bin/sh\nexit 1\n"), 0o755)
+	e.git(e.dir, "config", "commit.gpgSign", "true")
+	e.git(e.dir, "config", "gpg.program", "/nonexistent")
 	e.wantCompleted(e.merge())
 }

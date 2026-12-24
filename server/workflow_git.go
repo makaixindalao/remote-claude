@@ -84,10 +84,11 @@ type wfGitManager struct {
 	excludeMu sync.Mutex
 	mergeMu   sync.Mutex
 	perRepo   map[string]*sync.Mutex
+	heldLocks map[string]bool // 本进程正占着的 index.lock，由 mergeMu 保护
 }
 
 func newWfGitManager() *wfGitManager {
-	return &wfGitManager{perRepo: map[string]*sync.Mutex{}}
+	return &wfGitManager{perRepo: map[string]*sync.Mutex{}, heldLocks: map[string]bool{}}
 }
 
 func (g *wfGitManager) repoLock(repoDir string) *sync.Mutex {
@@ -454,26 +455,25 @@ func (g *wfGitManager) unmergedFiles(ctx context.Context, wtDir string) ([]strin
 	seen := map[string]bool{}
 	var res []string
 	addPath := func(p string) {
-		p = strings.TrimSpace(p)
 		if p != "" && !seen[p] {
 			seen[p] = true
 			res = append(res, p)
 		}
 	}
-	lsOut, err := wfGitCmd(ctx, wtDir, "ls-files", "-u")
+	lsOut, err := wfGitCmd(ctx, wtDir, "ls-files", "-u", "-z")
 	if err != nil {
 		return nil, fmt.Errorf("探测未合并索引项失败: %w", err)
 	}
-	for _, line := range strings.Split(lsOut, "\n") {
+	for _, line := range splitNul(lsOut) {
 		if tab := strings.IndexByte(line, '\t'); tab >= 0 {
 			addPath(line[tab+1:])
 		}
 	}
-	diffOut, err := wfGitCmd(ctx, wtDir, "diff", "--name-only", "--diff-filter=U")
+	diffOut, err := wfGitCmd(ctx, wtDir, "diff", "--name-only", "-z", "--diff-filter=U")
 	if err != nil {
 		return nil, fmt.Errorf("探测冲突文件列表失败: %w", err)
 	}
-	for _, f := range strings.Split(diffOut, "\n") {
+	for _, f := range splitNul(diffOut) {
 		addPath(f)
 	}
 	return res, nil

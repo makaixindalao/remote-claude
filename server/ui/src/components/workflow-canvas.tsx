@@ -1938,9 +1938,14 @@ function buildDagGraphSpecs({
         channel: status === 'merging' ? 'merger' : holdSource === 'pm_budget' || pmStep === 'review' ? 'pm' : 'architect',
         title: pmReviewEnabled ? '集成终验 · PM 需求复审' : '集成测试与主线合入',
         subtitle: integrationBranch || baseBranch,
-        agent: pmStep === 'review' || holdSource === 'pm_budget' ? roleConfig.pm.agent : roleConfig.architect.agent,
+        agent:
+          status === 'merging'
+            ? roleConfig.developer.agent
+            : pmStep === 'review' || holdSource === 'pm_budget'
+              ? roleConfig.pm.agent
+              : roleConfig.architect.agent,
         status: intStatus,
-        active: false,
+        active: selectedChannel === 'merger',
       } satisfies DagRoleNodeData,
       isDataEqual: isDagRoleDataEqual,
     })

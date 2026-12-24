@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -65,7 +66,6 @@ func (h *workflowHub) mergeMain(ctx context.Context, taskID string, req MergeMai
 		t.LastError = ""
 		t.WaitingReason = ""
 		t.MergeSummary = ""
-		t.MergeWipRef = ""
 		return nil
 	})
 	if err != nil {
@@ -79,7 +79,7 @@ func (h *workflowHub) mergeMain(ctx context.Context, taskID string, req MergeMai
 		return nil, err
 	}
 	if landed != "" {
-		return h.finishMerge(ctx, claimed, landed, "", req.Cleanup)
+		return h.finishMerge(ctx, claimed, landed, "", "", req.Cleanup)
 	}
 
 	mctx, cancel := context.WithCancel(h.taskContext(taskID))
@@ -131,7 +131,7 @@ func (h *workflowHub) tryFastForward(ctx context.Context, t *WorkflowTask) (land
 	if !h.git.isAncestor(ctx, t.ProjectPath, base, t.IntegrationSHA) {
 		return "", nil
 	}
-	err = h.git.landOnBase(ctx, t.ProjectPath, t.BaseBranch, base, t.IntegrationSHA, t.ShortID, nil)
+	_, err = h.git.landOnBase(ctx, t.ProjectPath, t.BaseBranch, base, t.IntegrationSHA, t.ShortID, nil)
 	var overlap *wfWipOverlapError
 	if errors.As(err, &overlap) || errors.Is(err, errWfBaseMoved) {
 		return "", nil
@@ -160,7 +160,7 @@ func (h *workflowHub) revertMerge(claimed *WorkflowTask, reason string) {
 }
 
 // finishMerge 先落库合入结果，再做可选清理；清理失败只留警告。
-func (h *workflowHub) finishMerge(ctx context.Context, claimed *WorkflowTask, mergedSHA, summary string, cleanup bool) (*WorkflowTask, error) {
+func (h *workflowHub) finishMerge(ctx context.Context, claimed *WorkflowTask, mergedSHA, summary, wtDir string, cleanup bool) (*WorkflowTask, error) {
 	taskID := claimed.ID
 	updated, err := h.store.update(taskID, 0, func(t *WorkflowTask) error {
 		if t.Status != wfTaskMerging {
@@ -188,12 +188,18 @@ func (h *workflowHub) finishMerge(ctx context.Context, claimed *WorkflowTask, me
 
 	h.closeSession(taskID, wfRoleMerger)
 	var cleanErr error
+	if wtDir != "" {
+		cleanErr = h.git.removeMergeWorktree(ctx, claimed.ProjectPath, wtDir)
+	}
 	if cleanup {
-		h.closeSession(taskID, "architect")
-		h.closeSession(taskID, "pm")
-		cleanErr = h.git.cleanupTaskNamespace(ctx, h.s.cfg.Root, claimed.ProjectPath, claimed.Project, claimed.ShortID)
-	} else {
-		cleanErr = h.git.removeMergeWorktrees(ctx, h.s.cfg.Root, claimed.ProjectPath, claimed.Project, claimed.ShortID)
+		if head, herr := h.git.refSHA(ctx, claimed.ProjectPath, claimed.IntegrationBranch); herr == nil && !h.git.isAncestor(ctx, claimed.ProjectPath, head, mergedSHA) {
+			cleanup = false
+			cleanErr = fmt.Errorf("集成分支 %s 在合入期间又有新提交（%s），没有删除", claimed.IntegrationBranch, shortSHA(head))
+		} else {
+			h.closeSession(taskID, "architect")
+			h.closeSession(taskID, "pm")
+			cleanErr = h.git.cleanupTaskNamespace(ctx, h.s.cfg.Root, claimed.ProjectPath, claimed.Project, claimed.ShortID)
+		}
 	}
 	post, perr := h.store.update(taskID, 0, func(t *WorkflowTask) error {
 		if cleanErr != nil {
@@ -247,18 +253,22 @@ func (h *workflowHub) runMerge(ctx context.Context, claimed *WorkflowTask, clean
 
 	m := &wfMerge{h: h, t: claimed, merged: claimed.IntegrationSHA}
 	err := m.run(ctx)
+	if err != nil && ctx.Err() != nil && !m.landing {
+		err = context.Canceled // 停止时被杀掉的 git / 子代理会报各种错，统一成「已停止」
+	}
 	h.closeSession(taskID, wfRoleMerger)
 	if err == nil {
 		summary := strings.Join(m.facts, "；")
 		h.mergeNote(taskID, fmt.Sprintf("已合入 %s（%s）。%s", claimed.BaseBranch, shortSHA(m.merged), summary), false)
 		// 主线已经推进，收尾不受停止影响
-		if _, ferr := h.finishMerge(context.WithoutCancel(ctx), claimed, m.merged, summary, cleanup); ferr != nil {
+		if _, ferr := h.finishMerge(context.WithoutCancel(ctx), claimed, m.merged, summary, m.wtDir, cleanup); ferr != nil {
 			log.Printf("workflow %s: 主线已合入 %s，但保存完成状态失败: %v", taskID, shortSHA(m.merged), ferr)
 		}
 		return
 	}
 	reason := err.Error()
-	if ctx.Err() != nil {
+	stopped := errors.Is(err, context.Canceled)
+	if stopped {
 		reason = "合入已停止，主线没有变动"
 		h.mu.Lock()
 		if h.shuttingDown {
@@ -271,7 +281,7 @@ func (h *workflowHub) runMerge(ctx context.Context, claimed *WorkflowTask, clean
 	}
 	h.mergeNote(taskID, reason, true)
 	h.revertMerge(claimed, reason)
-	if ctx.Err() == nil {
+	if !stopped {
 		if t, ok := h.store.get(taskID); ok {
 			h.notifyWorkflow(t, "waiting", "", "合入主线需要你处理 · "+t.Title, reason, "merge_fail:"+oneLine(reason, 60))
 		}
@@ -285,7 +295,7 @@ type wfMerge struct {
 	wtDir     string
 	merged    string // 当前合入结果，起点是终验锁定的集成提交
 	sessionID string
-	setupDone bool
+	landing   bool     // 正在落地：此时的错误是真实结果，不能当成「已停止」
 	facts     []string // 写进 MergeSummary 的事实
 }
 
@@ -306,32 +316,50 @@ func (m *wfMerge) run(ctx context.Context) error {
 		if base, err = g.refSHA(ctx, t.ProjectPath, t.BaseBranch); err != nil {
 			return err
 		}
+		if g.isAncestor(ctx, m.wtDir, m.merged, base) {
+			m.merged = base // 处理期间用户自己合过了
+			return nil
+		}
 		if !g.isAncestor(ctx, m.wtDir, base, m.merged) {
 			if err := m.mergeBase(ctx, base); err != nil {
 				return err
 			}
 			carry = nil
 		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		m.h.setChannelActivityIfActive(t.ID, wfRoleMerger, "正在写入主线…")
-		err = g.landOnBase(ctx, t.ProjectPath, t.BaseBranch, base, m.merged, t.ShortID, carry)
+		m.landing = true
+		raced, err := g.landOnBase(ctx, t.ProjectPath, t.BaseBranch, base, m.merged, t.ShortID, carry)
 		var overlap *wfWipOverlapError
 		switch {
 		case err == nil:
-			if carry != nil {
-				m.facts = append(m.facts, fmt.Sprintf("主工作区 %d 个文件的未提交改动已套到合入后的代码上，仍是未提交状态；合入前的原样备份在 %s", len(carry.Snap.Paths), carry.Snap.Ref))
-			}
+			m.reportWip(carry, raced)
 			return nil
 		case errors.Is(err, errWfBaseMoved):
-			m.h.mergeNote(t.ID, fmt.Sprintf("%s 在合入期间又有新提交，重新并入后再试", t.BaseBranch), false)
+			m.h.mergeNote(t.ID, fmt.Sprintf("%s 或主工作区在合入期间有变动，按最新情况重来", t.BaseBranch), false)
 		case errors.As(err, &overlap):
-			if carry, err = m.carryWip(ctx, overlap.Snap); err != nil {
+			m.landing = false
+			if carry, err = m.carryWip(ctx, overlap.Wip); err != nil {
 				return err
 			}
 		default:
 			return err
 		}
+		m.landing = false
 	}
 	return fmt.Errorf("%s 或主工作区的未提交改动一直在变，重试 %d 次仍没能合入，请等改动停下来再试", t.BaseBranch, wfMergeMaxLandings)
+}
+
+func (m *wfMerge) reportWip(carry *wfWipCarry, raced []string) {
+	if carry == nil || carry.Work == carry.Merged && carry.Index == carry.Merged {
+		return
+	}
+	m.facts = append(m.facts, fmt.Sprintf("主工作区 %d 个文件的未提交改动已套到合入后的代码上，仍是未提交状态；合入前的原样备份可用 git stash apply --index %s 取回", len(carry.Wip.Paths), carry.Wip.Ref))
+	if len(raced) > 0 {
+		m.facts = append(m.facts, fmt.Sprintf("写入的瞬间你又改了 %s，保留了你的版本，里面还没有合入的改动，请用 git diff 核对", strings.Join(raced, ", ")))
+	}
 }
 
 // mergeBase 把当前结果并到最新主线上，由子代理解冲突并验证。
@@ -357,22 +385,14 @@ func (m *wfMerge) mergeBase(ctx context.Context, base string) error {
 		m.h.mergeNote(t.ID, fmt.Sprintf("%s 已前进到 %s，自动合并没有文本冲突，交给合入子代理检查语义冲突并验证", t.BaseBranch, shortSHA(base)), false)
 	}
 
-	askedUntracked := false
+	confirmed := map[string]bool{}
 	return m.drive(ctx, buildMergePrompt(m.t, mergePromptInput{
 		Base: base, Incoming: incoming, Fork: strings.TrimSpace(forkOut), MainLog: mainLog, Conflicts: conflicts, Spec: m.specText(),
 	}), func(ctx context.Context) (string, error) {
-		if !askedUntracked {
-			out, err := wfGitCmd(ctx, m.wtDir, "ls-files", "--others", "--exclude-standard", "-z")
-			if err != nil {
-				return "", err
-			}
-			if files := splitNul(out); len(files) > 0 {
-				askedUntracked = true
-				if len(files) > 40 {
-					files = append(files[:40], "……")
-				}
-				return "当前目录有这些新增的未跟踪文件，会一起进合入提交：\n- " + strings.Join(files, "\n- ") + "\n临时文件和构建产物请删掉；确实是合入需要的就保留并说明原因。", nil
-			}
+		if fresh, err := m.newFiles(ctx, base, incoming, confirmed); err != nil {
+			return "", err
+		} else if len(fresh) > 0 {
+			return "这些文件主线和集成分支里都没有，会一起进合入提交：\n- " + strings.Join(fresh, "\n- ") + "\n临时文件和构建产物请删掉；确实是合入需要的就保留并说明原因。", nil
 		}
 		commitMsg := msg
 		if merging, _ := g.hasMergeHead(ctx, m.wtDir); !merging {
@@ -388,7 +408,14 @@ func (m *wfMerge) mergeBase(ctx context.Context, base string) error {
 		if !g.isAncestor(ctx, m.wtDir, base, sha) || !g.isAncestor(ctx, m.wtDir, incoming, sha) {
 			return "", errors.New("合入子代理改动了 git 合并状态，结果没有同时包含主线和集成分支，已放弃")
 		}
-		if feedback, err := m.runTests(ctx); err != nil || feedback != "" {
+		// 子代理自己提交过的话，上面的提交检查看不到残留标记
+		for _, p := range conflicts {
+			if fileHasConflictMarkers(filepath.Join(m.wtDir, p)) {
+				return p + " 里还有冲突标记（<<<<<<< / >>>>>>>），请解决完。", nil
+			}
+		}
+		feedback, err := m.runTests(ctx, sha)
+		if err != nil || feedback != "" {
 			return feedback, err
 		}
 		m.merged = sha
@@ -396,20 +423,56 @@ func (m *wfMerge) mergeBase(ctx context.Context, base string) error {
 	})
 }
 
+// newFiles 合入结果里两边都没有的新文件，去掉已经问过的。每个只问一次。
+func (m *wfMerge) newFiles(ctx context.Context, base, incoming string, asked map[string]bool) ([]string, error) {
+	list := func(args ...string) ([]string, error) {
+		out, err := wfGitCmd(ctx, m.wtDir, args...)
+		return splitNul(out), err
+	}
+	theirs, err := m.h.git.changedPaths(ctx, m.wtDir, base, incoming, "A")
+	if err != nil {
+		return nil, err
+	}
+	known := map[string]bool{}
+	for _, p := range theirs {
+		known[p] = true
+	}
+	tracked, err := list("diff", "--cached", "--name-only", "-z", "--no-renames", "--diff-filter=A", base)
+	if err != nil {
+		return nil, err
+	}
+	untracked, err := list("ls-files", "--others", "--exclude-standard", "-z")
+	if err != nil {
+		return nil, err
+	}
+	var fresh []string
+	for _, p := range append(tracked, untracked...) {
+		if !known[p] && !asked[p] {
+			asked[p] = true
+			fresh = append(fresh, p)
+		}
+	}
+	if len(fresh) > 40 {
+		fresh = append(fresh[:40], fmt.Sprintf("……等共 %d 个", len(fresh)))
+	}
+	return fresh, nil
+}
+
 // runTests 用任务配置的命令验证合入结果；没配置就只靠子代理自己验证。返回非空文本表示失败，要子代理修。
-func (m *wfMerge) runTests(ctx context.Context) (string, error) {
+// 跑完一律还原到 sha：测试改写的文件和产物不能混进后面的提交。
+func (m *wfMerge) runTests(ctx context.Context, sha string) (string, error) {
 	cfg := m.t.RoleConfig
 	if len(cfg.TestSteps) == 0 {
 		return "", nil
 	}
-	steps := cfg.TestSteps
-	if !m.setupDone {
-		steps = append(append([]CommandStep(nil), cfg.SetupSteps...), steps...)
-	}
+	steps := append(append([]CommandStep(nil), cfg.SetupSteps...), cfg.TestSteps...)
 	m.h.setChannelActivityIfActive(m.t.ID, wfRoleMerger, "正在跑合入后的测试…")
 	ok, out, failed := runCommandSteps(ctx, m.wtDir, steps)
 	if ctx.Err() != nil {
 		return "", ctx.Err()
+	}
+	if err := m.h.git.resetWorktree(ctx, m.wtDir, sha); err != nil {
+		return "", fmt.Errorf("测试后还原合入 worktree 失败: %w", err)
 	}
 	if art, _ := m.h.store.writeArtifact(m.t.ID, "test_log", "merge-test.log", "", 0, "text/plain; charset=utf-8", []byte(out)); art != nil {
 		_, _ = m.h.store.update(m.t.ID, 0, func(t *WorkflowTask) error {
@@ -418,7 +481,6 @@ func (m *wfMerge) runTests(ctx context.Context) (string, error) {
 		})
 	}
 	if ok {
-		m.setupDone = true
 		m.facts = append(m.facts, "合入后的测试通过")
 		return "", nil
 	}
@@ -426,26 +488,83 @@ func (m *wfMerge) runTests(ctx context.Context) (string, error) {
 	return fmt.Sprintf("合入结果已提交，但在 %s 这一步测试失败，请修到通过：\n%s", failed, tail), nil
 }
 
-// carryWip 把主工作区的未提交改动套到合入结果上；套不上的冲突交给子代理。
-func (m *wfMerge) carryWip(ctx context.Context, snap *wfWipSnapshot) (*wfWipCarry, error) {
+// carryWip 把主工作区的未提交改动套到合入结果上，套不上的冲突交给子代理。
+// 工作区和暂存区是两层：暂存内容与工作区一致或没有暂存的文件直接沿用工作区的结果，
+// 只有两层内容不同的文件（git add -p、git rm --cached）才单独再套一次暂存区。
+func (m *wfMerge) carryWip(ctx context.Context, wip *wfWip) (*wfWipCarry, error) {
 	g, t := m.h.git, m.t
 	if _, err := m.h.store.update(t.ID, 0, func(t *WorkflowTask) error {
-		t.MergeWipRef = snap.Ref
+		t.MergeWipRef = wip.Ref
 		return nil
 	}); err != nil {
 		return nil, err
 	}
-	conflicts, err := g.replayWip(ctx, m.wtDir, m.merged, snap)
+	m.h.mergeNote(t.ID, fmt.Sprintf("主工作区有 %d 个文件的未提交改动与合入重叠（%s），已备份到 %s", len(wip.Paths), strings.Join(wip.Paths, ", "), wip.Ref), false)
+
+	work, err := m.replayWip(ctx, wip, wip.Work, "工作区")
 	if err != nil {
-		return nil, fmt.Errorf("把主工作区未提交改动套到合入结果上失败: %w", err)
+		return nil, err
 	}
-	m.h.mergeNote(t.ID, fmt.Sprintf("主工作区有 %d 个文件的未提交改动与合入重叠（%s），已备份到 %s", len(snap.Paths), strings.Join(snap.Paths, ", "), snap.Ref), false)
+	entries := map[string]map[string]wfTreeEntry{}
+	for name, tree := range map[string]string{"base": wip.Base, "work": wip.Work, "index": wip.Index, "merged": m.merged, "workDone": work} {
+		if entries[name], err = g.treeEntries(ctx, m.wtDir, tree, wip.Paths); err != nil {
+			return nil, err
+		}
+	}
+	want := map[string]wfTreeEntry{}
+	var split []string
+	for _, p := range wip.Paths {
+		switch entries["index"][p] {
+		case entries["base"][p]:
+			want[p] = entries["merged"][p]
+		case entries["work"][p]:
+			want[p] = entries["workDone"][p]
+		default:
+			split = append(split, p)
+		}
+	}
+	if len(split) > 0 {
+		staged, err := g.treeWith(ctx, m.wtDir, wip.Base, split, entries["index"])
+		if err != nil {
+			return nil, err
+		}
+		done, err := m.replayWip(ctx, wip, staged, "暂存区")
+		if err != nil {
+			return nil, err
+		}
+		got, err := g.treeEntries(ctx, m.wtDir, done, wip.Paths)
+		if err != nil {
+			return nil, err
+		}
+		for _, p := range split {
+			want[p] = got[p]
+		}
+	}
+	carry := &wfWipCarry{Wip: wip, Merged: m.merged, Work: work}
+	if carry.Index, err = g.treeWith(ctx, m.wtDir, m.merged, wip.Paths, want); err != nil {
+		return nil, err
+	}
+	if out, err := wfGitCmd(ctx, m.wtDir, "rev-parse", m.merged+"^{tree}"); err != nil {
+		return nil, err
+	} else if tree := strings.TrimSpace(out); carry.Index == tree {
+		carry.Index = m.merged
+	}
+	return carry, nil
+}
+
+// replayWip 把一层未提交改动（tree 相对主线的差异）套到合入结果上，返回结果提交；没有剩下改动时返回合入结果本身。
+func (m *wfMerge) replayWip(ctx context.Context, wip *wfWip, tree, layer string) (string, error) {
+	g, t := m.h.git, m.t
+	conflicts, err := g.replayTree(ctx, m.wtDir, m.merged, wip.Base, tree)
+	if err != nil {
+		return "", fmt.Errorf("把%s的未提交改动套到合入结果上失败: %w", layer, err)
+	}
 	allowed := map[string]bool{}
-	for _, p := range snap.Paths {
+	for _, p := range wip.Paths {
 		allowed[p] = true
 	}
-	carry := &wfWipCarry{Snap: snap, Merged: m.merged}
-	commit := func(ctx context.Context) (string, error) {
+	result, askedDropped := "", false
+	check := func(ctx context.Context) (string, error) {
 		sha, _, err := g.stageAndCommitWorktree(ctx, m.wtDir, "rcweb: 套到合入结果上的未提交改动", false)
 		if err != nil {
 			if ctx.Err() != nil {
@@ -457,8 +576,10 @@ func (m *wfMerge) carryWip(ctx context.Context, snap *wfWipSnapshot) (*wfWipCarr
 		if err != nil {
 			return "", err
 		}
-		var extra []string
+		kept := map[string]bool{}
+		var extra, dropped []string
 		for _, p := range changed {
+			kept[p] = true
 			if !allowed[p] {
 				extra = append(extra, p)
 			}
@@ -466,23 +587,33 @@ func (m *wfMerge) carryWip(ctx context.Context, snap *wfWipSnapshot) (*wfWipCarr
 		if len(extra) > 0 {
 			return "这些文件不在用户未提交改动的范围里，请恢复成 " + m.merged + " 里的内容（没有的就删掉）：\n- " + strings.Join(extra, "\n- "), nil
 		}
-		carry.Result = sha
+		for _, p := range conflicts {
+			if fileHasConflictMarkers(filepath.Join(m.wtDir, p)) {
+				return p + " 里还有冲突标记（<<<<<<< / >>>>>>>），请解决完。", nil
+			}
+			if !kept[p] {
+				dropped = append(dropped, p)
+			}
+		}
+		if len(dropped) > 0 {
+			if !askedDropped {
+				askedDropped = true
+				return "这些文件解决后和合入后的代码完全一样，用户的改动没有留下来：\n- " + strings.Join(dropped, "\n- ") + "\n请把用户的改动并进去；如果合入后的代码确实已经包含了它，说明依据并保持不变。", nil
+			}
+			m.facts = append(m.facts, fmt.Sprintf("合入子代理认为 %s 的未提交改动已包含在合入后的代码里，没有另外保留", strings.Join(dropped, ", ")))
+		}
+		result = sha
 		return "", nil
 	}
 	if len(conflicts) == 0 {
-		feedback, err := commit(ctx)
-		if err != nil {
-			return nil, err
+		feedback, err := check(ctx)
+		if err == nil && feedback != "" {
+			err = errors.New(feedback)
 		}
-		if feedback != "" {
-			return nil, errors.New(feedback)
-		}
-		return carry, nil
+		return result, err
 	}
-	if err := m.drive(ctx, buildMergeWipPrompt(t, m.merged, snap, conflicts), commit); err != nil {
-		return nil, err
-	}
-	return carry, nil
+	err = m.drive(ctx, buildMergeWipPrompt(t, m.merged, wip, tree, layer, conflicts), check)
+	return result, err
 }
 
 // drive 让子代理干活，直到引擎的 check 通过。check 返回的文本会作为反馈发回去继续改。
@@ -602,18 +733,18 @@ func buildMergePrompt(t *WorkflowTask, in mergePromptInput) string {
 	return validPromptUTF8(b.String())
 }
 
-func buildMergeWipPrompt(t *WorkflowTask, merged string, snap *wfWipSnapshot, conflicts []string) string {
-	return validPromptUTF8(fmt.Sprintf(`你是项目 "%s" 的合入子代理。编排任务「%s」的代码已经准备好合入 %s，但用户的主工作区里有还没提交的改动，和这次合入改到了同一批文件。
+func buildMergeWipPrompt(t *WorkflowTask, merged string, wip *wfWip, tree, layer string, conflicts []string) string {
+	return validPromptUTF8(fmt.Sprintf(`你是项目 "%s" 的合入子代理。编排任务「%s」的代码已经准备好合入 %s，但用户的%s里有还没提交的改动，和这次合入改到了同一批文件。
 当前目录是引擎建的 worktree，停在合入后的代码 %s 上，引擎已把用户的未提交改动套了上来，以下文件冲突：
 - %s
 
 ## 要做的事
 1. 看用户原本改了什么：git diff %s %s
-2. 解决冲突：保留用户未提交改动的意图，同时保留合入后的代码。
+2. 解决冲突：保留用户未提交改动的意图，同时保留合入后的代码。二进制等没法融合的文件保留用户的版本。
 3. 只改这些文件：%s
 4. 每个文件解决后执行 git add，该删除的用 git rm。能快速编译或类型检查就跑一下。
 
-不要执行 git commit、reset、checkout、stash、push，也不要动当前目录以外的文件。结果会由引擎写回用户的主工作区，仍然是未提交状态。
+不要执行 git commit、reset、checkout、stash、push，也不要动当前目录以外的文件。结果会由引擎写回用户的工作区，仍然是未提交状态。
 回复里简要说明怎么取舍的。`,
-		t.Project, oneLine(t.Title, 120), t.BaseBranch, merged, strings.Join(conflicts, "\n- "), snap.Base, snap.Commit, strings.Join(snap.Paths, ", ")))
+		t.Project, oneLine(t.Title, 120), t.BaseBranch, layer, merged, strings.Join(conflicts, "\n- "), wip.Base, tree, strings.Join(wip.Paths, ", ")))
 }

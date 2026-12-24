@@ -186,6 +186,10 @@ export function WorkflowView({ id, initialUnit }: { id: string; initialUnit?: st
     if (channel !== 'pm' && channel !== 'architect' && channel !== 'guardian' && channel !== 'merger' && !task.units.some((u) => u.id === channel)) {
       setChannel(preferredChannelForTask(task))
     }
+    // 直接快进或当场被拒绝时没有派子代理，合入频道是空的，不停在那里
+    if (channel === 'merger' && task.status !== 'merging' && !task.messages?.merger?.length) {
+      setChannel(preferredChannelForTask(task))
+    }
     if (lastUnitId && !task.units.some((u) => u.id === lastUnitId)) {
       setLastUnitId('')
     }
@@ -2377,8 +2381,10 @@ function GateActionBar({
     const stopMerge = async () => {
       setBusy(true)
       try {
-        onTaskChange(await workflowApi.control(task.id, 'stop_merge'))
-        toast.success('已停止合入，主线没有变动')
+        const updated = await workflowApi.control(task.id, 'stop_merge')
+        onTaskChange(updated)
+        if (updated.status === 'completed') toast.success(`停止前已经写入主线，${task.baseBranch} 合入完成`)
+        else toast.success('已停止合入，主线没有变动')
       } catch (e) {
         handleActionError(e, true)
       } finally {
