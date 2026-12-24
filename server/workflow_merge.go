@@ -233,6 +233,9 @@ func (h *workflowHub) stopMerge(taskID string) (*WorkflowTask, error) {
 	handle := h.mergeActive[taskID]
 	h.mu.Unlock()
 	if handle == nil {
+		if h.isMerging(taskID) {
+			return nil, errors.New("正在直接写入主线，马上就完成，停不下来")
+		}
 		return nil, errors.New("当前没有正在进行的合入")
 	}
 	handle.cancel()

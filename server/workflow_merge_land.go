@@ -401,15 +401,15 @@ type wfLandPlan struct {
 	links               []string // 改到的子模块，只更新索引
 	base, merged, index wfEntries
 	disk                map[string]diskState
-	late                map[string]bool   // 要等别的路径删掉以后才放得下
-	wip                 []string          // 有未提交改动的路径
-	moved               map[string]string // 其中被合入改了名的：新路径 -> 旧路径
+	late                map[string]bool // 要等别的路径删掉以后才放得下
+	wip                 []string        // 有未提交改动的路径
+	kept                map[string]bool // 用户取消跟踪、留在磁盘上的本地副本，落地不碰
 }
 
 // planLanding 比对每个要改的路径。与主线版本一致（只差换行也算）或已经是合入后内容的不用管，其余都是未提交改动。
 // 引擎没法稳妥处理的情况直接说明原因。
 func (g *wfGitManager) planLanding(ctx context.Context, dir, base, merged string) (*wfLandPlan, error) {
-	pl := &wfLandPlan{base: wfEntries{}, merged: wfEntries{}, index: wfEntries{}, disk: map[string]diskState{}, late: map[string]bool{}}
+	pl := &wfLandPlan{base: wfEntries{}, merged: wfEntries{}, index: wfEntries{}, disk: map[string]diskState{}, late: map[string]bool{}, kept: map[string]bool{}}
 	out, err := wfGitIO(ctx, dir, nil, nil, "diff-tree", "-r", "-z", "--raw", "--no-renames", "--no-abbrev", base, merged)
 	if err != nil {
 		return nil, err
@@ -468,6 +468,7 @@ func (g *wfGitManager) planLanding(ctx context.Context, dir, base, merged string
 		}
 		if pl.merged[p].sha == "" && (pl.disk[p] == diskDir || pl.index[p].sha == "") {
 			// 合入后没有这个文件，而磁盘上是个目录，或用户已经 git rm --cached 只留了本地副本：都不归这个路径管
+			pl.kept[p] = pl.disk[p] != "" && pl.disk[p] != diskDir
 			pl.disk[p] = ""
 		}
 		same := map[string]bool{}
@@ -505,8 +506,17 @@ func (g *wfGitManager) planLanding(ctx context.Context, dir, base, merged string
 	}
 	sort.Strings(pl.wip)
 	for _, p := range pl.wip {
-		if pl.late[p] {
-			return nil, fmt.Errorf("有未提交改动的 %s 在合入里换了类型或只改了大小写，请先提交或移走再合入", p)
+		links := map[bool]bool{}
+		for _, e := range []wfTreeEntry{pl.base[p], pl.merged[p], pl.index[p]} {
+			if e.sha != "" {
+				links[e.mode == "120000"] = true
+			}
+		}
+		if pl.disk[p] != "" {
+			links[pl.disk[p][0] == 'l'] = true
+		}
+		if pl.late[p] || len(links) > 1 {
+			return nil, fmt.Errorf("有未提交改动的 %s 换了类型（文件、软链、目录）或只改了大小写，请先提交或移走再合入", p)
 		}
 		for _, c := range pl.paths {
 			if strings.HasPrefix(c, p+"/") || strings.HasPrefix(p, c+"/") {
@@ -558,9 +568,9 @@ func (g *wfGitManager) readIndex(ctx context.Context, dir, base string) (wfEntri
 // checkShapes 处理路径之间的占位关系：目录变文件、文件变目录、只改大小写。
 func (g *wfGitManager) checkShapes(ctx context.Context, disk *wfDisk, pl *wfLandPlan, allIndex wfEntries, dirty map[string]bool) error {
 	dir := disk.dir
-	leaving := map[string]bool{} // 合入后不再存在、且没有未提交改动的路径
+	leaving := map[string]bool{} // 会被这次落地从磁盘上删掉的路径
 	for _, p := range pl.paths {
-		if pl.merged[p].sha == "" && !dirty[p] {
+		if pl.merged[p].sha == "" && !dirty[p] && !pl.kept[p] {
 			leaving[p] = true
 		}
 	}

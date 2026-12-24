@@ -279,7 +279,7 @@ func (s *wfSwapSet) apply() error {
 				return errors.Join(fmt.Errorf("更新 %s: %w", w.path, errWfRaced), s.undo())
 			}
 			if w.late {
-				_ = syscall.Rmdir(filepath.Join(s.dir, w.path)) // 位置上剩一个空目录时先挪开
+				rmdirTree(filepath.Join(s.dir, w.path)) // 位置上只剩空目录时先挪开
 			}
 			if err := swapPath(filepath.Join(s.dir, w.path), s.at("new", w.path), s.at("old", w.id), w.want, w.next); err != nil {
 				s.keep = s.keep || !errors.Is(err, errWfRaced)
@@ -312,6 +312,20 @@ func (s *wfSwapSet) undo() error {
 		return fmt.Errorf("%s 没能撤回，原内容保留在 %s", strings.Join(kept, ", "), s.stage)
 	}
 	return nil
+}
+
+// rmdirTree 删掉一棵只有空目录的树；里面有文件的那几级留着。
+func rmdirTree(dir string) {
+	if fi, err := os.Lstat(dir); err != nil || !fi.IsDir() {
+		return
+	}
+	entries, _ := os.ReadDir(dir)
+	for _, de := range entries {
+		if de.IsDir() {
+			rmdirTree(filepath.Join(dir, de.Name()))
+		}
+	}
+	_ = syscall.Rmdir(dir)
 }
 
 func (s *wfSwapSet) pruneEmptyDirs(swaps []wfSwap) {

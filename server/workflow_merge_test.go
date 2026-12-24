@@ -1338,11 +1338,46 @@ func TestMergeMain_CaseAliases(t *testing.T) {
 
 func TestMergeMain_EmptyDirInTheWay(t *testing.T) {
 	e := newMergeEnv(t, nil)
-	_ = os.MkdirAll(filepath.Join(e.dir, "new.txt"), 0o755)
+	_ = os.MkdirAll(filepath.Join(e.dir, "new.txt", "deep", "er"), 0o755)
 	e.wantCompleted(e.merge())
 	if e.read("new.txt") != "new\n" {
 		t.Fatal("new.txt missing")
 	}
+}
+
+func TestMergeMain_KeptCopyInTheWay(t *testing.T) {
+	// 用户 git rm --cached 留下本地副本，合入又要用这个位置放别的东西：当场说明，不反复重试
+	t.Run("dir becomes file", func(t *testing.T) {
+		e := newMergeEnv(t, nil)
+		_ = os.MkdirAll(filepath.Join(e.dir, "d"), 0o755)
+		e.commitMain("d/x", "x\n")
+		e.git(e.dir, "branch", "-f", "wf/merge1/main", "main")
+		e.changeInt(func(wt string) {
+			e.git(wt, "rm", "-q", "d/x")
+			_ = os.WriteFile(filepath.Join(wt, "d"), []byte("file\n"), 0o644)
+		})
+		e.git(e.dir, "rm", "-q", "--cached", "d/x")
+		e.refused("里面有没提交的内容")
+	})
+	t.Run("file becomes dir", func(t *testing.T) {
+		e := newMergeEnv(t, nil)
+		e.changeInt(func(wt string) {
+			_ = os.Remove(filepath.Join(wt, "b.txt"))
+			_ = os.MkdirAll(filepath.Join(wt, "b.txt"), 0o755)
+			_ = os.WriteFile(filepath.Join(wt, "b.txt", "x"), []byte("x"), 0o644)
+		})
+		e.git(e.dir, "rm", "-q", "--cached", "b.txt")
+		e.refused("占用了合入要新建的目录")
+	})
+	t.Run("file and symlink", func(t *testing.T) {
+		e := newMergeEnv(t, nil)
+		e.changeInt(func(wt string) {
+			_ = os.Remove(filepath.Join(wt, "b.txt"))
+			_ = os.Symlink("a.txt", filepath.Join(wt, "b.txt"))
+		})
+		e.write("b.txt", "\x00mine")
+		e.refused("换了类型")
+	})
 }
 
 func TestMergeMain_TakenOverMergeWorktree(t *testing.T) {
