@@ -965,7 +965,7 @@ func (oc *opencodeStreamSession) SendTurn(ctx context.Context, text string) (Str
 	cmd := exec.CommandContext(ctx, oc.bin, args...)
 	cmd.Dir = oc.opts.WorkDir
 	cmd.Env = cleanAgentChildEnv(oc.s, agentOpencode)
-	cmd.Stdin = strings.NewReader(text)
+	cmd.Stdin = strings.NewReader(validPromptUTF8(text))
 	configureProcGroupCancel(cmd)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {

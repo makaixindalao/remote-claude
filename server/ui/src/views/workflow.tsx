@@ -28,6 +28,7 @@ import {
   RefreshCwIcon,
   RotateCcwIcon,
   SearchIcon,
+  SearchCheckIcon,
   SendIcon,
   ShieldAlertIcon,
   ShieldCheckIcon,
@@ -873,7 +874,7 @@ function LeftInspectorPane({
 
   const runUnitAction = async (
     unitId: string,
-    action: 'retry' | 'takeover' | 'release_takeover' | 'redesign' | 'force_approve' | 'resume_terminal',
+    action: 'retry' | 'takeover' | 'release_takeover' | 'submit_review' | 'redesign' | 'force_approve' | 'resume_terminal',
     redesignPlan?: string,
     extra?: { expectedCandidateSha?: string; expectedGeneration?: number },
   ) => {
@@ -893,6 +894,8 @@ function LeftInspectorPane({
         toast.success('已进入人工接管模式，现在可以直接向该开发代理发送指令')
       } else if (action === 'release_takeover') {
         toast.success('已退出人工接管，恢复自动编排')
+      } else if (action === 'submit_review') {
+        toast.success('已交回复查：跳过编码，直接测试并重新审查')
       } else if (action === 'retry') {
         toast.success('已重新排队执行')
       } else if (action === 'redesign') {
@@ -1077,9 +1080,21 @@ function LeftInspectorPane({
           )}
           {selectedUnit && (
             <div className="flex shrink-0 items-center gap-1">
+              {selectedUnit.humanTakeover && (
+                <Button
+                  size="xs"
+                  variant="default"
+                  disabled={busyAction || !canMutateUnits || selectedUnit.status === 'done'}
+                  onClick={() => void runUnitAction(selectedUnit.id, 'submit_review')}
+                  title="结束接管并跳过编码：提交 worktree 里的改动，跑测试后交给全部审查员复查；没有改动时直接对原候选重跑审查"
+                >
+                  <SearchCheckIcon className="size-3" />
+                  交回复查
+                </Button>
+              )}
               <Button
                 size="xs"
-                variant={selectedUnit.humanTakeover ? 'default' : 'outline'}
+                variant="outline"
                 disabled={busyAction || !canMutateUnits || selectedUnit.status === 'done' || (!selectedUnit.humanTakeover && !selectedUnit.worktreePath)}
                 onClick={() => void runUnitAction(selectedUnit.id, selectedUnit.humanTakeover ? 'release_takeover' : 'takeover')}
                 title={
@@ -1088,7 +1103,7 @@ function LeftInspectorPane({
                     : selectedUnit.status === 'done'
                       ? '该单元已合入集成分支'
                       : selectedUnit.humanTakeover
-                        ? '退出人工接管并恢复自动编排'
+                        ? '退出人工接管并恢复自动编排：审查没跑完且代码没变就接着审查，否则程序员先编码一轮'
                         : !selectedUnit.worktreePath
                           ? '等待独立 worktree 创建后再人工接管'
                           : '暂停该单元自动调度并直接对话接管'
@@ -2353,7 +2368,7 @@ function UnitReviewInspector({
   busyAction: boolean
   onUnitAction: (
     unitId: string,
-    action: 'retry' | 'takeover' | 'release_takeover' | 'redesign' | 'force_approve' | 'resume_terminal',
+    action: 'retry' | 'takeover' | 'release_takeover' | 'submit_review' | 'redesign' | 'force_approve' | 'resume_terminal',
     redesignPlan?: string,
     extra?: { expectedCandidateSha?: string; expectedGeneration?: number },
   ) => Promise<void>
@@ -2402,9 +2417,15 @@ function UnitReviewInspector({
         {isUnitBlocked(unit.status) && canMutateUnits && (
           <div className="mt-3 space-y-2 border-t pt-2.5">
             <div className="flex flex-wrap gap-1.5">
-              <Button size="xs" variant="default" disabled={busyAction} onClick={() => void onUnitAction(unit.id, 'retry')}>
-                <RotateCcwIcon className="size-3" /> 重试本轮
-              </Button>
+              {unit.humanTakeover ? (
+                <Button size="xs" variant="default" disabled={busyAction} onClick={() => void onUnitAction(unit.id, 'submit_review')}>
+                  <SearchCheckIcon className="size-3" /> 交回复查
+                </Button>
+              ) : (
+                <Button size="xs" variant="default" disabled={busyAction} onClick={() => void onUnitAction(unit.id, 'retry')}>
+                  <RotateCcwIcon className="size-3" /> 重试本轮
+                </Button>
+              )}
               <Button size="xs" variant="outline" disabled={busyAction} onClick={() => setShowRedesign((v) => !v)}>
                 <RefreshCwIcon className="size-3" /> 非破坏式重设方案
               </Button>
@@ -2856,7 +2877,7 @@ function RightDispatchBoard({
     }))
   }, [task.features, task.units, filteredUnits])
 
-  const quickUnitAction = async (unitId: string, action: 'retry' | 'takeover' | 'redesign' | 'force_approve') => {
+  const quickUnitAction = async (unitId: string, action: UnitCardAction) => {
     const target = task.units.find((u) => u.id === unitId)
     let expectedCandidateSha: string | undefined
     let expectedGeneration: number | undefined
@@ -3268,6 +3289,8 @@ function RightDispatchBoard({
 }
 
 // 单层单元卡片（严守 craft-floor：无左侧彩条、无嵌套卡片、无 emoji、最多 3 层）
+type UnitCardAction = 'retry' | 'takeover' | 'release_takeover' | 'submit_review' | 'redesign' | 'force_approve'
+
 function UnitCard({
   task,
   unit,
@@ -3281,7 +3304,7 @@ function UnitCard({
   selected: boolean
   hasPendingPerm: boolean
   onSelect: (tab?: InspectorTab) => void
-  onAction: (unitId: string, action: 'retry' | 'takeover' | 'redesign' | 'force_approve') => Promise<void>
+  onAction: (unitId: string, action: UnitCardAction) => Promise<void>
 }) {
   const blocked = isUnitBlocked(unit.status)
   const canMutateUnits = !isTaskArchived(task) && (task.status === 'executing' || task.status === 'paused')
@@ -3368,10 +3391,21 @@ function UnitCard({
             <p className="line-clamp-2 text-(--rc-waiting)">{unit.waitingReason || unit.lastError || '该单元需要人工确认后继续'}</p>
             {canMutateUnits && (
               <div className="flex flex-wrap gap-1.5" onClick={(e) => e.stopPropagation()}>
-                <Button size="xs" variant="default" onClick={() => void onAction(unit.id, 'retry')}>
-                  重试
-                </Button>
-                {unit.worktreePath && (
+                {unit.humanTakeover ? (
+                  <>
+                    <Button size="xs" variant="default" onClick={() => void onAction(unit.id, 'submit_review')}>
+                      交回复查
+                    </Button>
+                    <Button size="xs" variant="outline" onClick={() => void onAction(unit.id, 'release_takeover')}>
+                      退出接管
+                    </Button>
+                  </>
+                ) : (
+                  <Button size="xs" variant="default" onClick={() => void onAction(unit.id, 'retry')}>
+                    重试
+                  </Button>
+                )}
+                {unit.worktreePath && !unit.humanTakeover && (
                   <Button size="xs" variant="outline" onClick={() => void onAction(unit.id, 'takeover')}>
                     接管
                   </Button>

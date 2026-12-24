@@ -31,6 +31,11 @@ func truncateHeadUTF8(s string, maxBytes int) (string, bool) {
 	return s[:cut], true
 }
 
+// validPromptUTF8 把非法 UTF-8 字节换成替换符，保证送进各 CLI 的提示词一定可读
+func validPromptUTF8(s string) string {
+	return strings.ToValidUTF8(s, "\uFFFD")
+}
+
 func truncateTailUTF8(s string, maxBytes int) (string, bool) {
 	if maxBytes <= 0 || len(s) <= maxBytes {
 		return s, false

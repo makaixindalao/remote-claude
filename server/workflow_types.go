@@ -829,7 +829,7 @@ type WorkflowUnit struct {
 	SetupDone          bool               `json:"setupDone,omitempty"`
 	BaselineDone       bool               `json:"baselineDone,omitempty"`
 	NeedsHumanDecision bool               `json:"needsHumanDecision,omitempty"` // 预算/防震荡/架构师兜底耗尽等明确需人工裁决的止损标记，守护者严禁自动重试续发预算
-	FailedPhase        string             `json:"failedPhase,omitempty"`        // setup | coding | testing | reviewing | merging
+	FailedPhase        string             `json:"failedPhase,omitempty"`        // setup | coding | testing | reviewing | merging；submit_review = 接管后交回复查，下次调度跳过编码
 	PendingFeedback    string             `json:"pendingFeedback,omitempty"`    // 持久化待投递给下一轮程序员的指导/重设方案/冲突提示
 	BaseSHA            string             `json:"baseSha,omitempty"`            // 本单元起点 SHA
 	CheckpointSHA      string             `json:"checkpointSha,omitempty"`      // 本 attempt 回滚基线 SHA

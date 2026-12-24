@@ -933,7 +933,7 @@ export const workflowApi = {
     id: string,
     unitId: string,
     body: {
-      action: 'retry' | 'takeover' | 'release_takeover' | 'redesign' | 'force_approve' | 'resume_terminal'
+      action: 'retry' | 'takeover' | 'release_takeover' | 'submit_review' | 'redesign' | 'force_approve' | 'resume_terminal'
       redesignPlan?: string
       expectedCandidateSha?: string
       expectedGeneration?: number

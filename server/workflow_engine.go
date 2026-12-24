@@ -2615,6 +2615,13 @@ func (h *workflowHub) runAdHocUnitTurn(ctx context.Context, taskID, unitID strin
 			ID: "e-" + randHexStr(8), Role: "system", Text: "执行出错: " + errMsg, IsError: true, At: time.Now().UnixMilli(),
 		})
 	}
+	// 本轮已结束：清掉「正在生成回复…」等残留活动，否则界面和守护者会误以为接管会话仍在推进
+	_, _ = h.store.update(taskID, 0, func(t *WorkflowTask) error {
+		if cu := t.findUnit(unitID); cu != nil && cu.HumanTakeover && cu.Generation == u.Generation {
+			cu.Activity = wfTakeoverIdleActivity
+		}
+		return nil
+	})
 	h.store.flush(taskID)
 	if latest, ok := h.store.get(taskID); ok {
 		h.broadcastTask(latest)
@@ -3481,7 +3488,8 @@ roundLoop:
 
 		// 检查是否可直接从失败的审查阶段续跑：仅当原候选完全未变化（HEAD == CandidateSHA 且无任何未提交/未跟踪改动）才直接复审
 		retryReviewOnly := false
-		if u.FailedPhase == "reviewing" && u.CandidateSHA != "" && u.WorktreePath != "" && isDir(u.WorktreePath) {
+		submitReview := u.FailedPhase == wfPhaseSubmitReview
+		if (u.FailedPhase == "reviewing" || (submitReview && unitReviewUnfinished(u))) && u.CandidateSHA != "" && u.WorktreePath != "" && isDir(u.WorktreePath) {
 			dirty, derr := h.git.worktreeDirtyLines(ctx, u.WorktreePath)
 			curHead, herr := h.git.headSHA(ctx, u.WorktreePath)
 			if derr == nil && len(dirty) == 0 && herr == nil && curHead == u.CandidateSHA {
@@ -3524,7 +3532,9 @@ roundLoop:
 
 			// 组装本轮反馈（优先读取持久化的 PendingFeedback；若是合并冲突或未关闭 P0/P1 重试则自动补齐）
 			feedback := strings.TrimSpace(u.PendingFeedback)
-			if feedback == "" && len(u.ConflictFiles) > 0 {
+			if submitReview {
+				// 接管期间已由人和程序员改完：不再派编码，直接提交 → 测试 → 审查
+			} else if feedback == "" && len(u.ConflictFiles) > 0 {
 				feedback = buildConflictPrompt(u, task.IntegrationBranch, u.ConflictFiles, randHexStr(8))
 			} else if feedback == "" {
 				var openLines []string
@@ -3548,11 +3558,18 @@ roundLoop:
 				if cu == nil || cu.Generation != gen {
 					return errors.New("unit generation changed")
 				}
-				cu.Status = wfUnitCoding
-				cu.ActiveActor = "developer"
 				cu.CurrentRound = roundNum
-				cu.FailedPhase = ""
-				cu.Activity = fmt.Sprintf("第 %d 轮编码中", roundNum)
+				if submitReview {
+					// FailedPhase 保留到候选锁定后再清，期间被重启打断时重试仍走交回复查
+					cu.Status = wfUnitTesting
+					cu.ActiveActor = "system"
+					cu.Activity = fmt.Sprintf("第 %d 轮 · 提交接管期间的改动", roundNum)
+				} else {
+					cu.Status = wfUnitCoding
+					cu.ActiveActor = "developer"
+					cu.FailedPhase = ""
+					cu.Activity = fmt.Sprintf("第 %d 轮编码中", roundNum)
+				}
 				cu.WaitingReason = ""
 				cu.LastError = ""
 				if cu.StartedAt == 0 {
@@ -3578,45 +3595,47 @@ roundLoop:
 			if u == nil {
 				return
 			}
-			devEP := t.RoleConfig.Developer
-			if u.DevOverride != nil {
-				devEP = *u.DevOverride
-			}
-			nonce := randHexStr(10)
-			devPrompt := buildDeveloperPrompt(t, u, archText, nonce, roundNum, feedback)
+			if !submitReview {
+				devEP := t.RoleConfig.Developer
+				if u.DevOverride != nil {
+					devEP = *u.DevOverride
+				}
+				nonce := randHexStr(10)
+				devPrompt := buildDeveloperPrompt(t, u, archText, nonce, roundNum, feedback)
 
-			turnRes, sessErr := h.sendTurnManaged(ctx, t, unitID, wfRoleDeveloper, unitID, u.WorktreePath, u.DevSessionID, devEP, devPrompt)
-			if ctx.Err() != nil {
-				return
-			}
-			if sessErr != nil || turnRes.IsError {
-				errMsg := turnRes.Error
-				if sessErr != nil && errMsg == "" {
-					errMsg = sessErr.Error()
-				}
-				h.markUnitBlocked(taskID, unitID, gen, wfUnitRunnerError, "coding", "程序员执行失败: "+errMsg)
-				return
-			}
-
-			// 校验每轮完成令牌 [WF_DONE:<nonce>]，未完整输出则自动追问一次，仍缺失则阻断等待人工确认，绝不提交半成品
-			doneToken := "[WF_DONE:" + nonce + "]"
-			if !strings.Contains(turnRes.Text, doneToken) {
-				tNow, okNow := h.store.get(taskID)
-				if !okNow || ctx.Err() != nil {
-					return
-				}
-				uNow := tNow.findUnit(unitID)
-				if uNow == nil || uNow.Generation != gen {
-					return
-				}
-				followPrompt := fmt.Sprintf("你上一条回复未附带本轮完成令牌 %s。如果你已完成编码与自检，请确认并原样回复 %s；如果尚未完成，请继续补全后附带该令牌。", doneToken, doneToken)
-				turnRes2, sessErr2 := h.sendTurnManaged(ctx, tNow, unitID, wfRoleDeveloper, unitID, uNow.WorktreePath, uNow.DevSessionID, devEP, followPrompt)
+				turnRes, sessErr := h.sendTurnManaged(ctx, t, unitID, wfRoleDeveloper, unitID, u.WorktreePath, u.DevSessionID, devEP, devPrompt)
 				if ctx.Err() != nil {
 					return
 				}
-				if sessErr2 != nil || turnRes2.IsError || !strings.Contains(turnRes2.Text, doneToken) {
-					h.markUnitBlocked(taskID, unitID, gen, wfUnitWaitingHuman, "coding", fmt.Sprintf("程序员未输出本轮完成令牌 %s，疑似回复未完整结束，请人工核对后重试", doneToken))
+				if sessErr != nil || turnRes.IsError {
+					errMsg := turnRes.Error
+					if sessErr != nil && errMsg == "" {
+						errMsg = sessErr.Error()
+					}
+					h.markUnitBlocked(taskID, unitID, gen, wfUnitRunnerError, "coding", "程序员执行失败: "+errMsg)
 					return
+				}
+
+				// 校验每轮完成令牌 [WF_DONE:<nonce>]，未完整输出则自动追问一次，仍缺失则阻断等待人工确认，绝不提交半成品
+				doneToken := "[WF_DONE:" + nonce + "]"
+				if !strings.Contains(turnRes.Text, doneToken) {
+					tNow, okNow := h.store.get(taskID)
+					if !okNow || ctx.Err() != nil {
+						return
+					}
+					uNow := tNow.findUnit(unitID)
+					if uNow == nil || uNow.Generation != gen {
+						return
+					}
+					followPrompt := fmt.Sprintf("你上一条回复未附带本轮完成令牌 %s。如果你已完成编码与自检，请确认并原样回复 %s；如果尚未完成，请继续补全后附带该令牌。", doneToken, doneToken)
+					turnRes2, sessErr2 := h.sendTurnManaged(ctx, tNow, unitID, wfRoleDeveloper, unitID, uNow.WorktreePath, uNow.DevSessionID, devEP, followPrompt)
+					if ctx.Err() != nil {
+						return
+					}
+					if sessErr2 != nil || turnRes2.IsError || !strings.Contains(turnRes2.Text, doneToken) {
+						h.markUnitBlocked(taskID, unitID, gen, wfUnitWaitingHuman, "coding", fmt.Sprintf("程序员未输出本轮完成令牌 %s，疑似回复未完整结束，请人工核对后重试", doneToken))
+						return
+					}
 				}
 			}
 
@@ -3647,6 +3666,7 @@ roundLoop:
 					return errors.New("stale generation")
 				}
 				cu.CandidateSHA = candidateSHA
+				cu.FailedPhase = ""
 				cu.PendingFeedback = ""
 				cu.ConflictFiles = nil
 				cu.Activity = "提交已锁定 " + shortSHA(candidateSHA)
@@ -3714,10 +3734,7 @@ roundLoop:
 
 				var testFeedback string
 				if !passed {
-					tail := logOut
-					if len(tail) > 6000 {
-						tail = tail[len(tail)-6000:]
-					}
+					tail, _ := truncateTailUTF8(logOut, 6000)
 					testFeedback = fmt.Sprintf("前置自动化测试在步骤 `%s` 失败，请先修复测试问题后再提交：\n```\n%s\n```", failedStep, tail)
 				}
 
@@ -4212,7 +4229,7 @@ func (h *workflowHub) runReviewAndConverge(ctx context.Context, task *WorkflowTa
 	if reviewRoundNum >= 2 && u.PrevReviewedSHA != "" {
 		diffFrom = u.PrevReviewedSHA
 	}
-	diffStat, diffPatch, err := h.git.diffRangeText(ctx, task.ProjectPath, diffFrom, u.CandidateSHA, 200<<10)
+	diffStat, diffPatch, err := h.git.unitDiffText(ctx, task.ProjectPath, task.IntegrationBranch, diffFrom, u.CandidateSHA, 200<<10)
 	if err != nil {
 		if ctx.Err() != nil {
 			return "cancelled", "", "", "", ""
@@ -4436,7 +4453,7 @@ func (h *workflowHub) runReviewAndConverge(ctx context.Context, task *WorkflowTa
 	var redesignRevs []*WorkflowReview
 	for _, rv := range results {
 		if rv.Status != "done" {
-			failedSlots = append(failedSlots, fmt.Sprintf("%s(%s)", rv.SlotName, oneLine(rv.Error, 80)))
+			failedSlots = append(failedSlots, fmt.Sprintf("%s(%s)", rv.SlotName, oneLine(rv.Error, 200)))
 			continue
 		}
 		if rv.Verdict == "rollback_and_redesign" {
@@ -4742,7 +4759,7 @@ func (h *workflowHub) escalateToArchitect(ctx context.Context, taskID, unitID st
 	}
 	diffStat, diffPatch := "（无）", ""
 	if u.BaseSHA != "" && u.CandidateSHA != "" {
-		ds, dp, derr := h.git.diffRangeText(ctx, t.ProjectPath, u.BaseSHA, u.CandidateSHA, 120<<10)
+		ds, dp, derr := h.git.unitDiffText(ctx, t.ProjectPath, t.IntegrationBranch, u.BaseSHA, u.CandidateSHA, 120<<10)
 		if derr != nil {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
@@ -7486,7 +7503,7 @@ func (h *workflowHub) controlTask(taskID, action string) (*WorkflowTask, error) 
 				case wfUnitPaused, wfUnitWaitingHuman, wfUnitRunnerError, wfUnitEnvironmentBlocked, wfUnitMergeConflict:
 					u.Generation++
 					if u.HumanTakeover || u.TerminalChatID != "" {
-						u.FailedPhase = ""
+						resetPhaseAfterTakeover(u)
 					}
 					u.Status = wfUnitQueued
 					u.HumanTakeover = false
@@ -7732,10 +7749,67 @@ func (h *workflowHub) cancelAndWaitTask(taskID string, timeout time.Duration) bo
 }
 
 type UnitActionReq struct {
-	Action               string `json:"action"` // retry | takeover | release_takeover | redesign | force_approve | resume_terminal
+	Action               string `json:"action"` // retry | takeover | release_takeover | submit_review | redesign | force_approve | resume_terminal
 	RedesignPlan         string `json:"redesignPlan,omitempty"`
 	ExpectedCandidateSHA string `json:"expectedCandidateSha,omitempty"`
 	ExpectedGeneration   int    `json:"expectedGeneration,omitempty"`
+}
+
+const (
+	// wfPhaseSubmitReview 接管后「交回复查」：下次调度跳过编码，直接提交 → 测试 → 多方审查
+	wfPhaseSubmitReview    = "submit_review"
+	wfTakeoverIdleActivity = "人工接管中 · 等待指令"
+)
+
+// unitReviewUnfinished 当前候选已锁定并进入过审查，但审查没有给出结论（审查员异常，或被重启 / 接管打断）
+func unitReviewUnfinished(u *WorkflowUnit) bool {
+	rd := currentRoundPtr(u)
+	return rd != nil && u.CandidateSHA != "" && rd.Attempt == u.Attempt &&
+		rd.CandidateSHA == u.CandidateSHA && rd.Verdict == "" && len(rd.Reviews) > 0
+}
+
+// resetPhaseAfterTakeover 退出接管时重定续跑阶段：接管前停在没结论的审查上就回到审查
+// （生命周期会再核对候选没变，变了才重新编码），其余情况照旧从编码开始。
+func resetPhaseAfterTakeover(u *WorkflowUnit) {
+	u.FailedPhase = ""
+	if unitReviewUnfinished(u) {
+		u.FailedPhase = "reviewing"
+	}
+}
+
+// checkSubmitReview 交回复查前的检查：必须在接管中、程序员没有在干活（否则会把改到一半的代码送审）、且确实有东西可审。
+func (h *workflowHub) checkSubmitReview(ctx context.Context, taskID string, u *WorkflowUnit) error {
+	if !u.HumanTakeover {
+		return errors.New("只有人工接管中的单元才能交回复查，请先点「人工接管」")
+	}
+	h.mu.Lock()
+	busy := h.unitActive[taskID+":"+u.ID] != nil
+	h.mu.Unlock()
+	if !busy && u.TerminalChatID != "" && h.s != nil && h.s.status != nil {
+		if a, ok := h.s.status.chat(u.TerminalChatID); ok && (a.Status == "running" || a.Status == "waiting") {
+			busy = true
+		}
+	}
+	if busy {
+		return errors.New("程序员还在处理你上一条指令，请等这一轮结束再交回复查，避免把改到一半的代码送审")
+	}
+	if u.WorktreePath == "" || !isDir(u.WorktreePath) {
+		return errors.New("该单元尚未创建独立 worktree，没有可复查的改动")
+	}
+	if u.CandidateSHA == "" {
+		dirty, err := h.git.worktreeDirtyLines(ctx, u.WorktreePath)
+		if err != nil {
+			return fmt.Errorf("检查 worktree 改动失败: %w", err)
+		}
+		head, err := h.git.headSHA(ctx, u.WorktreePath)
+		if err != nil {
+			return fmt.Errorf("检查 worktree 提交失败: %w", err)
+		}
+		if len(dirty) == 0 && head == u.BaseSHA {
+			return errors.New("该单元还没有任何改动可复查，请先让程序员完成实现，或点「退出接管」交回自动编排")
+		}
+	}
+	return nil
 }
 
 func canMutateUnitInTaskStatus(status string) bool {
@@ -7783,7 +7857,7 @@ func (h *workflowHub) drainSchedulableSiblingsForWake(taskID string, units []*Wo
 
 func (h *workflowHub) unitAction(ctx context.Context, taskID, unitID string, req UnitActionReq) (*WorkflowTask, *ChatInfo, error) {
 	switch req.Action {
-	case "takeover", "release_takeover", "retry", "redesign", "force_approve", "resume_terminal":
+	case "takeover", "release_takeover", "submit_review", "retry", "redesign", "force_approve", "resume_terminal":
 	default:
 		return nil, nil, fmt.Errorf("不支持的单元操作: %s", req.Action)
 	}
@@ -7792,10 +7866,10 @@ func (h *workflowHub) unitAction(ctx context.Context, taskID, unitID string, req
 			return nil, nil, errors.New("强制放行必须提供已确认的 expectedCandidateSha 与 expectedGeneration")
 		}
 	}
-	// 若 release_takeover / retry / redesign 需唤醒 paused 任务（涉及跨单元排干与兄弟单元恢复），
+	// 若 release_takeover / submit_review / retry / redesign 需唤醒 paused 任务（涉及跨单元排干与兄弟单元恢复），
 	// 直接复用任务级独占锁 beginTaskOp 与所有其他单元动作及任务控制严格串行；其余单单元操作沿用 beginUnitOp。
 	heldTaskOp := false
-	if req.Action == "release_takeover" || req.Action == "retry" || req.Action == "redesign" {
+	if req.Action == "release_takeover" || req.Action == "submit_review" || req.Action == "retry" || req.Action == "redesign" {
 		if preSnap, ok := h.store.get(taskID); ok && preSnap.Status == wfTaskPaused {
 			if err := h.beginTaskOp(taskID, "wake_"+req.Action); err != nil {
 				return nil, nil, err
@@ -7885,7 +7959,8 @@ func (h *workflowHub) unitAction(ctx context.Context, taskID, unitID string, req
 			u.FailedPhase = ""
 			u.Status = wfUnitWaitingHuman
 			u.ActiveActor = "human"
-			u.WaitingReason = "已进入人工接管模式，你可以在左侧直接向该程序员发送指令"
+			u.Activity = wfTakeoverIdleActivity
+			u.WaitingReason = "已进入人工接管模式，可直接向该程序员发送指令；处理完点「交回复查」，跳过编码直接测试并审查"
 			recomputeFeatureStatuses(t)
 			return nil
 		})
@@ -7894,7 +7969,7 @@ func (h *workflowHub) unitAction(ctx context.Context, taskID, unitID string, req
 		}
 		return t, nil, err
 
-	case "release_takeover", "retry":
+	case "release_takeover", "submit_review", "retry":
 		snap, ok := h.store.get(taskID)
 		if !ok {
 			return nil, nil, os.ErrNotExist
@@ -7914,6 +7989,11 @@ func (h *workflowHub) unitAction(ctx context.Context, taskID, unitID string, req
 		}
 		if snap.IntegrationBranch == "" {
 			return nil, nil, errors.New("任务尚未审批建立集成分支，请先批准计划")
+		}
+		if req.Action == "submit_review" {
+			if err := h.checkSubmitReview(ctx, taskID, su); err != nil {
+				return nil, nil, err
+			}
 		}
 		snapGen := su.Generation
 		// 交还编排引擎前先停止原 tmux 接管终端，杜绝双执行器并发修改同一 worktree/会话
@@ -7950,13 +8030,16 @@ func (h *workflowHub) unitAction(ctx context.Context, taskID, unitID string, req
 			}
 			u.Generation++
 			if u.HumanTakeover || u.TerminalChatID != "" || req.Action == "release_takeover" {
-				u.FailedPhase = ""
+				resetPhaseAfterTakeover(u)
+			}
+			if req.Action == "submit_review" {
+				u.FailedPhase = wfPhaseSubmitReview
 			}
 			u.HumanTakeover = false
 			u.NeedsHumanDecision = false
 			u.TerminalChatID = ""
-			if req.Action == "retry" {
-				// 人工重试因达到最大轮次或测试失败阻断的单元时，授予额外修复轮次预算避免立刻再次卡死
+			if req.Action == "retry" || req.Action == "submit_review" {
+				// 人工重试（或接管修完后交回复查）因达到最大轮次或测试失败阻断的单元时，授予额外修复轮次预算避免立刻再次卡死
 				if u.Status == wfUnitWaitingHuman && (u.FailedPhase == "testing" || u.FailedPhase == "review_changes" || u.FixCount > 0) {
 					u.ExtraFixBudget++
 					u.FixCount = 0

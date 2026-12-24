@@ -856,22 +856,80 @@ func (g *wfGitManager) exportFrozenSnapshot(ctx context.Context, repoDir, sha, a
 }
 
 // diffRangeText 生成 baseSHA..headSHA 的统一 diff（供审查员与报告存档，限制最大字节避免撑爆上下文）。
-func (g *wfGitManager) diffRangeText(ctx context.Context, repoDir, baseSHA, headSHA string, maxBytes int) (stat, patch string, err error) {
+// paths 非空时只比较这些文件（按字面路径匹配）。截断必须落在字符边界：切断汉字会产生非法 UTF-8，
+// Codex 会直接拒读整份提示词，而且同一候选每次都切在同一处，重试永远失败。
+func (g *wfGitManager) diffRangeText(ctx context.Context, repoDir, baseSHA, headSHA string, maxBytes int, paths ...string) (stat, patch string, err error) {
 	if maxBytes <= 0 {
 		maxBytes = 256 << 10
 	}
-	stat, err = wfGitCmd(ctx, repoDir, "diff", "--stat", baseSHA+".."+headSHA)
+	diffArgs := func(flags ...string) []string {
+		args := append([]string{"--literal-pathspecs", "diff"}, flags...)
+		args = append(args, baseSHA+".."+headSHA)
+		if len(paths) > 0 {
+			args = append(append(args, "--"), paths...)
+		}
+		return args
+	}
+	stat, err = wfGitCmd(ctx, repoDir, diffArgs("--stat")...)
 	if err != nil {
 		return "", "", err
 	}
-	patch, err = wfGitCmd(ctx, repoDir, "diff", "--no-color", "--no-ext-diff", baseSHA+".."+headSHA)
+	patch, err = wfGitCmd(ctx, repoDir, diffArgs("--no-color", "--no-ext-diff")...)
 	if err != nil {
 		return stat, "", err
 	}
-	if len(patch) > maxBytes {
-		patch = patch[:maxBytes] + "\n... [diff truncated for review prompt; use git diff / Read for full file] ...\n"
+	if clipped, truncated := truncateHeadUTF8(patch, maxBytes); truncated {
+		patch = clipped + "\n... [diff truncated for review prompt; use git diff / Read for full file] ...\n"
 	}
 	return stat, patch, nil
+}
+
+// wfMaxOwnDiffPaths 本单元自己改动的文件多于此数时不再按路径收窄（避免命令行过长）
+const wfMaxOwnDiffPaths = 2000
+
+// unitDiffText 生成单元审查用的 diff。单元解决合并冲突时会把集成分支最新内容合进自己的分支，
+// 直接比较 baseSHA..headSHA 会混入其他单元已审过的大量代码，把本单元的改动挤出截断上限。
+// 因此区间内若合入过集成分支，就只比较与集成分支仍有差异的文件（即本单元自己改动的文件）。
+func (g *wfGitManager) unitDiffText(ctx context.Context, repoDir, integrationBranch, baseSHA, headSHA string, maxBytes int) (stat, patch string, err error) {
+	merged, own := g.ownPathsAfterSync(ctx, repoDir, integrationBranch, baseSHA, headSHA)
+	if len(own) == 0 {
+		return g.diffRangeText(ctx, repoDir, baseSHA, headSHA, maxBytes)
+	}
+	stat, patch, err = g.diffRangeText(ctx, repoDir, baseSHA, headSHA, maxBytes, own...)
+	if err != nil {
+		return stat, patch, err
+	}
+	note := fmt.Sprintf("（期间合入过集成分支 %s；以下只列本单元自己改动的 %d 个文件，其他单元带入的改动已各自审查，不在本次范围）\n", shortSHA(merged), len(own))
+	return note + stat, patch, nil
+}
+
+// ownPathsAfterSync 判断 baseSHA..headSHA 之间是否合入过集成分支；是则返回合入点与本单元自己改动的文件。
+// 任何一步无法确定都返回空，由调用方退回完整 diff，绝不因收窄失败漏掉改动。
+func (g *wfGitManager) ownPathsAfterSync(ctx context.Context, repoDir, integrationBranch, baseSHA, headSHA string) (merged string, own []string) {
+	if integrationBranch == "" || baseSHA == "" || headSHA == "" {
+		return "", nil
+	}
+	out, err := wfGitCmd(ctx, repoDir, "merge-base", integrationBranch, headSHA)
+	merged = strings.TrimSpace(out)
+	if err != nil || merged == "" || merged == headSHA {
+		return "", nil
+	}
+	if common, err := wfGitCmd(ctx, repoDir, "merge-base", merged, baseSHA); err != nil || strings.TrimSpace(common) == merged {
+		return "", nil
+	}
+	names, err := wfGitCmd(ctx, repoDir, "diff", "--name-only", "--no-renames", "-z", merged+".."+headSHA)
+	if err != nil {
+		return "", nil
+	}
+	for _, p := range strings.Split(names, "\x00") {
+		if p != "" {
+			own = append(own, p)
+		}
+	}
+	if len(own) > wfMaxOwnDiffPaths {
+		return "", nil
+	}
+	return merged, own
 }
 
 // cleanupTaskNamespace 仅清理本任务的 .rc-worktrees/<project>/<short> 与 wf/<short>/* 分支，

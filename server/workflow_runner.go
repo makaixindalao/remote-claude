@@ -118,6 +118,8 @@ func (f *realWfRunnerFactory) StartStream(ctx context.Context, opts StreamStartO
 }
 
 func (f *realWfRunnerFactory) RunHeadlessJSON(ctx context.Context, opts HeadlessReviewOpts) (HeadlessReviewOutput, error) {
+	// 提示词里会拼入 diff、测试日志等任意内容（含 GBK 等非 UTF-8 源文件），Codex 遇到非法 UTF-8 会直接拒读
+	opts.Prompt = validPromptUTF8(opts.Prompt)
 	switch normAgent(opts.Endpoint.Agent) {
 	case agentClaude:
 		return runClaudeHeadlessJSON(ctx, f.s.claudeBin(), opts)
