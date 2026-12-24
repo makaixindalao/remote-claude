@@ -73,20 +73,13 @@ func (h *workflowHub) mergeMain(ctx context.Context, taskID string, req MergeMai
 	}
 	h.broadcastTask(claimed)
 
-	landed, note, err := h.tryFastForward(ctx, claimed)
-	if err != nil {
-		h.revertMerge(claimed, err.Error())
-		return nil, err
-	}
-	if landed != "" {
-		return h.finishMerge(ctx, claimed, landed, note, "", req.Cleanup)
-	}
-
+	// 从这里起「停止合入」都能找到句柄，直接快进和派子代理共用
 	mctx, cancel := context.WithCancel(h.taskContext(taskID))
 	handle := &wfUnitHandle{token: randHexStr(8), cancel: cancel, done: make(chan struct{})}
 	h.mu.Lock()
 	h.mergeActive[taskID] = handle
 	h.mu.Unlock()
+	handedOff = true
 	release := func() {
 		cancel()
 		h.mu.Lock()
@@ -95,19 +88,26 @@ func (h *workflowHub) mergeMain(ctx context.Context, taskID string, req MergeMai
 		h.endMergeTask(taskID)
 		close(handle.done)
 	}
-	if !h.spawnTaskGoroutine(taskID, "", "merge-main", func() {
+
+	landed, note, err := h.tryFastForward(mctx, claimed)
+	if err == nil && landed != "" {
+		defer release()
+		return h.finishMerge(ctx, claimed, landed, note, "", req.Cleanup)
+	}
+	if err == nil && !h.spawnTaskGoroutine(taskID, "", "merge-main", func() {
 		defer release()
 		h.runMerge(mctx, claimed, req.Cleanup)
 	}) {
-		cancel()
-		h.mu.Lock()
-		delete(h.mergeActive, taskID)
-		h.mu.Unlock()
-		err := errors.New("服务正在重启或任务正在取消，请稍后再合入")
+		err = errors.New("服务正在重启或任务正在取消，请稍后再合入")
+	}
+	if err != nil {
+		defer release()
+		if mctx.Err() != nil {
+			err = errors.New("合入已停止，主线没有变动")
+		}
 		h.revertMerge(claimed, err.Error())
 		return nil, err
 	}
-	handedOff = true
 	return claimed, nil
 }
 
@@ -232,9 +232,6 @@ func (h *workflowHub) stopMerge(taskID string) (*WorkflowTask, error) {
 	handle := h.mergeActive[taskID]
 	h.mu.Unlock()
 	if handle == nil {
-		if h.isMerging(taskID) {
-			return nil, errors.New("正在直接写入主线，马上就完成，停不下来")
-		}
 		return nil, errors.New("当前没有正在进行的合入")
 	}
 	handle.cancel()

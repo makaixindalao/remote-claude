@@ -1478,3 +1478,26 @@ func TestMergeMain_AgentKeepsIgnoringFeedback(t *testing.T) {
 		}
 	})
 }
+
+func TestMergeMain_StopFastForwardWaitingForUserGit(t *testing.T) {
+	e := newMergeEnv(t, nil)
+	lock := filepath.Join(e.dir, ".git", "index.lock")
+	_ = os.WriteFile(lock, nil, 0o644)
+	head := e.git(e.dir, "rev-parse", "main")
+	done := make(chan error, 1)
+	go func() {
+		_, err := e.s.workflows.mergeMain(context.Background(), e.id, MergeMainReq{})
+		done <- err
+	}()
+	waitUntil(t, 10*time.Second, func() bool { return e.task().Status == wfTaskMerging })
+	time.Sleep(300 * time.Millisecond)
+	tk, err := e.s.workflows.controlTask(e.id, "stop_merge")
+	_ = os.Remove(lock)
+	if err != nil || tk.Status != wfTaskAwaitingMerge || !strings.Contains(tk.LastError, "已停止") {
+		t.Fatalf("err=%v status=%s lastError=%q", err, tk.Status, tk.LastError)
+	}
+	if err := <-done; err == nil || e.git(e.dir, "rev-parse", "main") != head {
+		t.Fatalf("err=%v main moved=%v", err, e.git(e.dir, "rev-parse", "main") != head)
+	}
+	e.wantCompleted(e.merge())
+}
