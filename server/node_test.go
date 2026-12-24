@@ -5,12 +5,15 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -266,6 +269,100 @@ func TestNodeLink(t *testing.T) {
 	}
 	if hub.nodes.link("evil") != nil {
 		t.Fatal("token 不对的不该连上")
+	}
+}
+
+// 没问出来不等于一个对话都没有：节点慢了、报错了、来问的页面走了，都接着给上次问到的，太久没问到才是不知道（nil）
+func TestNodeSessionsKeepsLast(t *testing.T) {
+	var asked atomic.Int64
+	var mode atomic.Value // ok / slow / bad
+	mode.Store("ok")
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asked.Add(1)
+		switch mode.Load() {
+		case "slow":
+			select {
+			case <-release:
+			case <-r.Context().Done():
+				return
+			}
+			_, _ = w.Write([]byte(`[{"name":"b"},{"name":"c"}]`))
+		case "bad":
+			http.Error(w, "x", http.StatusBadGateway)
+		default:
+			_, _ = w.Write([]byte(`[{"name":"a"}]`))
+		}
+	}))
+	defer srv.Close()
+	addr := strings.TrimPrefix(srv.URL, "http://")
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	l := &nodeLink{name: "n", ctx: ctx, http: &http.Client{Transport: &http.Transport{
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+		}}}}
+	age := func(d time.Duration) { l.mu.Lock(); l.tmuxAt = time.Now().Add(-d); l.mu.Unlock() }
+	idle := func() bool { l.mu.Lock(); defer l.mu.Unlock(); return l.asking == nil }
+	names := func(list []TmuxSession) string {
+		out := []string{}
+		for _, x := range list {
+			out = append(out, x.Name)
+		}
+		return strings.Join(out, ",")
+	}
+
+	// 从没问到过、又报错：不知道
+	mode.Store("bad")
+	if got := l.sessions(ctx); got != nil {
+		t.Fatalf("没问到过: %v", got)
+	}
+	mode.Store("ok")
+	if got := names(l.sessions(ctx)); got != "a" {
+		t.Fatalf("问到了: %q", got)
+	}
+	// 报错：还是上次的
+	mode.Store("bad")
+	age(10 * time.Second)
+	if got := names(l.sessions(ctx)); got != "a" {
+		t.Fatalf("报错以后: %q", got)
+	}
+	// 慢：几个页面一起来只问一遍，等一小会儿就先给上次的；来问的页面走了不打断这一问，问到了下次就是新的
+	mode.Store("slow")
+	age(10 * time.Second)
+	before, start := asked.Load(), time.Now()
+	gone, leave := context.WithCancel(ctx)
+	leave()
+	if got := names(l.sessions(gone)); got != "a" {
+		t.Fatalf("页面走了: %q", got)
+	}
+	var wg sync.WaitGroup
+	for range 3 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if got := names(l.sessions(ctx)); got != "a" {
+				t.Errorf("慢的时候: %q", got)
+			}
+		}()
+	}
+	wg.Wait()
+	if d := time.Since(start); d > machinesWait-time.Second {
+		t.Errorf("手里有上次的，不该等 %v", d)
+	}
+	if n := asked.Load() - before; n != 1 {
+		t.Errorf("问了 %d 遍，应该 1 遍", n)
+	}
+	close(release)
+	waitFor(t, idle, "慢的那一问没问完")
+	if got := names(l.sessions(ctx)); got != "b,c" {
+		t.Fatalf("问完以后: %q", got)
+	}
+	// 太久没问到：不知道，别拿老早的当现在的
+	mode.Store("bad")
+	age(machinesStale + time.Second)
+	if got := l.sessions(ctx); got != nil {
+		t.Fatalf("太久没问到: %v", got)
 	}
 }
 

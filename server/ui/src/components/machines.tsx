@@ -34,6 +34,7 @@ export function MachineIcon({ m, className }: { m: Machine; className?: string }
 // 一台机器后面那句：等你回答的最要紧，其次在跑的，都没有就写有几个对话
 function Summary({ m, sessions }: { m: Machine; sessions: TmuxSession[] | null | undefined }) {
   if (!m.online) return <span className="text-xs text-muted-foreground">没连上{m.since ? ` · ${timeAgo(m.since)}` : ''}</span>
+  if (!sessions) return <span className="text-xs text-muted-foreground">对话还没读到</span> // null = 没问出来，不是一个都没有
   const c = counts(sessions)
   if (c.waiting > 0) return <span className="text-xs font-medium text-(--rc-waiting)">{c.waiting} 个等你回答</span>
   if (c.running > 0) return <span className="text-xs font-medium text-(--rc-running)">{c.running} 个运行中</span>

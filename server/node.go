@@ -45,6 +45,13 @@ const (
 	nodeDialWait  = 10 * time.Second // 说了 dial 以后等节点拨回来多久
 	nodePing      = 20 * time.Second // 控制连接上多久探一次活：节点合上盖子睡了不会说再见
 	machinesFresh = 3 * time.Second  // 节点的 tmux 列表在主机上留多久
+
+	// 问节点有哪些会话：页面最多等多久（手里有上次的就只等一小会儿，答到了下次再换上），这一问本身最多等多久，
+	// 一直问不出来时上次的还能用多久
+	machinesWait  = 5 * time.Second
+	machinesSoon  = 1500 * time.Millisecond
+	machinesAsk   = 20 * time.Second
+	machinesStale = 2 * time.Minute
 )
 
 // 节点名出现在页面的地址里（#/@macs/…、/n/macs/…）
@@ -135,8 +142,9 @@ type nodeLink struct {
 
 	mu      sync.Mutex
 	waiting map[string]chan net.Conn // 说了 dial、还没拨回来的
-	tmux    []TmuxSession
-	tmuxAt  time.Time
+	tmux    []TmuxSession            // 上次问到的 tmux 会话（没问到过是 nil）
+	tmuxAt  time.Time                // 什么时候问到的
+	asking  chan struct{}            // 正在问：问完（不管成没成）关掉
 }
 
 func newNodeHub(s *Server) *nodeHub {
@@ -365,7 +373,7 @@ func (l *nodeLink) setup() {
 		IdleConnTimeout:     time.Minute,
 		DisableCompression:  true, // 压不压由页面和节点自己商量，主机原样转
 	}
-	l.http = &http.Client{Transport: tr, Timeout: 5 * time.Second}
+	l.http = &http.Client{Transport: tr, Timeout: machinesAsk}
 	l.proxy = &httputil.ReverseProxy{
 		Transport:     tr,
 		FlushInterval: -1,
@@ -429,26 +437,72 @@ func (h *nodeHub) handleProxy(w http.ResponseWriter, r *http.Request) {
 	l.proxy.ServeHTTP(w, r)
 }
 
-// sessions：节点上的 tmux 会话，留一小会儿
+// sessions：节点上的 tmux 会话，留一小会儿。没问出来（节点忙、网断了一下）不等于一个都没有：先给上次问到的，
+// 太久没问到才是 nil（不知道）。几个页面同时来只问一遍，哪个页面走了也不打断这一问
 func (l *nodeLink) sessions(ctx context.Context) []TmuxSession {
 	l.mu.Lock()
-	if time.Since(l.tmuxAt) < machinesFresh {
+	if l.tmux != nil && time.Since(l.tmuxAt) < machinesFresh {
 		defer l.mu.Unlock()
 		return l.tmux
 	}
+	if l.asking == nil {
+		l.asking = make(chan struct{})
+		go l.askSessions(l.asking)
+	}
+	done, wait := l.asking, machinesWait
+	if l.tmux != nil && time.Since(l.tmuxAt) < machinesStale {
+		wait = machinesSoon
+	}
 	l.mu.Unlock()
-	var list []TmuxSession
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://node/api/tmux", nil)
-	if resp, err := l.http.Do(req); err == nil {
-		if resp.StatusCode == http.StatusOK {
-			_ = json.NewDecoder(resp.Body).Decode(&list)
-		}
-		resp.Body.Close()
+	t := time.NewTimer(wait)
+	defer t.Stop()
+	select {
+	case <-done:
+	case <-t.C:
+	case <-ctx.Done():
 	}
 	l.mu.Lock()
-	l.tmux, l.tmuxAt = list, time.Now()
-	l.mu.Unlock()
-	return list
+	defer l.mu.Unlock()
+	if time.Since(l.tmuxAt) > machinesStale {
+		return nil
+	}
+	return l.tmux
+}
+
+func (l *nodeLink) askSessions(done chan struct{}) {
+	list, err := l.fetchSessions()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if err == nil {
+		l.tmux, l.tmuxAt = list, time.Now()
+	} else if l.ctx.Err() == nil {
+		log.Printf("问节点 %s 有哪些会话失败: %v", l.name, err)
+	}
+	l.asking = nil
+	close(done)
+}
+
+func (l *nodeLink) fetchSessions() ([]TmuxSession, error) {
+	req, err := http.NewRequestWithContext(l.ctx, http.MethodGet, "http://node/api/tmux", nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := l.http.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, errors.New(resp.Status)
+	}
+	list := []TmuxSession{}
+	if err := json.NewDecoder(resp.Body).Decode(&list); err != nil {
+		return nil, err
+	}
+	if list == nil { // 节点回的是 null
+		list = []TmuxSession{}
+	}
+	return list, nil
 }
 
 // Machine：页面上能选的一台机器。Host 是地址里用的那个：空 = 打开的这台自己，别的是节点名
