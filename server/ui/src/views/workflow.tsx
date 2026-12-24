@@ -87,6 +87,7 @@ import {
   isTaskArchived,
   isUnitActive,
   isUnitBlocked,
+  permissionChannel,
   preferredChannelForTask,
   unitMicroSteps,
   workflowApi,
@@ -173,12 +174,16 @@ export function WorkflowView({ id, initialUnit }: { id: string; initialUnit?: st
       setChannel('architect')
       setTab('chat')
     }
+    if (prevStatus === 'awaiting_merge' && task.status === 'merging') {
+      setChannel('merger')
+      setTab('chat')
+    }
   }, [task, channel, initialUnit, navTick, compact])
 
   // 当单元被删或重规划替换时回落到当前活跃角色频道
   useEffect(() => {
     if (!task) return
-    if (channel !== 'pm' && channel !== 'architect' && channel !== 'guardian' && !task.units.some((u) => u.id === channel)) {
+    if (channel !== 'pm' && channel !== 'architect' && channel !== 'guardian' && channel !== 'merger' && !task.units.some((u) => u.id === channel)) {
       setChannel(preferredChannelForTask(task))
     }
     if (lastUnitId && !task.units.some((u) => u.id === lastUnitId)) {
@@ -192,7 +197,7 @@ export function WorkflowView({ id, initialUnit }: { id: string; initialUnit?: st
     (next: string, nextTab: InspectorTab = 'chat') => {
       navVersionRef.current++
       setChannel(next)
-      if (next !== 'pm' && next !== 'architect' && next !== 'guardian') setLastUnitId(next)
+      if (next !== 'pm' && next !== 'architect' && next !== 'guardian' && next !== 'merger') setLastUnitId(next)
       setTab(nextTab)
       if (compact) setMobilePane('chat')
     },
@@ -363,7 +368,7 @@ export function WorkflowView({ id, initialUnit }: { id: string; initialUnit?: st
   // 桌面端全局待审批权限条：找出当前未在左栏对话视图直接展示的所有待处理权限，避免默认 acceptEdits 下静默卡死
   const desktopHiddenPerms = !compact
     ? (task.permissions ?? []).filter((p) => {
-        const permChannel = p.unitId || (p.role === 'architect' ? 'architect' : 'pm')
+        const permChannel = permissionChannel(p)
         return tab !== 'chat' || permChannel !== channel
       })
     : []
@@ -573,7 +578,7 @@ export function WorkflowView({ id, initialUnit }: { id: string; initialUnit?: st
           </div>
           <div className="grid gap-2 lg:grid-cols-2">
             {desktopHiddenPerms.map((p) => {
-              const targetCh = p.unitId || (p.role === 'architect' ? 'architect' : 'pm')
+              const targetCh = permissionChannel(p)
               return (
                 <PermissionBanner
                   key={p.id}
@@ -592,7 +597,7 @@ export function WorkflowView({ id, initialUnit }: { id: string; initialUnit?: st
         <div className="flex shrink-0 items-center gap-1 border-b bg-muted/30 px-2.5 py-1.5">
           {(
             [
-              ['chat', channel === 'pm' ? '对话 · PM' : channel === 'architect' ? '对话 · 架构' : channel === 'guardian' ? '流程守护' : `对话 · ${channel}`],
+              ['chat', channel === 'pm' ? '对话 · PM' : channel === 'architect' ? '对话 · 架构' : channel === 'guardian' ? '流程守护' : channel === 'merger' ? '对话 · 合入' : `对话 · ${channel}`],
               ['board', `执行进度 (${task.units.filter((u) => u.status === 'done').length}/${task.units.length})`],
               ['waiting', `待我处理${waitingTotal > 0 ? ` (${waitingTotal})` : ''}`],
             ] as const
@@ -821,6 +826,7 @@ function LeftInspectorPane({
     (channel === 'pm' && task.status === 'final_review' && task.pmStep === 'review')
   const canSend =
     !archived &&
+    task.status !== 'merging' &&
     !isHeadlessStageLocked &&
     (channel === 'pm' ||
       channel === 'architect' ||
@@ -951,8 +957,7 @@ function LeftInspectorPane({
   const canMutateUnits = !isTaskArchived(task) && (task.status === 'executing' || task.status === 'paused')
 
   const pendingPerms = (task.permissions ?? []).filter((p) => {
-    const permChannel = p.unitId || (p.role === 'architect' ? 'architect' : 'pm')
-    return permChannel === channel
+    return permissionChannel(p) === channel
   })
 
   const pinnedUnit = selectedUnit ?? (lastUnitId ? task.units.find((u) => u.id === lastUnitId) ?? null : null)
@@ -964,6 +969,8 @@ function LeftInspectorPane({
     task.status === 'delta_planning' ||
     task.status === 'final_review'
   const archMsgCount = task.messages?.architect?.length ?? 0
+  const merging = task.status === 'merging'
+  const mergerMsgCount = task.messages?.merger?.length ?? 0
 
   return (
     <>
@@ -1023,6 +1030,33 @@ function LeftInspectorPane({
               <span className="font-mono text-[10px] opacity-65 tabular-nums">{archMsgCount}</span>
             ) : null}
           </button>
+
+          {(merging || mergerMsgCount > 0) && (
+            <button
+              type="button"
+              onClick={() => onSelectChannel('merger', 'chat')}
+              className={cn(
+                'inline-flex shrink-0 items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition-colors',
+                channel === 'merger'
+                  ? 'bg-background text-foreground shadow-xs ring-1 ring-border'
+                  : merging
+                    ? 'bg-(--rc-running)/[0.08] text-foreground hover:bg-(--rc-running)/15'
+                    : 'text-muted-foreground hover:bg-muted/60 hover:text-foreground',
+              )}
+              title="合入子代理处理冲突与验证的过程"
+            >
+              <AgentBadge agent={task.roleConfig.developer.agent} />
+              <span>合入</span>
+              {merging ? (
+                <span className="inline-flex items-center gap-1 text-[10px] font-medium text-(--rc-running)">
+                  <span className="size-1.5 rounded-full bg-(--rc-running) animate-pulse" />
+                  进行中
+                </span>
+              ) : task.status === 'completed' ? (
+                <CheckIcon className="size-3 text-(--rc-done)" />
+              ) : null}
+            </button>
+          )}
 
           {pinnedUnit && (
             <button
@@ -1239,7 +1273,7 @@ function LeftInspectorPane({
                 {isBusy && !hasStreamingMsg && (
                   <ChannelWorkingRow
                     agent={focusRoleAgent}
-                    author={channel === 'pm' ? '产品经理' : channel === 'architect' ? '架构师' : `${selectedUnit?.id ?? channel} 程序员`}
+                    author={channel === 'pm' ? '产品经理' : channel === 'architect' ? '架构师' : channel === 'merger' ? '合入子代理' : `${selectedUnit?.id ?? channel} 程序员`}
                     label={activeLabel}
                     since={workingSince}
                     lastEventAt={lastEventAt}
@@ -1385,6 +1419,10 @@ function LeftInspectorPane({
                       ? task.status === 'delta_planning'
                         ? '架构师正在基于集成分支执行只读增量补差规划，完成后将自动派发新单元。'
                         : '当前正在执行只读终验与需求复审，暂不支持对话打断；等待本轮结论或使用顶部暂停控制。'
+                      : channel === 'merger'
+                        ? '这里是合入子代理的处理过程，只能查看。'
+                        : task.status === 'merging'
+                          ? '正在合入主线，完成或停止后才能发消息。'
                       : selectedUnit && selectedUnit.terminalChatId
                         ? `当前正由 tmux 终端（${selectedUnit.terminalChatId}）接管，为避免双执行器并发写同一 worktree 已锁定网页对话；请点击右上角「打开终端」，或切回网页接管。`
                         : selectedUnit && !selectedUnit.worktreePath
@@ -2278,24 +2316,17 @@ function GateActionBar({
           ? `集成测试与架构终验通过，可合入主线 ${task.baseBranch}`
           : `架构终验通过（未配置自动化测试），可合入主线 ${task.baseBranch}`
     const mergeMain = async () => {
-      if (baseMoved) {
-        const ok = await confirm({
-          title: `主线分支 ${task.baseBranch} 已前进`,
-          subject: `${task.baseSha.slice(0, 8)} → ${liveBaseSha.slice(0, 8)}`,
-          description: `任务创建后主线已有新提交。确认继续将基于最新主线 ${liveBaseSha.slice(0, 8)} 执行 --no-ff 合并（如遇冲突会自动中止并保持主工作区干净）。`,
-          action: '确认基于最新主线合并',
-        })
-        if (!ok) return
-      }
       setBusy(true)
       try {
         const updated = await workflowApi.mergeMain(task.id, {
           expectedVersion: task.version,
-          expectedBaseSha: liveBaseSha,
           cleanup: cleanupMerge,
         })
         onTaskChange(updated)
-        if (updated.cleanupWarning) {
+        if (updated.status === 'merging') {
+          toast.success('已派合入子代理处理，完成后会通知你')
+          onSelectChannel?.('merger', 'chat')
+        } else if (updated.cleanupWarning) {
           toast.warning(updated.cleanupWarning)
         } else {
           toast.success(`已合入主线分支 ${task.baseBranch}`)
@@ -2319,7 +2350,7 @@ function GateActionBar({
           {task.pmReviewSummary && <p className="text-muted-foreground">产品：{task.pmReviewSummary}</p>}
           {baseMoved && (
             <p className="rounded-md bg-(--rc-waiting)/12 px-2 py-1 text-(--rc-waiting) tabular-nums">
-              提示：{task.baseBranch} 已从 {task.baseSha.slice(0, 8)} 前进至 {liveBaseSha.slice(0, 8)}，合入时将确认并尝试 --no-ff 合并。
+              {task.baseBranch} 已从 {task.baseSha.slice(0, 8)} 前进到 {liveBaseSha.slice(0, 8)}，合入时会派子代理并到最新主线并解决冲突。
             </p>
           )}
           {task.lastError && (
@@ -2342,10 +2373,36 @@ function GateActionBar({
     )
   }
 
-  if (task.status === 'completed' && task.cleanupWarning) {
+  if (task.status === 'merging') {
+    const stopMerge = async () => {
+      setBusy(true)
+      try {
+        onTaskChange(await workflowApi.control(task.id, 'stop_merge'))
+        toast.success('已停止合入，主线没有变动')
+      } catch (e) {
+        handleActionError(e, true)
+      } finally {
+        setBusy(false)
+      }
+    }
     return (
-      <div className="shrink-0 border-t border-(--rc-waiting)/40 bg-(--rc-waiting)/[0.06] px-3 py-2 text-xs text-(--rc-waiting)">
-        {task.cleanupWarning}
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-(--rc-running)/40 bg-(--rc-running)/[0.05] px-3 py-2 text-xs">
+        <span className="inline-flex min-w-0 items-center gap-1.5">
+          <Loader2Icon className="size-3.5 shrink-0 animate-spin text-(--rc-running)" />
+          <span>正在独立 worktree 里合入 {task.baseBranch}</span>
+        </span>
+        <Button size="sm" variant="outline" disabled={busy} onClick={() => void stopMerge()}>
+          停止合入
+        </Button>
+      </div>
+    )
+  }
+
+  if (task.status === 'completed' && (task.cleanupWarning || task.mergeSummary)) {
+    return (
+      <div className="shrink-0 space-y-1.5 border-t bg-muted/20 px-3 py-2 text-xs">
+        {task.mergeSummary && <p className="break-words text-muted-foreground">合入说明：{task.mergeSummary}</p>}
+        {task.cleanupWarning && <p className="break-words text-(--rc-waiting)">{task.cleanupWarning}</p>}
       </div>
     )
   }

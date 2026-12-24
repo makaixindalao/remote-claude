@@ -379,7 +379,6 @@ func TestWorkflowEndToEnd_MultiUnitParallelAndMergeAndDiffRange(t *testing.T) {
 	// 4. 人工合入主线并清理工作流命名空间
 	merged, err := s.workflows.mergeMain(ctx, task.ID, MergeMainReq{
 		ExpectedVersion: cur.Version,
-		ExpectedBaseSHA: cur.BaseSHA,
 		Cleanup:         true,
 	})
 	if err != nil {
@@ -821,6 +820,8 @@ func TestWorkflowRound1Hardening_GatesCandidateHoldAndSlots(t *testing.T) {
 						}
 						nonce := extractPromptToken(text, `nonce 必须原样填 "`, `"`)
 						return StreamTurnResult{Text: fmt.Sprintf(`<wf-plan>{"nonce":"%s","summary":"1u","architecture":"arch","features":[{"id":"f1","title":"F1","summary":"","dependsOn":[]}],"units":[{"id":"u1","featureId":"f1","title":"U1","brief":"write h.txt","acceptance":[],"hintPaths":[],"dependsOn":[],"suggestedTests":[]}]}</wf-plan>`, nonce)}, nil
+					case wfRoleMerger:
+						return StreamTurnResult{Text: "ok [WF_DONE:" + extractPromptToken(text, "[WF_DONE:", "]") + "]"}, nil
 					case wfRoleDeveloper:
 						fname := "h.txt"
 						if opts.UnitID != "" && opts.UnitID != "u1" {
@@ -941,26 +942,20 @@ func TestWorkflowRound1Hardening_GatesCandidateHoldAndSlots(t *testing.T) {
 		return c.Status == wfTaskAwaitingMerge && c.FinalVerdict == "approve"
 	})
 
-	// 模拟主线分支前进一个无关提交：用旧 baseSha 合入应被拒，传入最新 main HEAD 应成功 --no-ff 合入
+	// 模拟主线分支前进一个无关提交：派合入子代理并到最新主线后合入
 	if err := os.WriteFile(filepath.Join(projDir, "OTHER.md"), []byte("main advanced\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	_, _ = wfGitCmd(ctx, projDir, "add", "OTHER.md")
 	_, _ = wfGitCmd(ctx, projDir, "-c", "user.name=test", "-c", "user.email=test@local", "commit", "-m", "main advance")
-	liveMainSHA, err := s.workflows.git.headSHA(ctx, projDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-
 	cur, _ = s.workflows.store.get(task.ID)
-	if _, err := s.workflows.mergeMain(ctx, task.ID, MergeMainReq{ExpectedVersion: cur.Version, ExpectedBaseSHA: cur.BaseSHA, Cleanup: true}); err == nil {
-		t.Fatal("expected mergeMain with stale baseSha to be rejected after main advanced")
+	if _, err := s.workflows.mergeMain(ctx, task.ID, MergeMainReq{ExpectedVersion: cur.Version, Cleanup: true}); err != nil {
+		t.Fatalf("mergeMain after main advanced failed: %v", err)
 	}
-	cur, _ = s.workflows.store.get(task.ID)
-	merged, err := s.workflows.mergeMain(ctx, task.ID, MergeMainReq{ExpectedVersion: cur.Version, ExpectedBaseSHA: liveMainSHA, Cleanup: true})
-	if err != nil {
-		t.Fatalf("mergeMain with live baseSha failed: %v", err)
-	}
+	waitUntil(t, 10*time.Second, func() bool {
+		return s.workflows.activeTaskOp(task.ID) == ""
+	})
+	merged, _ := s.workflows.store.get(task.ID)
 	if merged.Status != wfTaskCompleted || merged.IntegrationWorkDir != "" || merged.Units[0].WorktreePath != "" {
 		t.Fatalf("expected completed with cleared worktree paths after cleanup, got status=%s intDir=%q wt=%q", merged.Status, merged.IntegrationWorkDir, merged.Units[0].WorktreePath)
 	}
@@ -1336,7 +1331,7 @@ func TestWorkflowRound2Hardening_PermissionsActionsAndVerdicts(t *testing.T) {
 		t.Fatal("expected resume_terminal on done unit to be rejected")
 	}
 
-	// 4e. 模拟主线前进后进入 awaiting_merge：省略 expectedBaseSha 必须拒绝；merging 状态禁止 cancel 和 delete
+	// 4e. merging 状态禁止 cancel 和 delete
 	if err := os.WriteFile(filepath.Join(projDir, "ADVANCE.md"), []byte("moved\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -1344,7 +1339,7 @@ func TestWorkflowRound2Hardening_PermissionsActionsAndVerdicts(t *testing.T) {
 	_, _ = wfGitCmd(ctx, projDir, "-c", "user.name=t", "-c", "user.email=t@local", "commit", "-m", "advance main")
 	movedBase, _ := s.workflows.git.headSHA(ctx, projDir)
 
-	updatedTask, err := s.workflows.store.update(taskA.ID, 0, func(tk *WorkflowTask) error {
+	_, err = s.workflows.store.update(taskA.ID, 0, func(tk *WorkflowTask) error {
 		tk.Status = wfTaskAwaitingMerge
 		tk.FinalVerdict = "approve"
 		tk.CurrentBaseSHA = movedBase
@@ -1357,10 +1352,6 @@ func TestWorkflowRound2Hardening_PermissionsActionsAndVerdicts(t *testing.T) {
 	// awaiting_merge 阶段禁止 resume_terminal
 	if _, _, err := s.workflows.unitAction(ctx, taskA.ID, "u2", UnitActionReq{Action: "resume_terminal"}); err == nil {
 		t.Fatal("expected resume_terminal during awaiting_merge to be rejected")
-	}
-	// 主线已前进时省略 expectedBaseSha 必须被后端拒绝
-	if _, err := s.workflows.mergeMain(ctx, taskA.ID, MergeMainReq{ExpectedVersion: updatedTask.Version}); err == nil {
-		t.Fatal("expected mergeMain without expectedBaseSha to be rejected when main advanced")
 	}
 	// merging 状态禁止 cancel 与 deleteTask
 	_, _ = s.workflows.store.update(taskA.ID, 0, func(tk *WorkflowTask) error {
@@ -3229,104 +3220,6 @@ func TestWorkflowPartialReviewerErrorWithBlockersProceedsToFix(t *testing.T) {
 	u1 := cur.findUnit("u1")
 	if len(u1.Rounds) < 1 || u1.Rounds[0].Verdict != "request_changes" {
 		t.Fatalf("round 1 must be recorded as request_changes: %+v", u1.Rounds)
-	}
-}
-
-func TestWorkflowMergeIntegrationToBase_DirtyReportingAndRcWfExclusion(t *testing.T) {
-	rcRoot, projDir := initTempWorkflowRepo(t)
-	ctx := context.Background()
-	g := newWfGitManager()
-
-	baseBranchOut, err := wfGitCmd(ctx, projDir, "symbolic-ref", "--short", "HEAD")
-	if err != nil {
-		t.Fatal(err)
-	}
-	baseBranch := strings.TrimSpace(baseBranchOut)
-	baseSHA, err := g.headSHA(ctx, projDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	intBr, _, err := g.createIntegrationBranch(ctx, projDir, "merge-dirty", baseSHA)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, wtDir, err := g.createAttemptWorktree(ctx, rcRoot, projDir, "demo-app", "merge-dirty", "u1", 1, 1, baseSHA)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(wtDir, "feature.txt"), []byte("hello\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	candSHA, _, err := g.stageAndCommitWorktree(ctx, wtDir, "add feature", false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	intSHA, conflicts, err := g.reverseMergeAndAdvance(ctx, projDir, wtDir, intBr, candSHA, "u1")
-	if err != nil || len(conflicts) > 0 {
-		t.Fatalf("advance integration branch failed: err=%v conflicts=%v", err, conflicts)
-	}
-
-	// 1. 已追踪文件有未提交改动：报错必须明确带出主工作区路径、具体文件名与集成分支名
-	origReadme, err := os.ReadFile(filepath.Join(projDir, "README.md"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(projDir, "README.md"), []byte("dirty edit\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := g.mergeIntegrationToBase(ctx, projDir, baseBranch, baseSHA, intBr, intSHA); err == nil {
-		t.Fatal("expected mergeIntegrationToBase to reject dirty tracked file")
-	} else {
-		msg := err.Error()
-		if !strings.Contains(msg, projDir) || !strings.Contains(msg, "M README.md") || !strings.Contains(msg, intBr) {
-			t.Fatalf("expected error to include repoDir, dirty file and integration branch, got: %s", msg)
-		}
-	}
-	if err := os.WriteFile(filepath.Join(projDir, "README.md"), origReadme, 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	// 2. 未跟踪中文目录：报错必须以可读 UTF-8 展示而非八进制转义
-	cnDir := filepath.Join(projDir, "参考文档")
-	if err := os.MkdirAll(cnDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(cnDir, "说明.md"), []byte("note\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := g.mergeIntegrationToBase(ctx, projDir, baseBranch, baseSHA, intBr, intSHA); err == nil {
-		t.Fatal("expected mergeIntegrationToBase to reject untracked directory")
-	} else {
-		msg := err.Error()
-		if !strings.Contains(msg, "?? 参考文档/") {
-			t.Fatalf("expected readable UTF-8 untracked dir in error, got: %s", msg)
-		}
-		if strings.Contains(msg, `\345`) {
-			t.Fatalf("expected no octal-escaped UTF-8 path in error, got: %s", msg)
-		}
-	}
-	if err := os.RemoveAll(cnDir); err != nil {
-		t.Fatal(err)
-	}
-
-	// 3. 主工作区残留 .rc-wf/ 内部目录（即便 info/exclude 未排除）：不应误判为脏改动，应正常合入
-	commonDir, err := g.gitCommonDir(ctx, projDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = os.WriteFile(filepath.Join(commonDir, "info", "exclude"), []byte(""), 0o644)
-	if err := os.MkdirAll(filepath.Join(projDir, ".rc-wf"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(projDir, ".rc-wf", "tmp.json"), []byte("{}\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	mergedSHA, err := g.mergeIntegrationToBase(ctx, projDir, baseBranch, baseSHA, intBr, intSHA)
-	if err != nil {
-		t.Fatalf("expected mergeIntegrationToBase to ignore .rc-wf/ and succeed, got: %v", err)
-	}
-	if mergedSHA != intSHA {
-		t.Fatalf("expected fast-forward mergedSHA=%s, got %s", intSHA, mergedSHA)
 	}
 }
 

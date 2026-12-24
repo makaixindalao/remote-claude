@@ -266,7 +266,7 @@ export function WorkflowSettings() {
         <>
           <Section
             title="核心三角色模型配置"
-            desc={`Claude 角色将自动遵循「reclaude」开关（当前：${useReclaude ? '已启用 reclaude' : '原生 claude'}）。程序员禁止选择只读或 plan 权限模式。`}
+            desc={`Claude 角色将自动遵循「reclaude」开关（当前：${useReclaude ? '已启用 reclaude' : '原生 claude'}）。程序员禁止选择只读或 plan 权限模式；主线前进或有冲突时派出的合入子代理也用程序员的配置。`}
           >
             <div className="space-y-3">
               <RoleRow

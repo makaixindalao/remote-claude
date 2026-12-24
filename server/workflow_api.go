@@ -379,7 +379,7 @@ func (s *Server) handleWorkflowMergeMain(w http.ResponseWriter, r *http.Request)
 		writeErr(w, http.StatusBadRequest, "请求格式不对")
 		return
 	}
-	// 主线合入使用独立超时上下文，避免客户端页面关闭或断网在 git 合并中途取消上下文
+	// 独立超时上下文，避免页面关闭或断网打断直接快进；要派子代理时这里立即返回，合入在后台继续
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	task, err := s.workflows.mergeMain(ctx, id, req)

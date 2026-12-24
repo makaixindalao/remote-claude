@@ -102,9 +102,13 @@ func (g *wfGitManager) repoLock(repoDir string) *sync.Mutex {
 }
 
 func wfGitCmd(ctx context.Context, dir string, args ...string) (string, error) {
+	return wfGitCmdEnv(ctx, dir, nil, args...)
+}
+
+func wfGitCmdEnv(ctx context.Context, dir string, env []string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = dir
-	cmd.Env = childEnv("GIT_TERMINAL_PROMPT=0", "LC_ALL=C")
+	cmd.Env = childEnv(append([]string{"GIT_TERMINAL_PROMPT=0", "LC_ALL=C"}, env...)...)
 	configureProcGroupCancel(cmd)
 	out := newLimitedBuffer(4 << 20)
 	errBuf := newLimitedBuffer(512 << 10)
@@ -341,11 +345,6 @@ func (g *wfGitManager) dirtyStatusLines(ctx context.Context, dir, untrackedMode 
 // worktreeDirtyLines 返回工作树内所有已追踪修改、暂存改动及未跟踪文件（仅忽略 .rc-wf/ 内部目录）。
 func (g *wfGitManager) worktreeDirtyLines(ctx context.Context, wtDir string) ([]string, error) {
 	return g.dirtyStatusLines(ctx, wtDir, "all")
-}
-
-// mainWorktreeDirtyLines 检查主工作区未提交改动与未跟踪项（折叠未跟踪目录、正常展示中文路径、忽略 .rc-wf/）。
-func (g *wfGitManager) mainWorktreeDirtyLines(ctx context.Context, repoDir string) ([]string, error) {
-	return g.dirtyStatusLines(ctx, repoDir, "normal")
 }
 
 // verifyTrackedAndHeadUnchanged 验证集成 worktree 的 HEAD、暂存区与已追踪文件未相对 lockedSHA 发生漂移。
@@ -705,60 +704,6 @@ func (g *wfGitManager) reverseMergeAndAdvance(ctx context.Context, repoDir, wtDi
 		return curLocked, nil, nil
 	}
 	return "", nil, fmt.Errorf("推进集成分支 %s 时并发冲突超过重试上限", targetBranch)
-}
-
-// mergeIntegrationToBase 将锁定终验提交 expectedIntegrationSHA 合入 baseBranch。
-// 安全守卫：仅当主工作区干净、正停在 baseBranch、HEAD 匹配 expectedBaseSHA 且集成分支头仍等于 expectedIntegrationSHA 时才合入。
-func (g *wfGitManager) mergeIntegrationToBase(ctx context.Context, repoDir, baseBranch, expectedBaseSHA, integrationBranch, expectedIntegrationSHA string) (mergedSHA string, err error) {
-	mu := g.repoLock(repoDir)
-	mu.Lock()
-	defer mu.Unlock()
-
-	if baseBranch == "" || baseBranch == "HEAD" {
-		return "", fmt.Errorf("主工作区当前处于 detached HEAD，请手动合并分支 %s", integrationBranch)
-	}
-	curBr, err := wfGitCmd(ctx, repoDir, "symbolic-ref", "--short", "-q", "HEAD")
-	if err != nil || strings.TrimSpace(curBr) != baseBranch {
-		return "", fmt.Errorf("主工作区当前不在 %s 分支（当前: %s），已安全保留集成分支 %s，请切回后手动合并", baseBranch, strings.TrimSpace(curBr), integrationBranch)
-	}
-	dirty, err := g.mainWorktreeDirtyLines(ctx, repoDir)
-	if err != nil {
-		return "", err
-	}
-	if len(dirty) > 0 {
-		return "", fmt.Errorf("主工作区（%s）有未提交改动（%s），拒绝自动合并；集成分支 %s 已完整保留", repoDir, formatDirtySummary(dirty, 180), integrationBranch)
-	}
-	curSHA, err := g.headSHA(ctx, repoDir)
-	if err != nil {
-		return "", err
-	}
-	if expectedBaseSHA != "" && curSHA != expectedBaseSHA {
-		return "", fmt.Errorf("主线分支 %s 已前进（预期 %s，当前 %s），请确认最新主线变更后再合并 %s", baseBranch, shortSHA(expectedBaseSHA), shortSHA(curSHA), integrationBranch)
-	}
-	intHead, err := g.refSHA(ctx, repoDir, integrationBranch)
-	if err != nil {
-		return "", fmt.Errorf("集成分支 %s 不存在: %w", integrationBranch, err)
-	}
-	if expectedIntegrationSHA != "" && intHead != expectedIntegrationSHA {
-		return "", fmt.Errorf("集成分支 %s 已变化（终验锁定 %s，当前 %s），拒绝合入未终验提交", integrationBranch, shortSHA(expectedIntegrationSHA), shortSHA(intHead))
-	}
-	mergeTarget := intHead
-	if expectedIntegrationSHA != "" {
-		mergeTarget = expectedIntegrationSHA
-	}
-	// 优先 --ff-only，失败则 --no-ff（无冲突）
-	if _, err := wfGitCmd(ctx, repoDir, "merge", "--ff-only", mergeTarget); err != nil {
-		if _, err2 := wfGitCmd(ctx, repoDir,
-			"-c", "user.name=rcweb-workflow",
-			"-c", "user.email=workflow@remote-claude.local",
-			"merge", "--no-ff", "--no-edit", mergeTarget,
-			"-m", fmt.Sprintf("Merge workflow branch %s (%s) into %s", integrationBranch, shortSHA(mergeTarget), baseBranch),
-		); err2 != nil {
-			_, _ = wfGitCmd(ctx, repoDir, "merge", "--abort")
-			return "", fmt.Errorf("合并到 %s 存在冲突（已自动中止保持主工作区干净），请手动合并分支 %s: %w", baseBranch, integrationBranch, err2)
-		}
-	}
-	return g.headSHA(ctx, repoDir)
 }
 
 // exportFrozenSnapshot 用 git archive 流式解包将精确 candidateSHA 导出为只读快照目录供多方并行审查。

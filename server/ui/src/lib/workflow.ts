@@ -367,6 +367,7 @@ export type WorkflowTask = {
   pendingDeltaNote?: string
   deltaAttachToLastPmReview?: boolean
   cleanupWarning?: string
+  mergeSummary?: string // 合入主线的结果说明（冲突处理、未提交改动的去向）
   planDigest?: string
   roleConfig: WorkflowPresetConfig
   specSummary?: string
@@ -576,7 +577,13 @@ export const WRAP_UP_PLAN_PROMPT =
 export const PM_CONTINUE_PROMPT =
   '你上一轮没有产出需求规格。请基于已经读过的内容继续，不用从头重查，完成需求梳理，并给出需要我确认的问题和规格摘要。'
 
+/** 权限审批卡片归属的频道：单元 > 架构师 / 合入子代理 > PM */
+export function permissionChannel(p: Pick<WorkflowPermissionReq, 'unitId' | 'role'>): string {
+  return p.unitId || (p.role === 'architect' || p.role === 'merger' ? p.role : 'pm')
+}
+
 export function preferredChannelForTask(task: WorkflowTask): string {
+  if (task.status === 'merging') return 'merger'
   if (task.channelActivity?.pm && !task.channelActivity?.architect) return 'pm'
   if (task.channelActivity?.architect) return 'architect'
   if (task.status === 'paused' && task.pauseKind === 'hold' && task.holdSource === 'pm_budget') return 'pm'
@@ -587,7 +594,6 @@ export function preferredChannelForTask(task: WorkflowTask): string {
     task.status === 'integrating' ||
     task.status === 'final_review' ||
     task.status === 'awaiting_merge' ||
-    task.status === 'merging' ||
     (task.pmStep === 'done' && task.status !== 'intake' && task.status !== 'awaiting_confirm')
   ) {
     return 'architect'
@@ -762,6 +768,7 @@ export function channelRoleShortLabel(ch?: string): string {
   if (!ch || ch === 'pm') return 'PM'
   if (ch === 'architect') return '架构师'
   if (ch === 'guardian') return '守护者'
+  if (ch === 'merger') return '合入'
   return ch
 }
 
@@ -917,7 +924,7 @@ export const workflowApi = {
       unitOverrides?: { unitId: string; devOverride?: RoleEndpoint; approveSuggestedTest?: boolean }[]
     },
   ) => api<WorkflowTask>(`/api/workflows/${encodeURIComponent(id)}/approve-plan`, { method: 'POST', body }),
-  control: (id: string, action: 'pause' | 'resume' | 'cancel') =>
+  control: (id: string, action: 'pause' | 'resume' | 'cancel' | 'stop_merge') =>
     api<WorkflowTask>(`/api/workflows/${encodeURIComponent(id)}/control`, { method: 'POST', body: { action } }),
   acceptanceAction: (
     id: string,
@@ -927,7 +934,7 @@ export const workflowApi = {
       note?: string
     },
   ) => api<WorkflowTask>(`/api/workflows/${encodeURIComponent(id)}/acceptance-action`, { method: 'POST', body }),
-  mergeMain: (id: string, body: { expectedVersion: number; expectedBaseSha?: string; cleanup: boolean }) =>
+  mergeMain: (id: string, body: { expectedVersion: number; cleanup: boolean }) =>
     api<WorkflowTask>(`/api/workflows/${encodeURIComponent(id)}/merge-main`, { method: 'POST', body }),
   unitAction: (
     id: string,

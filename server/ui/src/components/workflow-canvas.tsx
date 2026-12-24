@@ -1909,6 +1909,8 @@ function buildDagGraphSpecs({
     const intStatus =
       status === 'completed'
         ? '已合入主线'
+        : status === 'merging'
+          ? '合入子代理处理中'
         : status === 'awaiting_merge'
           ? pmReviewVerdict === 'approve'
             ? `R${pmReviewRound ?? 1} 复审通过 · 待合入`
@@ -1933,7 +1935,7 @@ function buildDagGraphSpecs({
       estimatedSize: SIZE_DAG_ROLE,
       zIndex: 1,
       data: {
-        channel: holdSource === 'pm_budget' || pmStep === 'review' ? 'pm' : 'architect',
+        channel: status === 'merging' ? 'merger' : holdSource === 'pm_budget' || pmStep === 'review' ? 'pm' : 'architect',
         title: pmReviewEnabled ? '集成终验 · PM 需求复审' : '集成测试与主线合入',
         subtitle: integrationBranch || baseBranch,
         agent: pmStep === 'review' || holdSource === 'pm_budget' ? roleConfig.pm.agent : roleConfig.architect.agent,

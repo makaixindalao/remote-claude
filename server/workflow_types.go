@@ -14,6 +14,7 @@ var (
 		"pm":           true,
 		"architect":    true,
 		"guardian":     true,
+		"merger":       true,
 		"_integration": true,
 		"snapshots":    true,
 		"system":       true,
@@ -117,6 +118,7 @@ const (
 	wfRoleDeveloper = "developer"
 	wfRoleReviewer  = "reviewer"
 	wfRoleGuardian  = "guardian"
+	wfRoleMerger    = "merger" // 合入子代理，频道名同为 merger
 )
 
 const (
@@ -726,6 +728,8 @@ type WorkflowTask struct {
 	PendingDeltaNote          string                   `json:"pendingDeltaNote,omitempty"`
 	DeltaAttachToLastPMReview bool                     `json:"deltaAttachToLastPmReview,omitempty"`
 	CleanupWarning            string                   `json:"cleanupWarning,omitempty"`
+	MergeSummary              string                   `json:"mergeSummary,omitempty"` // 合入主线的结果说明（冲突处理、未提交改动的去向）
+	MergeWipRef               string                   `json:"mergeWipRef,omitempty"`  // 合入前主工作区未提交改动的备份引用
 	PlanDigest          string                   `json:"planDigest,omitempty"` // 计划审批幂等校验摘要
 	RoleConfig          WorkflowPresetConfig     `json:"roleConfig"`
 	SpecSummary         string                   `json:"specSummary,omitempty"`
@@ -1249,6 +1253,8 @@ func (t *WorkflowTask) fillSummaryLive(s *WorkflowTaskSummary) {
 	switch t.Status {
 	case wfTaskPlanning, wfTaskDeltaPlanning, wfTaskIntegrating, wfTaskAwaitingPlanApproval, wfTaskAwaitingMerge:
 		activeCh = "architect"
+	case wfTaskMerging:
+		activeCh = wfRoleMerger
 	case wfTaskFinalReview:
 		if t.ChannelActivity["pm"] != "" && t.ChannelActivity["architect"] == "" {
 			activeCh = "pm"

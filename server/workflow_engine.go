@@ -108,6 +108,7 @@ type workflowHub struct {
 	planGen          map[string]uint64                      // taskID -> 单调递增架构规划代次，仅最新代次可提交或标败
 	acceptGen        map[string]uint64                      // taskID -> 单调递增集成/终验/增量规划流水线代次，防止 pause->resume 幽灵提交
 	acceptActive     map[string]*wfUnitHandle               // taskID -> 当前活跃集成/终验/增量规划协程退出句柄
+	mergeActive      map[string]*wfUnitHandle               // taskID -> 正在跑的合入子代理协程，供「停止合入」取消
 	guardianRunning  map[string]bool                        // taskID -> 当前是否有守护者巡检在途
 	guardianCancel   map[string]context.CancelFunc          // taskID -> 取消当前在途守护者
 	guardianPending  map[string]*wfGuardianPending          // taskID -> Hook 事件去抖合并队列
@@ -152,6 +153,7 @@ func newWorkflowHub(s *Server) *workflowHub {
 		planGen:          map[string]uint64{},
 		acceptGen:        map[string]uint64{},
 		acceptActive:     map[string]*wfUnitHandle{},
+		mergeActive:      map[string]*wfUnitHandle{},
 		guardianRunning:  map[string]bool{},
 		guardianCancel:   map[string]context.CancelFunc{},
 		guardianPending:  map[string]*wfGuardianPending{},
@@ -1146,7 +1148,10 @@ func (h *workflowHub) recoverOnStart() {
 			interrupted = true
 		case wfTaskMerging:
 			t.Status = wfTaskAwaitingMerge
-			t.WaitingReason = "rcweb 重启中断了主线合并操作，请重新确认合并"
+			t.WaitingReason = "rcweb 重启中断了主线合入，请重新点合入"
+			if t.MergeWipRef != "" {
+				t.WaitingReason += fmt.Sprintf("；如果主工作区的未提交改动不完整，用 git stash apply %s 取回", t.MergeWipRef)
+			}
 			changed = true
 		case wfTaskIntake:
 			// 首轮还没有任何规格，不能当成待确认；保持 intake，稍后续接原会话做完
@@ -1920,13 +1925,14 @@ func (h *workflowHub) closeSessionIfSame(taskID, channel string, expected Stream
 			}
 			match := (channel == "pm" && r.Role == wfRolePM) ||
 				(channel == "architect" && r.Role == wfRoleArchitect) ||
+				(channel == wfRoleMerger && r.Role == wfRoleMerger) ||
 				(r.UnitID != "" && r.UnitID == channel)
 			if match {
 				r.State = wfRunDone
 				r.FinishedAt = now
 			}
 		}
-		if channel == "pm" || channel == "architect" {
+		if channel == "pm" || channel == "architect" || channel == wfRoleMerger {
 			if subs, ok := t.ChannelSubagents[channel]; ok && quiesceSubagentList(subs, now) {
 				t.ChannelSubagents[channel] = subs
 				subChanged = true
@@ -7198,131 +7204,6 @@ func (h *workflowHub) failIntegration(taskID, pausedFrom string, acceptGen uint6
 	}
 }
 
-type MergeMainReq struct {
-	ExpectedVersion int64  `json:"expectedVersion"`
-	ExpectedBaseSHA string `json:"expectedBaseSha,omitempty"`
-	Cleanup         bool   `json:"cleanup"`
-}
-
-func (h *workflowHub) mergeMain(ctx context.Context, taskID string, req MergeMainReq) (*WorkflowTask, error) {
-	if err := h.beginMergeTask(taskID); err != nil {
-		return nil, err
-	}
-	defer h.endMergeTask(taskID)
-
-	// 1. 在单一状态事务内原子校验阶段、终验结论、全部单元完成度并认领 awaiting_merge -> merging
-	claimed, err := h.store.update(taskID, req.ExpectedVersion, func(t *WorkflowTask) error {
-		if t.ArchivedAt > 0 {
-			return errTaskArchived
-		}
-		if t.Status != wfTaskAwaitingMerge {
-			return fmt.Errorf("当前任务状态 %s 不能合入主线（仅 awaiting_merge 允许合入）", t.Status)
-		}
-		if t.FinalVerdict == "hold" {
-			return errors.New("架构师终验结论为暂缓合入，拒绝合入主线")
-		}
-		if t.PMReviewVerdict == "minor_fix" || t.PMReviewVerdict == "major_replan" {
-			return errors.New("产品经理需求复审尚未通过，拒绝合入主线")
-		}
-		if t.IntegrationBranch == "" || t.IntegrationSHA == "" {
-			return errors.New("当前任务缺少已锁定的集成分支或终验提交")
-		}
-		for _, u := range t.Units {
-			if u.Status != wfUnitDone {
-				return fmt.Errorf("执行单元 %s 尚未完成（%s），拒绝合入主线", u.ID, u.Status)
-			}
-		}
-		t.Status = wfTaskMerging
-		t.LastError = ""
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	h.broadcastTask(claimed)
-
-	revertMerging := func(errMsg string) {
-		liveBase, _ := h.git.refSHA(ctx, claimed.ProjectPath, claimed.BaseBranch)
-		if reverted, rerr := h.store.update(taskID, 0, func(t *WorkflowTask) error {
-			if t.Status == wfTaskMerging {
-				t.Status = wfTaskAwaitingMerge
-			}
-			if liveBase != "" {
-				t.CurrentBaseSHA = liveBase
-			}
-			t.LastError = errMsg
-			return nil
-		}); rerr == nil && reverted != nil {
-			h.broadcastTask(reverted)
-		}
-	}
-
-	expectedBase := strings.TrimSpace(req.ExpectedBaseSHA)
-	if expectedBase == "" {
-		liveBase, _ := h.git.refSHA(ctx, claimed.ProjectPath, claimed.BaseBranch)
-		mainMoved := (claimed.CurrentBaseSHA != "" && claimed.BaseSHA != "" && claimed.CurrentBaseSHA != claimed.BaseSHA) ||
-			(liveBase != "" && claimed.BaseSHA != "" && liveBase != claimed.BaseSHA)
-		if mainMoved {
-			msg := fmt.Sprintf("主线分支 %s 在任务期间已前进（原基线 %s，最新 %s），请求必须明确传入已确认的最新 expectedBaseSha", claimed.BaseBranch, shortSHA(claimed.BaseSHA), shortSHA(liveBase))
-			revertMerging(msg)
-			return nil, errors.New(msg)
-		}
-		expectedBase = claimed.BaseSHA
-	}
-
-	mergedSHA, mergeErr := h.git.mergeIntegrationToBase(ctx, claimed.ProjectPath, claimed.BaseBranch, expectedBase, claimed.IntegrationBranch, claimed.IntegrationSHA)
-	if mergeErr != nil {
-		revertMerging(mergeErr.Error())
-		return nil, mergeErr
-	}
-
-	// 2. 先原子持久化合入成功结果（校验仍持有 merging 认领），再执行可选清理
-	updated, err := h.store.update(taskID, 0, func(t *WorkflowTask) error {
-		if t.Status != wfTaskMerging {
-			return fmt.Errorf("任务状态已变更 (%s)，拒绝写入主线合入完成状态", t.Status)
-		}
-		t.Status = wfTaskCompleted
-		t.PausedFromStatus = ""
-		t.PauseKind = ""
-		t.ManualPaused = false
-		t.ArchitectStep = wfArchDone
-		t.IntegrationSHA = mergedSHA
-		t.CurrentBaseSHA = mergedSHA
-		t.WaitingReason = ""
-		t.LastError = ""
-		t.CleanupWarning = ""
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	h.cancelGuardianForTask(taskID)
-	h.broadcastTask(updated)
-	h.notifyWorkflow(updated, "done", "", "编排任务已合入主线 · "+updated.Title, fmt.Sprintf("已成功合入 %s（%s）", updated.BaseBranch, shortSHA(mergedSHA)), "done:"+mergedSHA)
-
-	// 3. 可选清理工作流命名空间：清理成功后清空已删除的 worktree 路径，清理失败则保留警告而不暴力删目录
-	if req.Cleanup {
-		h.closeSession(taskID, "architect")
-		h.closeSession(taskID, "pm")
-		cleanErr := h.git.cleanupTaskNamespace(ctx, h.s.cfg.Root, claimed.ProjectPath, claimed.Project, claimed.ShortID)
-		if post, perr := h.store.update(taskID, 0, func(t *WorkflowTask) error {
-			if cleanErr != nil {
-				t.CleanupWarning = "主线已成功合入，但部分临时 worktree/分支清理失败（已保留现场，可稍后手动清理）: " + cleanErr.Error()
-			} else {
-				t.IntegrationWorkDir = ""
-				for _, u := range t.Units {
-					u.WorktreePath = ""
-				}
-			}
-			return nil
-		}); perr == nil && post != nil {
-			updated = post
-			h.broadcastTask(post)
-		}
-	}
-	return updated, nil
-}
-
 // ============================================================================
 // 任务控制（暂停 / 恢复 / 取消）与单元人工干预（重试 / 接管 / 逃生舱转入终端）
 // ============================================================================
@@ -7330,6 +7211,9 @@ func (h *workflowHub) mergeMain(ctx context.Context, taskID string, req MergeMai
 func (h *workflowHub) controlTask(taskID, action string) (*WorkflowTask, error) {
 	switch action {
 	case "pause", "resume", "cancel":
+	case "stop_merge":
+		// 合入期间 taskOp 由合入协程持有，停止只取消它，不另外认领
+		return h.stopMerge(taskID)
 	default:
 		return nil, fmt.Errorf("未知控制动作: %s", action)
 	}
@@ -7450,7 +7334,7 @@ func (h *workflowHub) controlTask(taskID, action string) (*WorkflowTask, error) 
 				t.Status = wfTaskAwaitingPlanApproval
 				t.WaitingReason = planWaitingReason(t)
 				return nil
-			case wfTaskAwaitingMerge:
+			case wfTaskAwaitingMerge, wfTaskMerging:
 				t.Status = wfTaskAwaitingMerge
 				return nil
 			case wfTaskPlanning:
@@ -8619,6 +8503,8 @@ func roleDisplayName(role string) string {
 		return "审查员"
 	case wfRoleGuardian:
 		return "守护者"
+	case wfRoleMerger:
+		return "合入子代理"
 	default:
 		return role
 	}
