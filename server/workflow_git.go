@@ -504,15 +504,18 @@ func fileHasConflictMarkers(path string) bool {
 		return false
 	}
 	defer f.Close()
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 64<<10), 2<<20)
-	for sc.Scan() {
-		line := sc.Text()
-		if strings.HasPrefix(line, "<<<<<<<") || strings.HasPrefix(line, ">>>>>>>") {
+	// 只看行首，行再长也不影响
+	r := bufio.NewReaderSize(f, 64<<10)
+	for lineStart := true; ; {
+		chunk, err := r.ReadSlice('\n')
+		if lineStart && (bytes.HasPrefix(chunk, []byte("<<<<<<<")) || bytes.HasPrefix(chunk, []byte(">>>>>>>"))) {
 			return true
 		}
+		if err != nil && err != bufio.ErrBufferFull {
+			return false
+		}
+		lineStart = err == nil
 	}
-	return false
 }
 
 // stageAndCommitWorktree 由引擎统一暂存并提交 worktree 改动（自动排除 .rc-wf/），返回最新 HEAD SHA。
@@ -878,7 +881,7 @@ func (g *wfGitManager) ownPathsAfterSync(ctx context.Context, repoDir, integrati
 
 // cleanupTaskNamespace 仅清理本任务的 .rc-worktrees/<project>/<short> 与 wf/<short>/* 分支，
 // 绝不调用全局 git worktree prune；若某个 worktree remove 失败，严禁暴力 os.RemoveAll 整个目录。
-// keepManual 为真时，以前合入失败留下的 _merge-* 现场若有没提交的内容就保留（用户可能接手过）。
+// keepManual 为真时保留可能被用户接手过的目录：合入失败留下的 _merge-* 现场，以及被切到任务以外分支上的 worktree。
 func (g *wfGitManager) cleanupTaskNamespace(ctx context.Context, rcRoot, repoDir, project, taskShort string, keepManual bool) error {
 	mu := g.repoLock(repoDir)
 	mu.Lock()
@@ -886,6 +889,10 @@ func (g *wfGitManager) cleanupTaskNamespace(ctx context.Context, rcRoot, repoDir
 
 	var errs []string
 	base := g.worktreeBase(rcRoot, project, taskShort)
+	foreign, err := g.foreignWorktrees(ctx, repoDir, taskShort)
+	if err != nil {
+		return err
+	}
 	allRemoved := true
 	entries, err := os.ReadDir(base)
 	if err == nil {
@@ -894,11 +901,9 @@ func (g *wfGitManager) cleanupTaskNamespace(ctx context.Context, rcRoot, repoDir
 				continue
 			}
 			wtPath := filepath.Join(base, de.Name())
-			if keepManual && strings.HasPrefix(de.Name(), wfMergeDirPrefix) {
-				if _, rerr := wfGitCmd(ctx, repoDir, "worktree", "remove", wtPath); rerr != nil {
-					allRemoved = false
-					errs = append(errs, "之前合入失败的现场里还有没提交的内容，没有删除 "+wtPath)
-				}
+			if keepManual && (strings.HasPrefix(de.Name(), wfMergeDirPrefix) || foreign[evalCleanPath(wtPath)]) {
+				allRemoved = false
+				errs = append(errs, "可能有你手工处理过的内容，没有删除 "+wtPath)
 				continue
 			}
 			if _, rerr := wfGitCmd(ctx, repoDir, "worktree", "remove", "--force", wtPath); rerr != nil {

@@ -59,7 +59,25 @@ func readDiskState(full string) (diskState, error) {
 	return diskState(kind + hex.EncodeToString(h.Sum(nil))), nil
 }
 
-// sameButEOL 两个普通文件是否只差换行符（git 的换行归一，不算内容改动）。
+// stateIn dir 下 path 的状态。上级目录被换成软链时按不存在算：那边的文件不属于这个工作区（git 也这样认定）。
+func stateIn(dir, path string) (diskState, error) {
+	if linkedParent(dir, path) != "" {
+		return "", nil
+	}
+	return readDiskState(filepath.Join(dir, path))
+}
+
+// linkedParent path 的上级目录里是软链的那一级；没有则返回空串。
+func linkedParent(dir, path string) string {
+	for d := filepath.Dir(path); d != "."; d = filepath.Dir(d) {
+		if fi, err := os.Lstat(filepath.Join(dir, d)); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+			return d
+		}
+	}
+	return ""
+}
+
+// sameButEOL 两个普通文件是否只差换行符。
 func sameButEOL(a, b string) bool {
 	x, err1 := os.ReadFile(a)
 	y, err2 := os.ReadFile(b)
@@ -67,7 +85,7 @@ func sameButEOL(a, b string) bool {
 	return err1 == nil && err2 == nil && bytes.Equal(bytes.ReplaceAll(x, crlf, lf), bytes.ReplaceAll(y, crlf, lf))
 }
 
-// exchangePaths 交换 a、b。文件系统不支持原子交换时退回三步改名。
+// exchangePaths 交换 a、b。文件系统不支持原子交换时分步改名，b 的位置上又冒出新文件就返回 os.ErrExist，不覆盖。
 func exchangePaths(a, b string) error {
 	err := exchangeAtomic(a, b)
 	if err == nil || os.IsNotExist(err) {
@@ -77,8 +95,10 @@ func exchangePaths(a, b string) error {
 	if err := os.Rename(b, tmp); err != nil {
 		return err
 	}
-	if err := os.Rename(a, b); err != nil {
-		_ = os.Rename(tmp, b)
+	if err := placeNew(a, b); err != nil {
+		if perr := placeNew(tmp, b); perr != nil && !os.IsExist(perr) {
+			return fmt.Errorf("%s 没能放回原处，内容在 %s: %w", b, tmp, perr)
+		}
 		return err
 	}
 	return os.Rename(tmp, a)
@@ -160,7 +180,7 @@ func swapPath(dst, src, old string, want, next diskState) error {
 		return err
 	}
 	if err := exchangePaths(old, dst); err != nil {
-		if os.IsNotExist(err) {
+		if os.IsNotExist(err) || os.IsExist(err) {
 			return errWfRaced
 		}
 		return err
@@ -217,6 +237,9 @@ func (s *wfSwapSet) apply() error {
 	}
 	for i, phase := range phases {
 		for _, w := range phase {
+			if linkedParent(s.dir, w.path) != "" {
+				return errors.Join(fmt.Errorf("更新 %s: %w", w.path, errWfRaced), s.undo())
+			}
 			if err := swapPath(filepath.Join(s.dir, w.path), s.at("new", w.path), s.at("old", w.id), w.want, w.next); err != nil {
 				s.keep = s.keep || !errors.Is(err, errWfRaced)
 				return errors.Join(fmt.Errorf("更新 %s: %w", w.path, err), s.undo())
@@ -253,7 +276,7 @@ func (s *wfSwapSet) undo() error {
 func (s *wfSwapSet) pruneEmptyDirs(swaps []wfSwap) {
 	for _, w := range swaps {
 		for d := filepath.Dir(w.path); d != "."; d = filepath.Dir(d) {
-			if os.Remove(filepath.Join(s.dir, d)) != nil {
+			if syscall.Rmdir(filepath.Join(s.dir, d)) != nil { // 只删空目录，软链和文件都不动
 				break
 			}
 		}

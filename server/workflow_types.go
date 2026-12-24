@@ -730,6 +730,7 @@ type WorkflowTask struct {
 	CleanupWarning            string                   `json:"cleanupWarning,omitempty"`
 	MergeSummary              string                   `json:"mergeSummary,omitempty"` // 合入主线的结果说明（冲突处理、未提交改动的去向）
 	MergeWipRef               string                   `json:"mergeWipRef,omitempty"`  // 合入前主工作区未提交改动的备份引用
+	MergeReady                *WorkflowMergeReady      `json:"mergeReady,omitempty"`   // 已合好、等着落地的结果
 	PlanDigest          string                   `json:"planDigest,omitempty"` // 计划审批幂等校验摘要
 	RoleConfig          WorkflowPresetConfig     `json:"roleConfig"`
 	SpecSummary         string                   `json:"specSummary,omitempty"`
@@ -756,6 +757,14 @@ type WorkflowTask struct {
 	CreatedAt  int64 `json:"createdAt"`
 	UpdatedAt  int64 `json:"updatedAt"`
 	ArchivedAt int64 `json:"archivedAt,omitempty"`
+}
+
+// WorkflowMergeReady 子代理已经合好并通过校验、但还没写进主线的结果。落地失败或服务重启后直接接着用，不重做。
+type WorkflowMergeReady struct {
+	Integration string   `json:"integration"` // 合的是哪个集成提交
+	BuiltOn     string   `json:"builtOn"`     // 合在哪个主线提交上
+	SHA         string   `json:"sha"`
+	Facts       []string `json:"facts,omitempty"`
 }
 
 // WorkflowGuardianState 任务级流程守护者运行态与审计记录
