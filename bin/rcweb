@@ -575,7 +575,7 @@ EOF
 # 主机上：程序 /usr/local/bin/rcweb-hub，状态 /var/lib/rcweb（用户 rcweb），配置 /etc/rcweb-hub.env，服务 rcweb-hub.service。
 # 给节点升级的各系统版本放在 /var/lib/rcweb/release/（server/node_upgrade.go）
 
-RELEASE_TARGETS="linux/amd64 linux/arm64 darwin/arm64 darwin/amd64"
+RELEASE_TARGETS="linux/amd64 linux/arm64 darwin/arm64 darwin/amd64 windows/amd64"
 RELEASE_DIR="$SERVER_DIR/dist/release"
 
 hub_ssh() {

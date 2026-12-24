@@ -57,7 +57,7 @@ func inRoot(root, p string) (string, bool) {
 
 // strictlyUnder：p 在 root 下面，root 自己不算。/ 不在谁下面（往上找到头就停）
 func strictlyUnder(root, p string) bool {
-	return p != root && p != "/" && strings.HasPrefix(p, strings.TrimSuffix(root, "/")+"/")
+	return filepath.Dir(p) != p && hasDirPrefix(root, p)
 }
 
 // worktreeOrigin：worktree 的 .git 文件指向 <主仓库>/.git/worktrees/<名字>（新版 git 可以写相对路径）。
@@ -71,7 +71,7 @@ func worktreeOrigin(dir, gitFile string) string {
 	if !ok {
 		return ""
 	}
-	gd = strings.TrimSpace(gd)
+	gd = nativePath(strings.TrimSpace(gd))
 	if !filepath.IsAbs(gd) {
 		gd = filepath.Join(dir, gd)
 	}
@@ -106,6 +106,7 @@ func cloneOrigin(gitDir string) string {
 			continue
 		}
 		u := strings.TrimPrefix(strings.Trim(strings.TrimSpace(v), `"`), "file://")
+		u = nativePath(u)
 		if !filepath.IsAbs(u) {
 			return ""
 		}
@@ -201,7 +202,7 @@ func (s *Server) claudeDirs() []claudeDir {
 		// 往前多看几份，找一份 cwd 编码后正好是这个目录名的
 		for _, fi := range files[:min(len(files), 8)] {
 			cwd := s.meta(filepath.Join(dir, fi.Name()), fi).cwd
-			if !strings.HasPrefix(cwd, s.cfg.Root+"/") || mangle(cwd) != name {
+			if !hasDirPrefix(s.cfg.Root, cwd) || !strings.EqualFold(mangle(cwd), name) && onWindows || mangle(cwd) != name && !onWindows {
 				continue
 			}
 			d := claudeDir{name: name, cwd: cwd}

@@ -604,7 +604,7 @@ func (s *Server) handleDiffFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := r.URL.Query()
-	rel := filepath.Clean(q.Get("path"))
+	rel := filepath.ToSlash(filepath.Clean(q.Get("path"))) // 给 git 当 pathspec：反斜杠在里面是转义
 	if rel == "." || filepath.IsAbs(rel) || rel == ".." || strings.HasPrefix(rel, "../") {
 		writeErr(w, http.StatusBadRequest, "path 要是仓库里的相对路径")
 		return
@@ -631,7 +631,7 @@ func (s *Server) handleDiffFile(w http.ResponseWriter, r *http.Request) {
 	}
 
 	paths := []string{rel}
-	if old := filepath.Clean(q.Get("oldPath")); q.Get("oldPath") != "" && !filepath.IsAbs(old) && !strings.HasPrefix(old, "..") {
+	if old := filepath.ToSlash(filepath.Clean(q.Get("oldPath"))); q.Get("oldPath") != "" && !filepath.IsAbs(old) && !strings.HasPrefix(old, "..") {
 		paths = []string{old, rel} // 改名要两个路径都在 pathspec 里才认得出来
 	}
 	baseParam, headParam := strings.TrimSpace(q.Get("base")), strings.TrimSpace(q.Get("head"))

@@ -16,7 +16,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 	"unicode"
 )
@@ -158,13 +157,13 @@ func terminateStreamProc(cmd *exec.Cmd, exited <-chan struct{}) {
 	if pid <= 0 {
 		return
 	}
-	_ = syscall.Kill(-pid, syscall.SIGTERM)
+	_ = termGroup(pid)
 	select {
 	case <-exited:
 		return
 	case <-time.After(600 * time.Millisecond):
 	}
-	_ = syscall.Kill(-pid, syscall.SIGKILL)
+	_ = killGroup(pid)
 	select {
 	case <-exited:
 	case <-time.After(2 * time.Second):
@@ -224,7 +223,7 @@ func startClaudeStreamSession(ctx context.Context, bin string, opts StreamStartO
 	cmd := exec.Command(bin, args...)
 	cmd.Dir = opts.WorkDir
 	cmd.Env = cleanChildEnv()
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	setProcGroup(cmd)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err
@@ -264,7 +263,7 @@ func startClaudeStreamSession(ctx context.Context, bin string, opts StreamStartO
 			}
 		}
 		if sc.Err() != nil && cmd.Process != nil {
-			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			_ = killGroup(cmd.Process.Pid)
 		}
 	finish:
 		_, _ = io.Copy(io.Discard, stdout)
@@ -833,7 +832,7 @@ func (c *claudeStreamSession) emitSubagents() {
 
 func (c *claudeStreamSession) Interrupt() error {
 	if c.cmd != nil && c.cmd.Process != nil {
-		_ = syscall.Kill(-c.cmd.Process.Pid, syscall.SIGINT)
+		_ = interruptGroup(c.cmd.Process.Pid)
 	}
 	return nil
 }
@@ -2014,7 +2013,7 @@ func spawnAgyProc(bin string, opts StreamStartOpts, resumeID string, extraAllow 
 	cmd := exec.Command(bin, args...)
 	cmd.Dir = opts.WorkDir
 	cmd.Env = cleanChildEnv()
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	setProcGroup(cmd)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err
@@ -2050,7 +2049,7 @@ func spawnAgyProc(bin string, opts StreamStartOpts, resumeID string, extraAllow 
 			}
 		}
 		if sc.Err() != nil && cmd.Process != nil {
-			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			_ = killGroup(cmd.Process.Pid)
 		}
 	finish:
 		_, _ = io.Copy(io.Discard, stdout)
@@ -2708,7 +2707,7 @@ func (a *agyStreamSession) Interrupt() error {
 	proc := a.proc
 	a.mu.Unlock()
 	if proc != nil && proc.cmd != nil && proc.cmd.Process != nil {
-		_ = syscall.Kill(-proc.cmd.Process.Pid, syscall.SIGINT)
+		_ = interruptGroup(proc.cmd.Process.Pid)
 	}
 	return nil
 }
@@ -2769,7 +2768,7 @@ func startCodexAppServerSession(ctx context.Context, bin string, opts StreamStar
 	cmd := exec.Command(bin, "app-server", "--listen", "stdio://")
 	cmd.Dir = opts.WorkDir
 	cmd.Env = cleanChildEnv()
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	setProcGroup(cmd)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err
@@ -2927,7 +2926,7 @@ func (c *codexAppServerSession) readLoop(stdout io.Reader) {
 		}
 	}
 	if sc.Err() != nil && c.cmd != nil && c.cmd.Process != nil {
-		_ = syscall.Kill(-c.cmd.Process.Pid, syscall.SIGKILL)
+		_ = killGroup(c.cmd.Process.Pid)
 	}
 finish:
 	_, _ = io.Copy(io.Discard, stdout)

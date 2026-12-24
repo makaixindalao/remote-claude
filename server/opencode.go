@@ -524,7 +524,7 @@ func opencodeLoadV2Index(db *sql.DB, dbPath string, tables map[string]bool, all 
 		}
 		cwd := strings.TrimSpace(cmp.Or(dir.String, pathCol.String))
 		if cwd != "" {
-			cwd = filepath.Clean(cwd)
+			cwd = nativePath(filepath.Clean(cwd))
 		}
 		model, variant := opencodeParseModelSpec(modelRaw.String)
 		cleanTitle := oneLine(strings.TrimSpace(title.String), 80)
@@ -681,7 +681,7 @@ func opencodeLoadV1SQLiteIndex(db *sql.DB, dbPath string, tables map[string]bool
 		}
 		cwd := strings.TrimSpace(dir.String)
 		if cwd != "" {
-			cwd = filepath.Clean(cwd)
+			cwd = nativePath(filepath.Clean(cwd))
 		}
 		all[id] = opencodeSession{
 			id:             id,
@@ -806,7 +806,7 @@ func opencodeLoadV1JSONIndex(storageDir string, all map[string]opencodeSession) 
 			}
 			cwd := strings.TrimSpace(cmp.Or(doc.Directory, doc.Path))
 			if cwd != "" {
-				cwd = filepath.Clean(cwd)
+				cwd = nativePath(filepath.Clean(cwd))
 			}
 			fi, _ := fe.Info()
 			mtime := cmp.Or(doc.Time.Updated, doc.Time.Created)

@@ -109,7 +109,11 @@ func (s *Server) tmuxSessions() []TmuxSession {
 	format := strings.Join([]string{"#{session_name}", "#{session_attached}", "#{session_windows}",
 		"#{session_created}", "#{session_activity}", "#{pane_current_command}", "#{window_activity}",
 		"#{pane_pid}", "#{pane_dead}", "#{window_panes}", "#{pane_title}", "#{session_path}"}, sep)
-	out, err := s.tmux("list-sessions", "-F", format).Output()
+	var out []byte
+	var err error
+	if hasTmux {
+		out, err = s.tmux("list-sessions", "-F", format).Output()
+	}
 	if err != nil {
 		// 没有 tmux server 在跑 = 确实一个 tmux 会话都没有（Orca 里的照样列）；别的错（tmux 出毛病了）不能拿空列表去清状态
 		var ee *exec.ExitError
@@ -207,7 +211,7 @@ func (s *Server) tmuxHas(name string) bool {
 	if _, ok := s.orca.term(name); ok {
 		return true
 	}
-	return s.tmux("has-session", "-t", "="+name).Run() == nil
+	return hasTmux && s.tmux("has-session", "-t", "="+name).Run() == nil
 }
 
 // agentCommand 是 tmux 会话 name 里跑的那条命令。claude 和 scc 拼的是同一条：摘掉 TMUX（否则 claude 降到 256 色），
@@ -291,7 +295,9 @@ func (s *Server) claudeTail(name, resume, newID string, extra map[string]any) []
 	}
 	maps.Copy(settings, extra)
 	if js := settingsJSON(settings); js != "" {
-		parts = append(parts, "--settings", shq(js))
+		if arg := settingsArg(name, js); arg != "" {
+			parts = append(parts, "--settings", shq(arg))
+		}
 	}
 	return parts
 }
@@ -301,6 +307,9 @@ func (s *Server) claudeTail(name, resume, newID string, extra map[string]any) []
 // claude 一起杀了。所以套一层 systemd-run --scope，让它有自己的 cgroup。
 // then 是紧跟着在同一次 tmux 调用里执行的命令（用 ; 隔开），赶在窗格里的程序退出之前生效
 func (s *Server) tmuxCreate(name, dir, command string, cols, rows int, then ...string) error {
+	if !hasTmux {
+		return errors.New("这台机器没有 tmux")
+	}
 	args := []string{"new-session", "-d", "-s", name, "-c", dir,
 		"-x", strconv.Itoa(cols), "-y", strconv.Itoa(rows)}
 	if command != "" {
@@ -601,7 +610,7 @@ func underDir(root, p string) bool {
 		}
 	}
 	rel, err := filepath.Rel(root, p)
-	return err == nil && rel != ".." && !strings.HasPrefix(rel, "../")
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
 func isDir(p string) bool {

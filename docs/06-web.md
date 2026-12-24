@@ -69,6 +69,10 @@ rcweb deploy                         # 构建前端 + Linux 二进制 → 上传
   只开首页的回到上次看的那台。
 - **加一台机器**：页面「设置 → 机器 → 添加机器」，起个名字，拿到一条 `curl … | sh -s -- --name … --key …`，到那台机器的终端里跑。
   macOS 装成登录后自启的 launchd 服务，Linux 装成 systemd 服务（root 装系统服务）；要有 `curl`、`tmux`，装了 claude / codex 才能开对话。
+- **Windows 机器**：同一个地方拿到另一条 PowerShell 命令（`install.ps1`），用平时登录的账号跑，不用管理员。装成登录后自启的计划任务
+  `rcweb-node`：一个没有窗口的看护进程（`rcweb-supervisor.exe`，见 `server/supervise_windows.go`）拉着节点，升级、崩了都由它重新拉起。
+  程序和日志在 `%LOCALAPPDATA%\rcweb-node\`，配置在 `~\.config\rcweb-node\env`。Windows 没有 tmux，对话都开在 Orca 里，所以要装着并开着 Orca；
+  普通网页终端、编排任务、开机续对话在 Windows 上没有。和别的系统不一样的代码在 `sys_windows.go`、`proc_windows.go`、`orca_launch.go`、`paths.go`。
   配置在一个环境文件里（macOS `~/.config/rcweb-node/env`，Linux root `/etc/rcweb-node.env`），再跑一遍命令只改主机地址、名字、钥匙，别的留着。
   卸掉：同一条命令换成 `--uninstall`。
 - **顺序**：侧栏里一台机器一组、机器下拉菜单，都照「设置 → 机器」列表的顺序摆；每台的 ⋯ 里有上移、下移。新加的排在最后。

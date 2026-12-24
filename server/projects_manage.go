@@ -40,6 +40,9 @@ func internalDir(name string) bool {
 // cleanProjectName 校验页面上填的项目名（相对 Root，可以用 / 分层，不收绝对路径）
 func cleanProjectName(raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
+	if onWindows {
+		trimmed = strings.ReplaceAll(trimmed, `\`, "/")
+	}
 	if strings.HasPrefix(trimmed, "/") {
 		return "", errors.New("项目名不能以 / 开头，请填相对项目根目录的路径: " + trimmed)
 	}

@@ -242,7 +242,7 @@ func (o *orcaHub) localWorktrees() (map[string]string, error) {
 	m := map[string]string{}
 	for _, w := range res.Worktrees {
 		if w.ID != "" && filepath.IsAbs(w.Path) && (w.HostID == "" || w.HostID == "local") {
-			m[w.ID] = filepath.Clean(w.Path)
+			m[w.ID] = nativePath(filepath.Clean(w.Path))
 		}
 	}
 	o.wts, o.wtsAt = m, time.Now()
@@ -262,11 +262,12 @@ func claudeProcOf(dir string, pid int) (claudeProcFile, bool) {
 	if dir == "" {
 		return c, false
 	}
-	data, err := os.ReadFile(filepath.Join(dir, "sessions", strconv.Itoa(pid)+".json"))
+	file := filepath.Join(dir, "sessions", strconv.Itoa(pid)+".json")
+	data, err := os.ReadFile(file)
 	if err != nil || json.Unmarshal(data, &c) != nil || c.Pid != pid || !sessionIDRe.MatchString(c.SessionID) {
 		return c, false
 	}
-	if c.ProcStart != "" && procStart(pid) != c.ProcStart {
+	if c.ProcStart != "" && !procStartMatches(pid, c.ProcStart, file) {
 		return c, false // 进程号被别的进程重用了
 	}
 	return c, true

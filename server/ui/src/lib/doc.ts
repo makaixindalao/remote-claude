@@ -1,3 +1,4 @@
+import { slashed } from './path'
 import createDOMPurify from 'dompurify'
 import { Marked } from 'marked'
 import { hostPath } from '@/lib/host'
@@ -68,7 +69,7 @@ function parser() {
   })
 }
 
-const dirOf = (path: string) => path.slice(0, path.lastIndexOf('/')) || '/'
+const dirOf = (path: string) => slashed(path).slice(0, slashed(path).lastIndexOf('/')) || '/'
 
 // 把相对地址按文档所在的目录算成绝对路径。「/docs/x.md」这种是相对仓库根的写法（GitHub 的习惯），
 // 不是磁盘上的绝对路径：去掉开头的斜杠原样交给服务端，它会按对话的工作目录、项目目录去找
@@ -79,7 +80,7 @@ function resolve(ref: string, base: string) {
     if (part === '..') out.pop()
     else if (part && part !== '.') out.push(part)
   }
-  return '/' + out.join('/')
+  return (/^[A-Za-z]:$/.test(out[0] ?? '') ? '' : '/') + out.join('/') // C:/… 前面没有斜杠
 }
 
 const decode = (s: string) => {

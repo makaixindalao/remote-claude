@@ -17,7 +17,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 )
 
@@ -1432,7 +1431,7 @@ func (s *Server) fetchOmpModels() {
 		cmd.Dir = s.cfg.Root
 	}
 	cmd.Env = s.agentChildEnv(agentOmp)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	setProcGroup(cmd)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return
@@ -1496,7 +1495,7 @@ func (s *Server) fetchOmpModels() {
 
 	// 先杀进程组并关 stdin，等待 stdout 读协程彻底退出后再 cmd.Wait()，杜绝 StdoutPipe/Wait 竞态
 	if cmd.Process != nil {
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		_ = killGroup(cmd.Process.Pid)
 	}
 	_ = stdin.Close()
 	if !readerDone {

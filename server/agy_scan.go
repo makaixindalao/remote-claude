@@ -45,9 +45,10 @@ func (s *Server) agyConvOf(pid int) string {
 	if ok && time.Since(e.at) < agyHeldTTL {
 		return e.id
 	}
-	presence := filepath.Join(s.cfg.AgyDir, "presence") + "/"
-	conv := s.agyConvDir() + "/"
-	files := procFiles(pid, func(p string) bool {
+	sep := string(filepath.Separator)
+	presence := filepath.Join(s.cfg.AgyDir, "presence") + sep
+	conv := s.agyConvDir() + sep
+	files := procFiles(pid, []string{filepath.Clean(presence), filepath.Clean(conv)}, func(p string) bool {
 		return (strings.HasPrefix(p, presence) && strings.HasSuffix(p, ".lock")) || (strings.HasPrefix(p, conv) && strings.HasSuffix(p, ".db"))
 	})
 	e = agyHeldEntry{at: time.Now()}

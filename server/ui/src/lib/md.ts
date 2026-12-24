@@ -21,7 +21,10 @@ const barePathRe = new RegExp(
   'gi',
 )
 
-export const isFilePath = (s: string) => pathRe.test(s)
+// Windows 的绝对路径：C:\a\b.go、C:/a/b.go:42
+const winPathRe = new RegExp(`^[A-Za-z]:[\\\\/](?:[^\\\\/:*?"<>|\\n]+[\\\\/])*[^\\\\/:*?"<>|\\n]+\\.(?:${EXT})(?::\\d+(?:-\\d+)?)?$`, 'i')
+
+export const isFilePath = (s: string) => pathRe.test(s) || winPathRe.test(s)
 
 export const fileLink = (path: string, inner: string) => `<a class="file-link" data-path="${esc(path)}" role="button" tabindex="0">${inner}</a>`
 
@@ -45,8 +48,8 @@ function parseFileHref(raw: string): string | null {
     const p = safeDecode(base.replace(/^file:\/\/(?:localhost)?/i, ''))
     return p ? `${p}${suffix}` : null
   }
-  if (/^[a-z][a-z0-9+.-]*:/i.test(base) || base.startsWith('//') || !base) return null
   const decoded = safeDecode(base)
+  if ((/^[a-z][a-z0-9+.-]*:/i.test(base) && !winPathRe.test(decoded)) || base.startsWith('//') || !base) return null
   if (!isFilePath(decoded)) return null
   return suffix && !/:\d+(?:-\d+)?$/.test(decoded) ? `${decoded}${suffix}` : decoded
 }

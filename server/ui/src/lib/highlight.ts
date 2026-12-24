@@ -1,3 +1,4 @@
+import { baseName } from './path'
 import type { HLJSApi } from 'highlight.js'
 
 // 代码高亮和 mermaid 都按需加载：消息里真有代码块 / 流程图、或者打开了文件查看才下载
@@ -67,7 +68,7 @@ const BY_EXT: Record<string, string> = {
 }
 
 export function langFromPath(path: string) {
-  const name = path.split('/').pop()?.toLowerCase() ?? ''
+  const name = baseName(path).toLowerCase()
   if (name === 'makefile') return 'makefile'
   if (name === 'dockerfile') return 'bash'
   return BY_EXT[name.split('.').pop() ?? '']

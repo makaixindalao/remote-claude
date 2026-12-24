@@ -1089,7 +1089,7 @@ func (s *Server) agyListLocked() {
 		if sum.parent != "" || sum.steps == 0 || sum.cwd == "" {
 			continue
 		}
-		if sum.cwd != s.cfg.Root && !strings.HasPrefix(sum.cwd, s.cfg.Root+"/") {
+		if !underPath(s.cfg.Root, sum.cwd) {
 			continue
 		}
 		path := s.agyDBPath(id)
@@ -1117,8 +1117,10 @@ func agyWorkspace(uris string) string {
 		return ""
 	}
 	for _, u := range list {
-		if p, err := url.Parse(u); err == nil && p.Scheme == "file" && filepath.IsAbs(p.Path) {
-			return filepath.Clean(p.Path)
+		if p, err := url.Parse(u); err == nil && p.Scheme == "file" {
+			if dir := nativePath(p.Path); filepath.IsAbs(dir) { // Windows 上是 file:///c:/x
+				return filepath.Clean(dir)
+			}
 		}
 	}
 	return ""

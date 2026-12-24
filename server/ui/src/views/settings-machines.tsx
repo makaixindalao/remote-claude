@@ -22,7 +22,7 @@ import { cn } from '@/lib/utils'
 // FirstMachine 是只当网页主机、一台机器都还没有时的整页引导，用的是同一个添加面板
 
 const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$/
-const osLabel: Record<string, string> = { darwin: 'macOS', linux: 'Linux' }
+const osLabel: Record<string, string> = { darwin: 'macOS', linux: 'Linux', windows: 'Windows' }
 const platform = (n: Pick<NodeInfo, 'os' | 'arch'>) => [n.os && (osLabel[n.os] ?? n.os), n.arch].filter(Boolean).join(' · ')
 // 版本号是「构建时间（UTC）-提交号」（bin/rcweb 的 BUILD_ID，比如 20261114070312-8207f13）：按本地时间显示成 11-14 15:03 · 8207f13
 const shortBuild = (b?: string) => {
@@ -419,9 +419,15 @@ function AddMachine({
       ) : (
         <div className="space-y-3.5">
           <CommandBlock text={key.command} />
+          {key.commandPS && (
+            <div className="space-y-1.5">
+              <p className="text-xs text-muted-foreground">Windows 在 PowerShell 里跑这条（用平时登录的账号，不用管理员）：</p>
+              <CommandBlock text={key.commandPS} />
+            </div>
+          )}
           <ul className="space-y-1 text-xs text-muted-foreground">
-            <li>在那台机器的终端里粘贴、回车。要有 curl 和 tmux；装了 claude / codex 才能开对话。</li>
-            <li>macOS 装成登录后自启的服务，Linux 用 systemd。以后主机换了新版本，它自己跟着升级。</li>
+            <li>在那台机器的终端里粘贴、回车。macOS / Linux 要有 curl 和 tmux，Windows 要开着 Orca（对话开在它里面）；装了 claude / codex 才能开对话。</li>
+            <li>macOS、Windows 装成登录后自启的服务，Linux 用 systemd。以后主机换了新版本，它自己跟着升级。</li>
             <li>命令里带着这台的钥匙，只显示这一次；弄丢了就在列表里「重新生成安装命令」。</li>
             {location.protocol === 'http:' && <li>现在页面走的是明文 http，命令和下载在网上是明着传的；换成 https 以后更稳妥。</li>}
           </ul>

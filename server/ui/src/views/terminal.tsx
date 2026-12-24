@@ -1,3 +1,4 @@
+import { inDir } from '@/lib/path'
 import { useEffect, useRef, useState } from 'react'
 import { toast } from 'sonner'
 import { EllipsisVerticalIcon, MessageSquareIcon, PaperclipIcon, PencilIcon, RotateCcwIcon, XIcon } from 'lucide-react'
@@ -34,7 +35,7 @@ export function TermView({ session, project, mode, resume, newId }: { session: s
   const here = usePane() // 分着栏（lib/panes.ts）时这一页只是其中一栏
   const t = tmux.find((x) => x.name === session)
   // 认出了会话的 codex / grok：能跳到它的会话记录（归哪个项目按目录算，嵌套的归里面那个）
-  const owner = t?.sessionId && !isChat(t) ? projects.filter((p) => t.path === p.path || t.path.startsWith(p.path + '/')).sort((a, b) => b.path.length - a.path.length)[0] : undefined
+  const owner = t?.sessionId && !isChat(t) ? projects.filter((p) => inDir(p.path, t.path)).sort((a, b) => b.path.length - a.path.length)[0] : undefined
   const upload = useUploadToTerminal(pane)
   const dragging = useFileDrop(upload)
   usePastedFiles(upload, here.active)

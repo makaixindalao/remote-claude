@@ -1,3 +1,4 @@
+import { inDir } from '@/lib/path'
 import { useCallback, useRef } from 'react'
 import { Maximize2Icon, Minimize2Icon, SquareSplitHorizontalIcon, SquareSplitVerticalIcon, XIcon } from 'lucide-react'
 import { toast } from 'sonner'
@@ -52,7 +53,7 @@ export const paneKeyLabel = MAC
 function projectOf(id: string, hash: string, tmux: TmuxSession[], projects: Project[]) {
   // 在跑的会话只知道它的目录：归哪个项目按目录算，嵌套的归里面那个
   const byPath = (path?: string) =>
-    path ? projects.filter((p) => path === p.path || path.startsWith(p.path + '/')).sort((a, b) => b.path.length - a.path.length)[0]?.name : undefined
+    path ? projects.filter((p) => inDir(p.path, path)).sort((a, b) => b.path.length - a.path.length)[0]?.name : undefined
   const r = parseHash(hash)
   switch (r.name) {
     case 'new':

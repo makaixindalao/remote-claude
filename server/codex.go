@@ -193,7 +193,7 @@ func readCodexMeta(f *codexFile) {
 		if l.Payload.ID != "" {
 			f.id = strings.ToLower(l.Payload.ID)
 		}
-		f.cwd, f.originator = l.Payload.Cwd, l.Payload.Originator
+		f.cwd, f.originator = nativePath(l.Payload.Cwd), l.Payload.Originator
 		f.subName, f.subRole = strings.TrimSpace(l.Payload.AgentNickname), strings.TrimSpace(l.Payload.AgentRole)
 		if t, err := time.Parse(time.RFC3339Nano, l.Payload.Timestamp); err == nil {
 			f.created = t.UnixMilli()

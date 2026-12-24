@@ -1,3 +1,4 @@
+import { slashed } from '@/lib/path'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { CodeXmlIcon, CopyIcon, ExternalLinkIcon, EyeIcon, FileTextIcon, RotateCcwIcon, XIcon } from 'lucide-react'
 import { toast } from 'sonner'
@@ -101,7 +102,7 @@ export function FileViewer({ path, line, cwd, project }: { path: string; line?: 
     if (data && line && !rendered && scrollRef.current) scrollRef.current.scrollTop = Math.max(0, (line - 6) * LINE_H)
   }, [data, line, rendered])
 
-  const crumbs = (data?.rel ?? path).split('/').filter(Boolean)
+  const crumbs = slashed(data?.rel ?? path).split('/').filter(Boolean)
   const name = crumbs.pop() ?? path
   return (
     <div className="flex min-h-0 flex-1 flex-col">

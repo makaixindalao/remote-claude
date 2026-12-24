@@ -181,8 +181,8 @@ func machineBootID() string {
 	return strings.TrimSpace(id)
 }
 
-// procFiles：进程开着的文件里路径满足 match 的（agy 拿着哪个会话的锁，见 agy_scan.go）。问 lsof，几十毫秒
-func procFiles(pid int, match func(string) bool) []string {
+// procFiles：进程开着的文件里路径满足 match 的（agy 拿着哪个会话的锁，见 agy_scan.go）。roots（在哪几个目录底下找）只有 Windows 用。问 lsof，几十毫秒
+func procFiles(pid int, _ []string, match func(string) bool) []string {
 	out, err := exec.Command("/usr/sbin/lsof", "-a", "-Fn", "-d", "0-65535", "-p", strconv.Itoa(pid)).Output()
 	if err != nil && len(out) == 0 {
 		return nil

@@ -12,6 +12,17 @@ import (
 //go:embed node_install.sh
 var nodeInstallScript string
 
+// Windows 的那份：GET /install.ps1
+//
+//go:embed node_install.ps1
+var nodeInstallPS string
+
+func (s *Server) handleInstallPS(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	_, _ = w.Write([]byte(strings.ReplaceAll(nodeInstallPS, "__HUB__", hubURL(r))))
+}
+
 func (s *Server) handleInstallScript(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/x-shellscript; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")

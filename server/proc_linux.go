@@ -1,4 +1,4 @@
-//go:build !darwin
+//go:build !darwin && !windows
 
 package main
 
@@ -157,8 +157,8 @@ func machineBootID() string {
 	return strings.TrimSpace(string(data))
 }
 
-// procFiles：进程开着的文件里路径满足 match 的（agy 拿着哪个会话的锁，见 agy_scan.go）
-func procFiles(pid int, match func(string) bool) []string {
+// procFiles：进程开着的文件里路径满足 match 的（agy 拿着哪个会话的锁，见 agy_scan.go）。roots（在哪几个目录底下找）只有 Windows 用
+func procFiles(pid int, _ []string, match func(string) bool) []string {
 	dir := "/proc/" + strconv.Itoa(pid) + "/fd"
 	entries, err := os.ReadDir(dir)
 	if err != nil {

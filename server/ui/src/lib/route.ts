@@ -1,3 +1,4 @@
+import { baseName } from './path'
 import { useSyncExternalStore } from 'react'
 import { hasChat, termPrefix, type Agent } from '@/lib/agents'
 import { HOST, hostHash } from '@/lib/host'
@@ -105,7 +106,7 @@ export function sessionNameToken(id: string): string {
 
 // 和 scc 同一套会话名：cc-<目录名>，去掉前导点，. 和 : 换成 -（tmux 不收）。codex / grok 是 cx- / gk-
 export function termName(path: string, sessionId?: string, agent: Agent = 'claude') {
-  const base = (path.split('/').filter(Boolean).pop() ?? '').replace(/^\.+/, '').replace(/[.:]/g, '-')
+  const base = baseName(path).replace(/^\.+/, '').replace(/[.:]/g, '-')
   const prefix = termPrefix[agent]
   const name = base ? `${prefix}-${base}` : prefix
   return sessionId ? `${name}-${sessionNameToken(sessionId)}` : name
@@ -113,7 +114,7 @@ export function termName(path: string, sessionId?: string, agent: Agent = 'claud
 
 // 会话记录页右侧终端面板用的 shell 会话名：sh-<目录名>
 export function shellName(cwd: string) {
-  const base = (cwd.split('/').filter(Boolean).pop() ?? '').replace(/^\.+/, '').replace(/[.:]/g, '-')
+  const base = baseName(cwd).replace(/^\.+/, '').replace(/[.:]/g, '-')
   return base ? `sh-${base}` : 'sh'
 }
 

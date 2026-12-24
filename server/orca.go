@@ -7,14 +7,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
-	"net"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 	"unicode/utf8"
 )
@@ -96,10 +94,13 @@ func orcaDataDir() string {
 		return d
 	}
 	home, _ := os.UserHomeDir()
-	if runtime.GOOS == "darwin" {
-		return filepath.Join(home, "Library", "Application Support", "orca")
-	}
-	return filepath.Join(home, ".config", "orca")
+	return defaultOrcaDir(home)
+}
+
+// orcaConn：和 Orca 的一条连接（unix socket，或者 Windows 的命名管道）
+type orcaConn interface {
+	io.ReadWriteCloser
+	SetDeadline(time.Time) error
 }
 
 func newOrcaHub(dir string) *orcaHub {
@@ -129,26 +130,29 @@ func (o *orcaHub) call(method string, params, result any, timeout time.Duration)
 	var meta struct {
 		Transports []struct{ Kind, Endpoint string } `json:"transports"`
 		AuthToken  string                            `json:"authToken"`
+		Pid        int                               `json:"pid"`
 	}
 	if json.Unmarshal(data, &meta) != nil || meta.AuthToken == "" {
 		return errOrcaDown
 	}
 	ep := ""
 	for _, t := range meta.Transports {
-		if t.Kind == "unix" {
+		if t.Kind == orcaTransport {
 			ep = t.Endpoint
 		}
 	}
-	// token 只往自己的目录里的 socket 送：别人能写的目录里可能是冒充的
-	if ep == "" || !filepath.IsAbs(ep) || !privateDir(filepath.Dir(ep)) {
+	if ep == "" {
 		return errOrcaDown
 	}
-	conn, err := net.DialTimeout("unix", ep, 2*time.Second)
+	conn, err := dialOrca(ep, meta.Pid, 2*time.Second) // 对面是不是真的 Orca 在里面核对，token 不往别处送
 	if err != nil {
 		return errOrcaDown
 	}
 	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(timeout))
+	if conn.SetDeadline(time.Now().Add(timeout)) != nil {
+		t := time.AfterFunc(timeout, func() { _ = conn.Close() })
+		defer t.Stop()
+	}
 	req, err := json.Marshal(map[string]any{"id": newID(), "authToken": meta.AuthToken, "method": method, "params": params})
 	if err != nil {
 		return err
@@ -188,16 +192,6 @@ func (o *orcaHub) call(method string, params, result any, timeout time.Duration)
 		}
 		return json.Unmarshal(resp.Result, result)
 	}
-}
-
-// privateDir：目录是自己的，别人写不进去
-func privateDir(dir string) bool {
-	fi, err := os.Stat(dir)
-	if err != nil || !fi.IsDir() || fi.Mode().Perm()&0o022 != 0 {
-		return false
-	}
-	st, ok := fi.Sys().(*syscall.Stat_t)
-	return !ok || int(st.Uid) == os.Getuid()
 }
 
 // up：Orca 开着（最近问得到）。新建对话时看它决定开在哪儿
@@ -374,7 +368,7 @@ func (o *orcaHub) fetch(pids map[string]int) (map[string]*orcaTerm, map[string]i
 		if !ours {
 			name = orcaName(r.PtyID)
 		}
-		path := r.WorktreePath
+		path := nativePath(r.WorktreePath)
 		if apid > 0 {
 			if cwd, err := procCwd(apid); err == nil && cwd != "" {
 				path = cwd
@@ -583,6 +577,9 @@ func (o *orcaHub) close(t *orcaTerm) error {
 	if err := o.call("terminal.close", map[string]any{"terminal": t.Handle}, nil, 10*time.Second); err != nil {
 		return err
 	}
+	if onWindows && t.ours {
+		_ = os.Remove(orcaSettingsPath(t.Name))
+	}
 	o.mu.Lock()
 	o.setTermLocked(t.Name, nil)
 	delete(o.fresh, t.Name)
@@ -620,8 +617,12 @@ func (o *orcaHub) create(s *Server, name, dir, command string) error {
 	if err := os.MkdirAll(scripts, 0o700); err != nil {
 		return err
 	}
-	script := filepath.Join(scripts, name+".sh")
-	body := "#!/bin/sh\nrm -f -- \"$0\"\ncd " + shq(dir) + " || exit 1\n" + command + "\n"
+	launch := newOrcaLaunch()
+	body, err := launch.script(dir, command)
+	if err != nil {
+		return err
+	}
+	script := filepath.Join(scripts, name+launch.ext)
 	if err := os.WriteFile(script, []byte(body), 0o700); err != nil {
 		return err
 	}
@@ -633,10 +634,12 @@ func (o *orcaHub) create(s *Server, name, dir, command string) error {
 			ProcessID   int    `json:"processId"`
 		} `json:"terminal"`
 	}
-	err = o.call("terminal.create", map[string]any{
-		"worktree": ws, "command": "exec sh " + shq(script), "startupCommandDelivery": "shell-ready",
-		"presentation": "background",
-	}, &res, 30*time.Second)
+	params := map[string]any{"worktree": ws, "command": launch.command(script), "startupCommandDelivery": "shell-ready",
+		"presentation": "background"}
+	if launch.shell != "" {
+		params["shell"] = launch.shell
+	}
+	err = o.call("terminal.create", params, &res, 30*time.Second)
 	if err != nil || res.Terminal.Handle == "" || res.Terminal.PtyID == "" {
 		_ = os.Remove(script)
 		return cmp.Or(err, errors.New("Orca 没给终端句柄"))
@@ -715,8 +718,8 @@ func (o *orcaHub) findWorkspace(dir string) (sel, path string, err error) {
 		if w.ID == "" || w.IsArchived || (w.HostID != "" && w.HostID != "local") {
 			continue
 		}
-		p := filepath.Clean(w.Path)
-		if (p == dir || underDir(p, dir)) && len(p) > len(path) {
+		p := nativePath(filepath.Clean(w.Path))
+		if (samePath(p, dir) || underDir(p, dir)) && len(p) > len(path) {
 			sel, path = "id:"+w.ID, p
 		}
 	}
@@ -725,7 +728,7 @@ func (o *orcaHub) findWorkspace(dir string) (sel, path string, err error) {
 
 // orcaGitTop：dir 在 git 里时，它所在的工作树根目录，和要加进 Orca 的仓库（worktree 的话是主仓库）。不在 git 里都是空的
 func orcaGitTop(s *Server, dir string) (top, repo string) {
-	for d := dir; d != "/" && d != "."; d = filepath.Dir(d) {
+	for d := dir; filepath.Dir(d) != d; d = filepath.Dir(d) {
 		fi, err := os.Stat(filepath.Join(d, ".git"))
 		if err != nil {
 			continue
@@ -980,8 +983,10 @@ func isShellWrapper(pid int) bool {
 	if len(args) == 0 {
 		return false
 	}
-	name := strings.TrimPrefix(filepath.Base(args[0]), "-")
+	name := strings.TrimPrefix(cliName(filepath.Base(args[0])), "-")
 	switch name {
+	case "powershell", "pwsh", "cmd":
+		return onWindows
 	case "login", "sh", "bash", "zsh", "fish", "dash", "ash", "ksh", "tcsh", "csh", "env":
 		return true
 	}
@@ -991,14 +996,14 @@ func isShellWrapper(pid int) bool {
 // orcaScriptName：rcweb 在 Orca 里开的终端跑的是 exec sh <stateDir>/orca/<name>.sh，
 // 顺着进程命令行找回原来的会话名（比如 orca-names.json 之前被误清掉的情况）
 func orcaScriptName(pid int) string {
-	dir := filepath.Join(stateDir(), "orca") + string(filepath.Separator)
+	dir, ext := filepath.Join(stateDir(), "orca")+string(filepath.Separator), newOrcaLaunch().ext
 	queue := []int{pid}
 	for depth := 0; depth < 3 && len(queue) > 0; depth++ {
 		var next []int
 		for _, p := range queue {
 			for _, arg := range procArgs(p) {
 				if rest, ok := strings.CutPrefix(arg, dir); ok {
-					if name, ok := strings.CutSuffix(rest, ".sh"); ok && validTmuxName(name) {
+					if name, ok := strings.CutSuffix(rest, ext); ok && validTmuxName(name) {
 						return name
 					}
 				}
@@ -1016,7 +1021,7 @@ func orcaScriptShellPid(name string) int {
 	if name == "" {
 		return 0
 	}
-	target := filepath.Join(stateDir(), "orca", name+".sh")
+	target := filepath.Join(stateDir(), "orca", name+newOrcaLaunch().ext)
 	for _, pid := range procAllPids() {
 		for _, arg := range procArgs(pid) {
 			if arg == target {
@@ -1056,7 +1061,16 @@ func (s *Server) createSession(name, dir, command string, cols, rows int) error 
 		if err == nil {
 			return nil
 		}
+		if !hasTmux {
+			return fmt.Errorf("在 Orca 里没开成: %w", err)
+		}
 		log.Printf("在 Orca 里开 %s 失败，改开在 tmux 里: %v", name, err)
+	}
+	if !hasTmux && command == "" {
+		return errors.New("这台是 Windows，没有 tmux，开不了普通终端：到 Orca 里开")
+	}
+	if !hasTmux {
+		return errors.New("这台是 Windows，对话都开在 Orca 里，Orca 现在没开着：先把它打开")
 	}
 	return s.tmuxCreate(name, dir, command, cols, rows)
 }

@@ -1,3 +1,4 @@
+import { baseName, isAbs, relTo, slashed } from '@/lib/path'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { ArrowRightIcon, ChevronDownIcon, ChevronRightIcon, CodeXmlIcon, GitCompareArrowsIcon, RotateCcwIcon, XIcon } from 'lucide-react'
 import { Button } from '@/components/ui/button'
@@ -113,7 +114,7 @@ function Worktree({ summary, query, focus, target, onTurn }: { summary: DiffSumm
     <>
       {target.focus && !focus && (
         <p className="border-b px-3.5 py-2.5 text-xs text-muted-foreground">
-          「{target.focus.split('/').pop()}」在工作区里没有未提交的改动（可能已经提交了），
+          「{baseName(target.focus)}」在工作区里没有未提交的改动（可能已经提交了），
           <button type="button" className="underline underline-offset-2 hover:text-foreground" onClick={onTurn}>
             看这一轮的
           </button>
@@ -262,10 +263,10 @@ function FileBody({ data, path }: { data?: Loaded; path: string }) {
 
 // 工具给的路径（一般是绝对路径）对到仓库里的相对路径；符号链接让前缀对不上时按结尾匹配
 function matchPath(summary: DiffSummary, focus: string, cwd?: string) {
-  const abs = focus.startsWith('/') || !cwd ? focus : `${cwd}/${focus}`
+  const abs = slashed(isAbs(focus) || !cwd ? focus : `${slashed(cwd)}/${focus}`)
   const root = summary.root
-  if (root && abs.startsWith(root + '/')) {
-    const rel = abs.slice(root.length + 1)
+  const rel = root ? relTo(root, abs) : undefined
+  if (rel) {
     if (summary.files.some((f) => f.path === rel)) return rel
   }
   let best: string | undefined

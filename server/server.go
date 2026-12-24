@@ -129,6 +129,7 @@ func (s *Server) routes() http.Handler {
 		mux.HandleFunc("POST /api/machines/order", a.require(s.handleMachineOrder))
 		mux.HandleFunc("GET /node/download/{file}", s.nodes.handleDownload)
 		mux.HandleFunc("GET /install.sh", s.handleInstallScript)
+		mux.HandleFunc("GET /install.ps1", s.handleInstallPS)
 	}
 	mux.HandleFunc("GET /api/projects", a.require(s.handleProjects))
 	mux.HandleFunc("POST /api/projects", a.require(s.handleProjectCreate))

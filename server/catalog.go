@@ -8,7 +8,6 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 )
 
@@ -68,7 +67,7 @@ func (s *Server) fetchCatalog(cwd string) (json.RawMessage, error) {
 		"--input-format", "stream-json", "--output-format", "stream-json", "--permission-prompt-tool", "stdio")
 	cmd.Dir = cwd
 	cmd.Env = childEnv()
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	setProcGroup(cmd)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err
@@ -81,7 +80,7 @@ func (s *Server) fetchCatalog(cwd string) (json.RawMessage, error) {
 		return nil, err
 	}
 	defer func() {
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		_ = killGroup(cmd.Process.Pid)
 		_ = cmd.Wait()
 	}()
 

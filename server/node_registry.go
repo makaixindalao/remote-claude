@@ -163,6 +163,11 @@ func installCommand(r *http.Request, e nodeEntry) string {
 	return "curl -fsSL " + hubURL(r) + "/install.sh | sh -s -- --name " + e.Name + " --key " + e.Key
 }
 
+// installCommandPS：Windows 上在 PowerShell 里跑的那条
+func installCommandPS(r *http.Request, e nodeEntry) string {
+	return "& ([scriptblock]::Create((irm " + hubURL(r) + "/install.ps1))) -Name " + e.Name + " -Key " + e.Key
+}
+
 // GET /api/nodes：登记了的和连着的机器、主机上放着的新版本
 func (s *Server) handleNodes(w http.ResponseWriter, r *http.Request) {
 	h := s.nodes
@@ -244,7 +249,7 @@ func (s *Server) handleNodeAdd(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "存不下: "+err.Error())
 		return
 	}
-	writeJSON(w, map[string]string{"name": e.Name, "key": e.Key, "command": installCommand(r, e)})
+	writeJSON(w, map[string]string{"name": e.Name, "key": e.Key, "command": installCommand(r, e), "commandPS": installCommandPS(r, e)})
 }
 
 // POST /api/nodes/{name}/key：换一把钥匙（旧的作废，用旧钥匙连着的那台马上断开），回新的安装命令
@@ -260,7 +265,7 @@ func (s *Server) handleNodeRekey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.nodes.kick(name)
-	writeJSON(w, map[string]string{"name": e.Name, "key": e.Key, "command": installCommand(r, e)})
+	writeJSON(w, map[string]string{"name": e.Name, "key": e.Key, "command": installCommand(r, e), "commandPS": installCommandPS(r, e)})
 }
 
 // DELETE /api/nodes/{name}：删掉登记，连着的断开。那台机器上的东西不动
