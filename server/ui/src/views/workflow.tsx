@@ -1925,6 +1925,7 @@ function GateActionBar({
   // 测试命令授权严格绑定 task.id + planDigest，方案变更/重规划后立即自动失效，防止旧方案授权静默继承到新方案
   const [approvedPlanKey, setApprovedPlanKey] = useState('')
   const [cleanupMerge, setCleanupMerge] = useState(true)
+  const [stopping, setStopping] = useState(false) // 不和 busy 共用：直接快进时合入请求还没返回，也要能点停止
   const [acceptanceNote, setAcceptanceNote] = useState('')
   const [busy, setBusy] = useState(false)
 
@@ -2379,7 +2380,7 @@ function GateActionBar({
 
   if (task.status === 'merging') {
     const stopMerge = async () => {
-      setBusy(true)
+      setStopping(true)
       try {
         const updated = await workflowApi.control(task.id, 'stop_merge')
         onTaskChange(updated)
@@ -2388,7 +2389,7 @@ function GateActionBar({
       } catch (e) {
         handleActionError(e, true)
       } finally {
-        setBusy(false)
+        setStopping(false)
       }
     }
     return (
@@ -2397,7 +2398,7 @@ function GateActionBar({
           <Loader2Icon className="size-3.5 shrink-0 animate-spin text-(--rc-running)" />
           <span>正在独立 worktree 里合入 {task.baseBranch}</span>
         </span>
-        <Button size="sm" variant="outline" disabled={busy} onClick={() => void stopMerge()}>
+        <Button size="sm" variant="outline" disabled={stopping} onClick={() => void stopMerge()}>
           停止合入
         </Button>
       </div>
