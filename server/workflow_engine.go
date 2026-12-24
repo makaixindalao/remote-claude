@@ -915,7 +915,7 @@ func (h *workflowHub) deleteTask(ctx context.Context, taskID string, cleanup boo
 	}
 	var cleanupWarn string
 	if cleanup && task.ProjectPath != "" {
-		if err := h.git.cleanupTaskNamespace(ctx, h.s.cfg.Root, task.ProjectPath, task.Project, task.ShortID); err != nil {
+		if err := h.git.cleanupTaskNamespace(ctx, h.s.cfg.Root, task.ProjectPath, task.Project, task.ShortID, false); err != nil {
 			cleanupWarn = err.Error()
 		}
 	}
@@ -1149,6 +1149,7 @@ func (h *workflowHub) recoverOnStart() {
 		case wfTaskMerging:
 			t.Status = wfTaskAwaitingMerge
 			t.LastError = "rcweb 重启中断了合入，请重新点合入"
+			h.git.clearStaleLocks(context.Background(), t.ProjectPath, t.BaseBranch)
 			changed = true
 		case wfTaskIntake:
 			// 首轮还没有任何规格，不能当成待确认；保持 intake，稍后续接原会话做完

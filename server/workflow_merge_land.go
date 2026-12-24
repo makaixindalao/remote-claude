@@ -10,26 +10,28 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
 // 落地：把合入结果推进到主线分支，并同步检出了主线的那个工作区。
 //
-// 用户可能正在这个工作区里编辑、切分支、提交，所以按 git 自己更新工作区的办法来做：
-//  1. 占住工作区的 index.lock，期间别的 git 操作（切分支、提交、暂存）进不来；
-//  2. 用引用事务锁住主线分支和 HEAD，并核对旧值；
-//  3. 与未提交改动不重叠的文件，由 read-tree 在临时索引上检出；
-//  4. 重叠的文件不还原成主线版本，而是把事先准备好的「合入后的代码 + 用户改动」逐个换进去，
-//     换之前核对磁盘上还是快照时的内容，对不上就留用户的版本；
-//  5. 最后才替换索引、提交引用事务。
-// 任何一步中断，用户的内容都在磁盘上。已写进工作区的合入内容在重试时会被当成未提交改动，
-// 与合入结果三方合并后自然一致，不需要另外的恢复流程。
+// 用户可能正在这个工作区里编辑、切分支、提交，所以：
+//  1. 占住工作区的 index.lock，期间切分支、提交、暂存都进不来；
+//  2. 合入改到的每个文件都与主线版本比对原始字节和暂存区条目。不一样的就是未提交改动，
+//     要先由调用方套到合入结果上（wfWipCarry）再来；
+//  3. 用引用事务锁住主线分支和 HEAD，核对旧值；
+//  4. 新内容先在工作区旁边备好，再整批换入（workflow_merge_swap.go），有一个对不上就全部撤回；
+//  5. 最后替换索引、提交引用事务；提交失败也撤回。
+// 进程被杀时没机会撤回：工作区里的文件要么是原来的，要么是合入后的。重试时已经和合入结果一致的文件直接跳过。
 
 const (
 	wfLandTimeout    = 5 * time.Minute // 落地不响应停止和重启，但不能无限占着仓库锁
 	wfIndexLockOwner = "rcweb "
+	wfGitlinkMode    = "160000"
 )
 
 var wfIndexLockWait = 10 * time.Second // 等用户正在跑的 git 命令结束
@@ -51,6 +53,7 @@ type wfWip struct {
 type wfWipCarry struct {
 	Wip                 *wfWip
 	Merged, Work, Index string
+	facts               []string // 用上之后写进合入说明
 }
 
 // wfWipOverlapError 未提交改动与合入改到了同一批文件，要先套到合入结果上再落地。
@@ -58,6 +61,28 @@ type wfWipOverlapError struct{ Wip *wfWip }
 
 func (e *wfWipOverlapError) Error() string {
 	return "主工作区的未提交改动与合入内容重叠: " + strings.Join(e.Wip.Paths, ", ")
+}
+
+// wfLanded 落地结果。CarryUsed 表示用上了 carry；Note 是要告诉用户的话。
+type wfLanded struct {
+	CarryUsed bool
+	Note      string
+}
+
+// wfGitIO 跑一条 git 命令，可以喂标准输入，输出不截断。落地要处理的路径可能很多，不能放在参数里。
+func wfGitIO(ctx context.Context, dir string, env []string, stdin []byte, args ...string) (string, error) {
+	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.Dir = dir
+	cmd.Env = childEnv(append([]string{"GIT_TERMINAL_PROMPT=0", "LC_ALL=C"}, env...)...)
+	configureProcGroupCancel(cmd)
+	cmd.Stdin = bytes.NewReader(stdin)
+	var out bytes.Buffer
+	errBuf := newLimitedBuffer(512 << 10)
+	cmd.Stdout, cmd.Stderr = &out, errBuf
+	if err := cmd.Run(); err != nil {
+		return "", fmt.Errorf("git %s: %s", args[0], firstNonEmpty(strings.TrimSpace(errBuf.String()), err.Error()))
+	}
+	return out.String(), nil
 }
 
 func (g *wfGitManager) gitPath(ctx context.Context, dir, name string) (string, error) {
@@ -72,21 +97,22 @@ func (g *wfGitManager) gitPath(ctx context.Context, dir, name string) (string, e
 	return p, nil
 }
 
-// baseCheckout 找出检出了 baseBranch 的工作区；没有则返回空串。
-func (g *wfGitManager) baseCheckout(ctx context.Context, repoDir, baseBranch string) (string, error) {
-	out, err := wfGitCmd(ctx, repoDir, "worktree", "list", "--porcelain")
+// checkouts 检出了 branch 的全部工作区。
+func (g *wfGitManager) checkouts(ctx context.Context, repoDir, branch string) ([]string, error) {
+	out, err := wfGitIO(ctx, repoDir, nil, nil, "worktree", "list", "--porcelain")
 	if err != nil {
-		return "", err
+		return nil, err
 	}
+	var res []string
 	cur := ""
 	for _, line := range strings.Split(out, "\n") {
 		if p, ok := strings.CutPrefix(line, "worktree "); ok {
 			cur = p
-		} else if line == "branch refs/heads/"+baseBranch && isDir(cur) {
-			return cur, nil
+		} else if line == "branch refs/heads/"+branch && isDir(cur) {
+			res = append(res, cur)
 		}
 	}
-	return "", nil
+	return res, nil
 }
 
 // baseBusy 主线正被某个工作区 rebase（此时显示为 detached），或检出它的工作区 dir 有没做完的操作时返回说明。
@@ -96,10 +122,17 @@ func (g *wfGitManager) baseBusy(ctx context.Context, repoDir, dir, baseBranch st
 	if err != nil {
 		return "", err
 	}
-	for _, pat := range []string{"rebase-merge", "rebase-apply", "worktrees/*/rebase-merge", "worktrees/*/rebase-apply"} {
-		heads, _ := filepath.Glob(filepath.Join(common, filepath.FromSlash(pat), "head-name"))
-		for _, f := range heads {
-			if b, _ := os.ReadFile(f); strings.TrimSpace(string(b)) == "refs/heads/"+baseBranch {
+	gitDirs := []string{common}
+	linked, err := os.ReadDir(filepath.Join(common, "worktrees"))
+	if err != nil && !os.IsNotExist(err) {
+		return "", err
+	}
+	for _, de := range linked {
+		gitDirs = append(gitDirs, filepath.Join(common, "worktrees", de.Name()))
+	}
+	for _, d := range gitDirs {
+		for _, op := range []string{"rebase-merge", "rebase-apply"} {
+			if b, _ := os.ReadFile(filepath.Join(d, op, "head-name")); strings.TrimSpace(string(b)) == "refs/heads/"+baseBranch {
 				return "正在 rebase " + baseBranch, nil
 			}
 		}
@@ -134,22 +167,15 @@ func (g *wfGitManager) lockIndex(ctx context.Context, dir string) (index string,
 	lock := index + ".lock"
 	deadline := time.Now().Add(wfIndexLockWait)
 	for {
-		f, oerr := os.OpenFile(lock, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
-		if oerr == nil {
-			g.holdLock(lock, true)
-			_, _ = fmt.Fprintf(f, "%s%d\n", wfIndexLockOwner, os.Getpid())
-			_ = f.Close()
-			return index, func() {
-				_ = os.Remove(lock)
-				g.holdLock(lock, false)
-			}, nil
+		if err := g.dropStaleLock(lock); err != nil {
+			return "", nil, err
 		}
-		if !os.IsExist(oerr) {
-			return "", nil, oerr
+		err := g.takeLock(lock)
+		if err == nil {
+			return index, func() { g.releaseLock(lock) }, nil
 		}
-		if g.staleLock(lock) {
-			_ = os.Remove(lock)
-			continue
+		if !os.IsExist(err) {
+			return "", nil, err
 		}
 		if time.Now().After(deadline) || ctx.Err() != nil {
 			return "", nil, fmt.Errorf("工作区 %s 有别的 git 操作一直没结束（%s 存在），请等它完成再合入", dir, lock)
@@ -158,57 +184,70 @@ func (g *wfGitManager) lockIndex(ctx context.Context, dir string) (index string,
 	}
 }
 
-func (g *wfGitManager) holdLock(lock string, on bool) {
+func (g *wfGitManager) takeLock(lock string) error {
 	g.mergeMu.Lock()
 	defer g.mergeMu.Unlock()
-	if on {
-		g.heldLocks[lock] = true
-	} else {
-		delete(g.heldLocks, lock)
-	}
-}
-
-// staleLock 锁是 rcweb 建的，但建它的进程已经不在了（或进程号就是自己却没在占用）。
-func (g *wfGitManager) staleLock(lock string) bool {
-	b, _ := os.ReadFile(lock)
-	rest, ok := bytes.CutPrefix(b, []byte(wfIndexLockOwner))
-	pid, err := strconv.Atoi(strings.TrimSpace(string(rest)))
-	if !ok || err != nil {
-		return false
-	}
-	if pid != os.Getpid() {
-		return !ownAlive(pid)
-	}
-	g.mergeMu.Lock()
-	defer g.mergeMu.Unlock()
-	return !g.heldLocks[lock]
-}
-
-// wfRefTx 一次准备好但还没提交的引用更新；期间分支被锁住，别处改不了。
-type wfRefTx struct {
-	cmd *exec.Cmd
-	in  io.WriteCloser
-	out *bufio.Reader
-}
-
-func (tx *wfRefTx) say(line, want string) error {
-	if _, err := io.WriteString(tx.in, line+"\n"); err != nil {
-		return err
-	}
-	got, err := tx.out.ReadString('\n')
+	f, err := os.OpenFile(lock, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
 	if err != nil {
 		return err
 	}
-	if strings.TrimSpace(got) != want {
-		return fmt.Errorf("git update-ref: %s", strings.TrimSpace(got))
+	_, _ = fmt.Fprintf(f, "%s%d\n", wfIndexLockOwner, os.Getpid())
+	g.heldLocks[lock] = true
+	return f.Close()
+}
+
+func (g *wfGitManager) releaseLock(lock string) {
+	g.mergeMu.Lock()
+	defer g.mergeMu.Unlock()
+	_ = os.Remove(lock)
+	delete(g.heldLocks, lock)
+}
+
+// dropStaleLock 锁是 rcweb 建的、但建它的进程已经不在（或进程号就是自己却没在占用）时删掉。
+func (g *wfGitManager) dropStaleLock(lock string) error {
+	g.mergeMu.Lock()
+	defer g.mergeMu.Unlock()
+	b, _ := os.ReadFile(lock)
+	rest, ok := bytes.CutPrefix(b, []byte(wfIndexLockOwner))
+	pid, err := strconv.Atoi(strings.TrimSpace(string(rest)))
+	if !ok || err != nil || g.heldLocks[lock] || (pid != os.Getpid() && ownAlive(pid)) {
+		return nil
+	}
+	if err := os.Remove(lock); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("清理上次中断留下的 %s 失败: %w", lock, err)
 	}
 	return nil
 }
 
-func (tx *wfRefTx) commit() error {
-	err := tx.say("commit", "commit: ok")
+// clearStaleLocks 清掉上次落地被杀时留在主工作区和主线检出处的索引锁。
+func (g *wfGitManager) clearStaleLocks(ctx context.Context, repoDir, baseBranch string) {
+	dirs, _ := g.checkouts(ctx, repoDir, baseBranch)
+	for _, d := range append(dirs, repoDir) {
+		if index, err := g.gitPath(ctx, d, "index"); err == nil {
+			_ = g.dropStaleLock(index + ".lock")
+		}
+	}
+}
+
+// wfRefTx 一次准备好但还没提交的引用更新；期间分支和 HEAD 被锁住，别处改不了。
+type wfRefTx struct {
+	cmd    *exec.Cmd
+	in     io.WriteCloser
+	out    *bufio.Reader
+	stderr *limitedBuffer
+}
+
+func (tx *wfRefTx) say(line, want string) error {
+	_, err := io.WriteString(tx.in, line+"\n")
+	var got string
+	if err == nil {
+		got, err = tx.out.ReadString('\n')
+	}
+	if err == nil && strings.TrimSpace(got) == want {
+		return nil
+	}
 	tx.close()
-	return err
+	return fmt.Errorf("git update-ref: %s", firstNonEmpty(strings.TrimSpace(tx.stderr.String()), strings.TrimSpace(got), fmt.Sprint(err)))
 }
 
 // close 没提交就关闭等于放弃，git 会自己解锁。
@@ -221,7 +260,9 @@ func (g *wfGitManager) prepareRef(ctx context.Context, dir, ref, to, from, msg s
 	cmd := exec.CommandContext(ctx, "git", "update-ref", "-m", msg, "--stdin")
 	cmd.Dir = dir
 	cmd.Env = childEnv("GIT_TERMINAL_PROMPT=0", "LC_ALL=C")
-	configureProcGroupCancel(cmd)
+	// 超时用 SIGTERM：git 收到会删掉自己的锁文件，SIGKILL 不会
+	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+	cmd.WaitDelay = 5 * time.Second
 	in, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err
@@ -230,26 +271,24 @@ func (g *wfGitManager) prepareRef(ctx context.Context, dir, ref, to, from, msg s
 	if err != nil {
 		return nil, err
 	}
+	tx := &wfRefTx{cmd: cmd, in: in, out: bufio.NewReader(out), stderr: newLimitedBuffer(64 << 10)}
+	cmd.Stderr = tx.stderr
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
-	tx := &wfRefTx{cmd: cmd, in: in, out: bufio.NewReader(out)}
 	if err := tx.say("start", "start: ok"); err != nil {
-		tx.close()
 		return nil, err
 	}
-	if err := tx.say(fmt.Sprintf("update %s %s %s\nprepare", ref, to, from), "prepare: ok"); err != nil {
-		tx.close()
-		return nil, errWfBaseMoved
-	}
-	return tx, nil
+	return tx, tx.say(fmt.Sprintf("update %s %s %s\nprepare", ref, to, from), "prepare: ok")
 }
 
 // wfTreeEntry 一个文件在树或索引里的条目；零值表示不存在。
 type wfTreeEntry struct{ mode, sha string }
 
-func (g *wfGitManager) parseEntries(out string, shaField int) map[string]wfTreeEntry {
-	res := map[string]wfTreeEntry{}
+type wfEntries map[string]wfTreeEntry
+
+func parseEntries(out string, shaField int) wfEntries {
+	res := wfEntries{}
 	for _, line := range splitNul(out) {
 		meta, path, ok := strings.Cut(line, "\t")
 		f := strings.Fields(meta)
@@ -260,47 +299,45 @@ func (g *wfGitManager) parseEntries(out string, shaField int) map[string]wfTreeE
 	return res
 }
 
-func (g *wfGitManager) treeEntries(ctx context.Context, dir, tree string, paths []string) (map[string]wfTreeEntry, error) {
-	if len(paths) == 0 {
-		return nil, nil
+// treeEntries 树里 paths 的条目（不存在的不在结果里）。
+func (g *wfGitManager) treeEntries(ctx context.Context, dir, tree string, paths []string) (wfEntries, error) {
+	out, err := wfGitIO(ctx, dir, nil, nil, "ls-tree", "-r", "-z", "--full-tree", tree)
+	if err != nil {
+		return nil, err
 	}
-	out, err := wfGitCmd(ctx, dir, append([]string{"--literal-pathspecs", "ls-tree", "-r", "-z", "--full-tree", tree, "--"}, paths...)...)
-	return g.parseEntries(out, 2), err
-}
-
-func (g *wfGitManager) indexEntries(ctx context.Context, dir string, paths []string) (map[string]wfTreeEntry, error) {
-	if len(paths) == 0 {
-		return nil, nil
+	all, res := parseEntries(out, 2), wfEntries{}
+	for _, p := range paths {
+		if e, ok := all[p]; ok {
+			res[p] = e
+		}
 	}
-	out, err := wfGitCmd(ctx, dir, append([]string{"--literal-pathspecs", "ls-files", "-s", "-z", "--"}, paths...)...)
-	return g.parseEntries(out, 1), err
+	return res, nil
 }
 
 // setEntries 在 env 指定的索引里把 paths 改成 want（缺的删掉）。
-func (g *wfGitManager) setEntries(ctx context.Context, dir string, env []string, paths []string, want map[string]wfTreeEntry) error {
-	var add, rm []string
+func (g *wfGitManager) setEntries(ctx context.Context, dir string, env []string, paths []string, want wfEntries) error {
+	var rm, add bytes.Buffer
 	for _, p := range paths {
 		if e := want[p]; e.sha != "" {
-			add = append(add, "--cacheinfo", e.mode+","+e.sha+","+p)
+			fmt.Fprintf(&add, "%s %s\t%s\x00", e.mode, e.sha, p)
 		} else {
-			rm = append(rm, p)
+			fmt.Fprintf(&rm, "0 %s\t%s\x00", strings.Repeat("0", 40), p)
 		}
 	}
-	if len(rm) > 0 {
-		if _, err := wfGitCmdEnv(ctx, dir, env, append([]string{"update-index", "--force-remove", "--"}, rm...)...); err != nil {
-			return err
-		}
-	}
-	if len(add) == 0 {
-		return nil
-	}
-	_, err := wfGitCmdEnv(ctx, dir, env, append([]string{"update-index", "--add"}, add...)...)
+	_, err := wfGitIO(ctx, dir, env, append(rm.Bytes(), add.Bytes()...), "update-index", "-z", "--index-info")
 	return err
 }
 
 // treeWith 返回「base 树，但 paths 换成 want」的树。
-func (g *wfGitManager) treeWith(ctx context.Context, dir, base string, paths []string, want map[string]wfTreeEntry) (string, error) {
-	tmp, err := os.MkdirTemp("", "rcweb-tree-*")
+func (g *wfGitManager) treeWith(ctx context.Context, dir, base string, paths []string, want wfEntries) (string, error) {
+	return g.withIndex(ctx, dir, base, func(env []string) error {
+		return g.setEntries(ctx, dir, env, paths, want)
+	})
+}
+
+// withIndex 用内容为 base 的临时索引执行 fn，返回之后的树。
+func (g *wfGitManager) withIndex(ctx context.Context, dir, base string, fn func(env []string) error) (string, error) {
+	tmp, err := os.MkdirTemp("", "rcweb-index-*")
 	if err != nil {
 		return "", err
 	}
@@ -309,188 +346,299 @@ func (g *wfGitManager) treeWith(ctx context.Context, dir, base string, paths []s
 	if _, err := wfGitCmdEnv(ctx, dir, env, "read-tree", base); err != nil {
 		return "", err
 	}
-	if err := g.setEntries(ctx, dir, env, paths, want); err != nil {
+	if err := fn(env); err != nil {
 		return "", err
 	}
 	out, err := wfGitCmdEnv(ctx, dir, env, "write-tree")
 	return strings.TrimSpace(out), err
 }
 
-// materialize 把 tree 里的 paths 按检出规则（换行转换、smudge、软链、可执行位）写到 dest 下。
+// materialize 把 tree 里的 paths 按检出规则（换行转换、smudge、软链、可执行位）写到 dest 下，树里没有的跳过。
+// 在空工作区里跑，这样用的是 tree 自己的 .gitattributes，不是工作区里那份。
 func (g *wfGitManager) materialize(ctx context.Context, dir, tree string, paths []string, dest string) error {
 	have, err := g.treeEntries(ctx, dir, tree, paths)
-	if err != nil || len(have) == 0 {
-		return err
-	}
-	tmp, err := os.MkdirTemp("", "rcweb-out-*")
 	if err != nil {
 		return err
 	}
-	defer os.RemoveAll(tmp)
-	env := []string{"GIT_INDEX_FILE=" + filepath.Join(tmp, "index")}
-	if _, err := wfGitCmdEnv(ctx, dir, env, "read-tree", tree); err != nil {
+	if err := os.MkdirAll(dest, 0o755); err != nil || len(have) == 0 {
 		return err
 	}
-	args := []string{"checkout-index", "-f", "--prefix=" + dest + string(filepath.Separator), "--"}
-	for _, p := range paths {
-		if _, ok := have[p]; ok {
-			args = append(args, p)
-		}
+	gitDir, err := wfGitCmd(ctx, dir, "rev-parse", "--absolute-git-dir")
+	if err != nil {
+		return err
 	}
-	_, err = wfGitCmdEnv(ctx, dir, env, args...)
+	empty, err := os.MkdirTemp("", "rcweb-empty-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(empty)
+	_, err = g.withIndex(ctx, dir, tree, func(env []string) error {
+		var in bytes.Buffer
+		for _, p := range paths {
+			if e, ok := have[p]; ok && e.mode != wfGitlinkMode {
+				in.WriteString(p + "\x00")
+			}
+		}
+		env = append(env, "GIT_DIR="+strings.TrimSpace(gitDir), "GIT_WORK_TREE="+empty)
+		_, err := wfGitIO(ctx, empty, env, in.Bytes(), "checkout-index", "-f", "-z", "--stdin", "--prefix="+dest+string(filepath.Separator))
+		return err
+	})
 	return err
 }
 
-// rawEntry 磁盘上一个文件的原始内容（写入对象库，不经过过滤器）。
-func (g *wfGitManager) rawEntry(ctx context.Context, dir, full string) (wfTreeEntry, error) {
-	fi, err := os.Lstat(full)
-	if err != nil {
-		if os.IsNotExist(err) || strings.Contains(err.Error(), "not a directory") {
-			return wfTreeEntry{}, nil
-		}
-		return wfTreeEntry{}, err
-	}
-	mode, src := "100644", full
-	switch {
-	case fi.Mode()&os.ModeSymlink != 0:
-		target, err := os.Readlink(full)
-		if err != nil {
-			return wfTreeEntry{}, err
-		}
-		f, err := os.CreateTemp("", "rcweb-link-*")
-		if err != nil {
-			return wfTreeEntry{}, err
-		}
-		defer os.Remove(f.Name())
-		_, _ = f.WriteString(target)
-		_ = f.Close()
-		mode, src = "120000", f.Name()
-	case !fi.Mode().IsRegular():
-		return wfTreeEntry{}, fmt.Errorf("%s 不是普通文件（可能是子模块或目录），引擎没法自动保留它的改动，请先提交或移走再合入", full)
-	case fi.Mode()&0o111 != 0:
-		mode = "100755"
-	}
-	out, err := wfGitCmd(ctx, dir, "hash-object", "-w", "--no-filters", "--", src)
-	return wfTreeEntry{mode: mode, sha: strings.TrimSpace(out)}, err
-}
-
-func (g *wfGitManager) rawEntries(ctx context.Context, dir string, paths []string) (map[string]wfTreeEntry, error) {
-	res := map[string]wfTreeEntry{}
+// rawEntries paths 在磁盘上的原始内容，写入对象库，不经过过滤器。
+func (g *wfGitManager) rawEntries(ctx context.Context, dir string, paths []string) (wfEntries, error) {
+	res := wfEntries{}
 	for _, p := range paths {
-		e, err := g.rawEntry(ctx, dir, filepath.Join(dir, p))
+		full := filepath.Join(dir, p)
+		st, err := readDiskState(full)
 		if err != nil {
 			return nil, err
 		}
-		if e.sha != "" {
-			res[p] = e
+		var e wfTreeEntry
+		switch {
+		case st == "":
+			continue
+		case strings.HasPrefix(string(st), "l:"):
+			out, err := wfGitIO(ctx, dir, nil, []byte(strings.TrimPrefix(string(st), "l:")), "hash-object", "-w", "--stdin")
+			if err != nil {
+				return nil, err
+			}
+			e = wfTreeEntry{"120000", strings.TrimSpace(out)}
+		case strings.HasPrefix(string(st), "f:"), strings.HasPrefix(string(st), "x:"):
+			out, err := wfGitCmd(ctx, dir, "hash-object", "-w", "--no-filters", "--", full)
+			if err != nil {
+				return nil, err
+			}
+			e = wfTreeEntry{"100644", strings.TrimSpace(out)}
+			if st[0] == 'x' {
+				e.mode = "100755"
+			}
+		default:
+			return nil, fmt.Errorf("%s 不是普通文件，引擎没法保留它的改动，请先提交或移走再合入", p)
 		}
+		res[p] = e
 	}
 	return res, nil
 }
 
-// overlapPaths 找出落地会碰到、但工作区或暂存区里有未提交内容的路径：
-// 被合入改动的已跟踪文件里有改动的、挡在新增文件位置上的未跟踪或被忽略的文件，以及前者被合入改名后的新路径。
-func (g *wfGitManager) overlapPaths(ctx context.Context, dir, base, merged string) ([]string, error) {
+// wfLandPlan 落地涉及的全部路径，以及它们在主线、合入结果、暂存区和磁盘上的样子。
+type wfLandPlan struct {
+	paths               []string // 合入改到的路径，不含子模块
+	links               []string // 改到的子模块，只更新索引
+	base, merged, index wfEntries
+	disk                map[string]diskState
+	late                map[string]bool // 要等别的路径删掉以后才放得下
+	wip                 []string        // 有未提交改动的路径
+}
+
+// planLanding 比对每个要改的路径。与主线版本一致（只差换行也算）或已经是合入后内容的不用管，其余都是未提交改动。
+// 引擎没法稳妥处理的情况直接说明原因。
+func (g *wfGitManager) planLanding(ctx context.Context, dir, base, merged string) (*wfLandPlan, error) {
+	if out, _ := wfGitCmd(ctx, dir, "config", "--type=bool", "core.sparseCheckout"); strings.TrimSpace(out) == "true" {
+		return nil, errors.New("主工作区开了稀疏检出（sparse-checkout），不支持自动合入，请手动合并")
+	}
+	pl := &wfLandPlan{base: wfEntries{}, merged: wfEntries{}, index: wfEntries{}, disk: map[string]diskState{}, late: map[string]bool{}}
+	out, err := wfGitIO(ctx, dir, nil, nil, "diff-tree", "-r", "-z", "--raw", "--no-renames", "--no-abbrev", base, merged)
+	if err != nil {
+		return nil, err
+	}
+	for f := splitNul(out); len(f) >= 2; f = f[2:] {
+		m, p := strings.Fields(strings.TrimPrefix(f[0], ":")), f[1]
+		if len(m) < 5 {
+			return nil, fmt.Errorf("解析合入改动失败: %q", f[0])
+		}
+		if m[4] != "A" {
+			pl.base[p] = wfTreeEntry{m[0], m[2]}
+		}
+		if m[4] != "D" {
+			pl.merged[p] = wfTreeEntry{m[1], m[3]}
+		}
+		if m[0] == wfGitlinkMode || m[1] == wfGitlinkMode {
+			pl.links = append(pl.links, p)
+		} else {
+			pl.paths = append(pl.paths, p)
+		}
+	}
+	allIndex, err := g.readIndex(ctx, dir, base)
+	if err != nil {
+		return nil, err
+	}
+	for _, p := range append(append([]string(nil), pl.paths...), pl.links...) {
+		if e, ok := allIndex[p]; ok {
+			pl.index[p] = e
+		}
+	}
+	for _, p := range pl.links {
+		if e := pl.index[p]; e != pl.base[p] && e != pl.merged[p] {
+			return nil, fmt.Errorf("子模块 %s 有没提交的变更，请先提交再合入", p)
+		}
+	}
+
+	tmp, err := os.MkdirTemp("", "rcweb-land-*")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(tmp)
+	if err := g.materialize(ctx, dir, base, pl.paths, filepath.Join(tmp, "base")); err != nil {
+		return nil, err
+	}
+	if err := g.materialize(ctx, dir, merged, pl.paths, filepath.Join(tmp, "merged")); err != nil {
+		return nil, err
+	}
 	dirty := map[string]bool{}
-	for _, extra := range [][]string{nil, {"--cached"}} {
-		out, err := wfGitCmd(ctx, dir, append(append([]string{"diff"}, extra...), "--name-only", "-z", "--no-renames", base)...)
-		if err != nil {
+	for _, p := range pl.paths {
+		full := filepath.Join(dir, p)
+		if pl.disk[p], err = readDiskState(full); err != nil {
 			return nil, err
 		}
-		for _, p := range splitNul(out) {
-			dirty[p] = true
+		if pl.disk[p] == diskDir && pl.merged[p].sha == "" {
+			pl.disk[p] = "" // 合入后这里本来就没有文件，目录里的东西不归这个路径管
 		}
+		clean := pl.index[p] == pl.base[p] || pl.index[p] == pl.merged[p]
+		if clean {
+			clean = false
+			for side, entry := range map[string]wfTreeEntry{"base": pl.base[p], "merged": pl.merged[p]} {
+				ref := filepath.Join(tmp, side, p)
+				st, err := plannedState(ref, entry)
+				if err != nil {
+					return nil, err
+				}
+				if st == pl.disk[p] || (st != "" && pl.disk[p] != "" && st[0] == pl.disk[p][0] && st[0] != 'l' && sameButEOL(ref, full)) {
+					clean = true
+				}
+			}
+		}
+		dirty[p] = !clean
 	}
-	changed, err := g.changedPaths(ctx, dir, base, merged, "")
-	if err != nil {
+	if err := g.checkShapes(ctx, dir, pl, allIndex, dirty); err != nil {
 		return nil, err
 	}
-	addedList, err := g.changedPaths(ctx, dir, base, merged, "A")
-	if err != nil {
-		return nil, err
-	}
-	deletedList, err := g.changedPaths(ctx, dir, base, merged, "D")
-	if err != nil {
-		return nil, err
-	}
-	added, deleted := map[string]bool{}, map[string]bool{}
-	folded := map[string]string{} // 只改大小写的改名：不区分大小写的磁盘上，新旧路径是同一个文件
-	for _, p := range deletedList {
-		deleted[p] = true
-		folded[strings.ToLower(p)] = p
-	}
-	for _, p := range addedList {
-		added[p] = true
-	}
-	in := map[string]bool{}
-	for _, p := range changed {
+	for _, p := range pl.paths {
 		if dirty[p] {
-			in[p] = true
-			continue
+			pl.wip = append(pl.wip, p)
 		}
-		if !added[p] {
-			continue
-		}
-		// 新增路径的某级父目录现在是个文件
-		for d := filepath.Dir(p); d != "."; d = filepath.Dir(d) {
-			if fi, serr := os.Lstat(filepath.Join(dir, d)); serr == nil && !fi.IsDir() && (!deleted[d] || dirty[d]) {
-				return nil, fmt.Errorf("主工作区的文件 %s 占用了合入要新建的目录，请先提交或移走再合入", d)
-			}
-		}
-		fi, serr := os.Lstat(filepath.Join(dir, p))
-		if serr != nil {
-			continue
-		}
-		if old := folded[strings.ToLower(p)]; old != "" {
-			if dirty[old] {
-				return nil, fmt.Errorf("合入把 %s 改名为 %s（只差大小写），而它有未提交改动，请先提交再合入", old, p)
-			}
-			continue
-		}
-		if fi.IsDir() {
-			out, err := wfGitCmd(ctx, dir, "--literal-pathspecs", "ls-files", "--others", "-z", "--", p)
-			if err != nil {
-				return nil, err
-			}
-			if own := splitNul(out); len(own) > 0 {
-				return nil, fmt.Errorf("合入要把目录 %s 换成文件，但里面有没提交的内容（%s 等 %d 个），请先移走再合入", p, own[0], len(own))
-			}
-			continue
-		}
-		if real := diskName(filepath.Join(dir, p)); real != filepath.Base(p) {
-			return nil, fmt.Errorf("主工作区的 %s 和合入要新增的 %s 只差大小写，在这块磁盘上是同一个文件，请先移走或改名再合入", filepath.Join(filepath.Dir(p), real), p)
-		}
-		in[p] = true
 	}
-	if len(in) == 0 {
-		return nil, nil
+	if len(pl.wip) == 0 {
+		return pl, nil
 	}
-	// 用户改动会跟着改名走到新路径，新路径也要由我们写
-	out, err := wfGitCmd(ctx, dir, "diff", "--name-status", "-z", "-M", "--diff-filter=R", base, merged)
+	// 用户改动会跟着改名走到新路径，新路径也按未提交改动处理
+	out, err = wfGitIO(ctx, dir, nil, nil, "diff-tree", "-r", "-z", "--name-status", "-M", "--diff-filter=R", base, merged)
 	if err != nil {
 		return nil, err
 	}
 	for f := splitNul(out); len(f) >= 3; f = f[3:] {
-		if in[f[1]] {
-			in[f[2]] = true
-			changed = append(changed, f[2])
+		if dirty[f[1]] && !dirty[f[2]] {
+			dirty[f[2]] = true
+			pl.wip = append(pl.wip, f[2])
 		}
 	}
-	var res []string
-	for _, p := range changed {
-		if in[p] {
-			res = append(res, p)
-			delete(in, p)
+	sort.Strings(pl.wip)
+	for _, p := range pl.wip {
+		if pl.late[p] {
+			return nil, fmt.Errorf("有未提交改动的 %s 在合入里换了类型或只改了大小写，请先提交或移走再合入", p)
 		}
-	}
-	for _, p := range res {
-		for _, c := range changed {
+		for _, c := range pl.paths {
 			if strings.HasPrefix(c, p+"/") || strings.HasPrefix(p, c+"/") {
 				return nil, fmt.Errorf("有未提交改动的 %s 在合入里从文件变成了目录（或相反），请先提交或移走再合入", p)
 			}
 		}
 	}
+	return pl, nil
+}
+
+// plannedState 备好的文件的状态。树里没有就是不存在，不看磁盘：那里可能是同名目录，或只差大小写的另一个文件。
+func plannedState(full string, entry wfTreeEntry) (diskState, error) {
+	if entry.sha == "" {
+		return "", nil
+	}
+	return readDiskState(full)
+}
+
+// readIndex 暂存区全部条目。git add -N 的条目没有内容，按没暂存算。
+func (g *wfGitManager) readIndex(ctx context.Context, dir, base string) (wfEntries, error) {
+	out, err := wfGitIO(ctx, dir, nil, nil, "ls-files", "-s", "-z")
+	if err != nil {
+		return nil, err
+	}
+	res := parseEntries(out, 1)
+	if out, err = wfGitIO(ctx, dir, nil, nil, "diff-files", "--name-only", "-z", "--diff-filter=A"); err != nil {
+		return nil, err
+	}
+	for _, p := range splitNul(out) {
+		delete(res, p)
+	}
 	return res, nil
+}
+
+// checkShapes 处理路径之间的占位关系：目录变文件、文件变目录、只改大小写。
+func (g *wfGitManager) checkShapes(ctx context.Context, dir string, pl *wfLandPlan, allIndex wfEntries, dirty map[string]bool) error {
+	leaving := map[string]bool{} // 合入后不再存在、且没有未提交改动的路径
+	folded := map[string]string{}
+	for _, p := range pl.paths {
+		if pl.merged[p].sha == "" && !dirty[p] {
+			leaving[p] = true
+			folded[strings.ToLower(p)] = p
+		}
+	}
+	for _, p := range pl.paths {
+		if pl.merged[p].sha == "" {
+			continue
+		}
+		for d := filepath.Dir(p); d != "."; d = filepath.Dir(d) {
+			if st, _ := readDiskState(filepath.Join(dir, d)); st != "" && st != diskDir {
+				if !leaving[d] {
+					return fmt.Errorf("主工作区的文件 %s 占用了合入要新建的目录，请先提交或移走再合入", d)
+				}
+				pl.late[p] = true
+			}
+		}
+		if pl.disk[p] == "" || pl.base[p].sha != "" && pl.disk[p] != diskDir {
+			continue
+		}
+		if pl.disk[p] == diskDir {
+			if pl.base[p].sha != "" {
+				return fmt.Errorf("%s 在主工作区里被换成了目录，不是普通文件，请先提交或移走再合入", p)
+			}
+			out, err := wfGitIO(ctx, dir, nil, nil, "--literal-pathspecs", "ls-files", "--cached", "--others", "-z", "--", p)
+			if err != nil {
+				return err
+			}
+			for _, own := range splitNul(out) {
+				if !leaving[own] {
+					return fmt.Errorf("合入要把目录 %s 换成文件，但里面有没提交的内容（%s），请先移走再合入", p, own)
+				}
+			}
+			pl.disk[p], pl.late[p], dirty[p] = "", true, false
+			continue
+		}
+		if real := diskName(filepath.Join(dir, p)); real != filepath.Base(p) {
+			alias := filepath.Join(filepath.Dir(p), real)
+			if folded[strings.ToLower(p)] != alias {
+				return fmt.Errorf("主工作区的 %s 和合入要新增的 %s 只差大小写，在这块磁盘上是同一个文件，请先提交或移走再合入", alias, p)
+			}
+			pl.disk[p], pl.late[p], dirty[p] = "", true, false // 只改大小写的改名：旧名删掉后再建新名
+		}
+	}
+	// 合入后的索引里不能既有 d 又有 d/x：用户暂存的新文件可能正好占位
+	after := map[string]bool{}
+	for p := range allIndex {
+		after[p] = true
+	}
+	for _, p := range append(append([]string(nil), pl.paths...), pl.links...) {
+		after[p] = pl.merged[p].sha != ""
+	}
+	for p, ok := range after {
+		if !ok {
+			continue
+		}
+		for d := filepath.Dir(p); d != "."; d = filepath.Dir(d) {
+			if after[d] {
+				return fmt.Errorf("暂存区里的文件和合入内容占位冲突（%s 与 %s），请先提交或取消暂存再合入", d, p)
+			}
+		}
+	}
+	return nil
 }
 
 // diskName 文件在目录里的真实名字；不区分大小写的磁盘上可能和访问用的名字不同。
@@ -509,140 +657,146 @@ func diskName(full string) string {
 	return alias
 }
 
-// snapshotWip 记录并备份 paths 上的未提交改动。只写对象库和 refs/rcweb/wip/，不动工作区和暂存区。
-func (g *wfGitManager) snapshotWip(ctx context.Context, dir, base, taskShort string, paths []string) (*wfWip, error) {
-	raw, err := g.rawEntries(ctx, dir, paths)
+// snapshotWip 记录并备份未提交改动。只写对象库和 refs/rcweb/wip/，不动工作区和暂存区。
+func (g *wfGitManager) snapshotWip(ctx context.Context, dir, base, taskShort string, pl *wfLandPlan) (*wfWip, error) {
+	raw, err := g.rawEntries(ctx, dir, pl.wip)
 	if err != nil {
 		return nil, err
 	}
-	index, err := g.indexEntries(ctx, dir, paths)
+	w := &wfWip{Base: base, Paths: pl.wip}
+	if w.Raw, err = g.treeWith(ctx, dir, base, pl.wip, raw); err != nil {
+		return nil, err
+	}
+	if w.Index, err = g.treeWith(ctx, dir, base, pl.wip, pl.index); err != nil {
+		return nil, err
+	}
+	if w.Work, err = g.normalizedTree(ctx, dir, base, pl.wip, raw); err != nil {
+		return nil, err
+	}
+	idxCommit, err := g.commitTree(ctx, dir, w.Index, "rcweb: 合入前的暂存区", base)
 	if err != nil {
 		return nil, err
 	}
-	w := &wfWip{Base: base, Paths: paths}
-	if w.Raw, err = g.treeWith(ctx, dir, base, paths, raw); err != nil {
-		return nil, err
-	}
-	if w.Index, err = g.treeWith(ctx, dir, base, paths, index); err != nil {
-		return nil, err
-	}
-	if w.Work, err = g.normalizedTree(ctx, dir, base, paths, raw); err != nil {
-		return nil, err
-	}
-	idxCommit, err := wfGitCmd(ctx, dir, wfMergeIdentity("commit-tree", "-p", base, "-m", "rcweb: 合入前的暂存区", w.Index)...)
+	commit, err := g.commitTree(ctx, dir, w.Raw, "rcweb: 合入前未提交的改动", base, idxCommit)
 	if err != nil {
 		return nil, err
 	}
-	commit, err := wfGitCmd(ctx, dir, wfMergeIdentity("commit-tree", "-p", base, "-p", strings.TrimSpace(idxCommit), "-m", "rcweb: 合入前未提交的改动", w.Raw)...)
-	if err != nil {
-		return nil, err
-	}
-	// 引用名由内容决定：同一份内容不重复占引用，不同内容不会互相覆盖
-	w.Ref = fmt.Sprintf("refs/rcweb/wip/%s/%s-%s", wfSanitizeSlug(taskShort), w.Raw[:12], w.Index[:12])
-	if _, err := wfGitCmd(ctx, dir, "update-ref", w.Ref, strings.TrimSpace(commit)); err != nil {
+	// 引用名由基线和内容决定：同一份不重复占引用，不同的不会互相覆盖
+	w.Ref = fmt.Sprintf("refs/rcweb/wip/%s/%s-%s-%s", wfSanitizeSlug(taskShort), shortSHA(base), w.Raw[:12], w.Index[:12])
+	if _, err := wfGitCmd(ctx, dir, "update-ref", w.Ref, commit); err != nil {
 		return nil, err
 	}
 	return w, nil
 }
 
-// normalizedTree 工作区内容按 git add 的规则转换后的树。转换会丢内容的文件（换行归一、clean 过滤器）
+// normalizedTree 工作区内容按 git add 的规则转换后的树。转换会丢内容的文件（clean 过滤器）
 // 没法经三方合并再原样写回，直接说明原因让用户处理。
-func (g *wfGitManager) normalizedTree(ctx context.Context, dir, base string, paths []string, raw map[string]wfTreeEntry) (string, error) {
-	tmp, err := os.MkdirTemp("", "rcweb-norm-*")
+func (g *wfGitManager) normalizedTree(ctx context.Context, dir, base string, paths []string, raw wfEntries) (string, error) {
+	var present []string
+	var in bytes.Buffer
+	for _, p := range paths {
+		if _, ok := raw[p]; ok {
+			present = append(present, p)
+			in.WriteString(p + "\x00")
+		}
+	}
+	tree, err := g.withIndex(ctx, dir, base, func(env []string) error {
+		if err := g.setEntries(ctx, dir, env, paths, nil); err != nil || len(present) == 0 {
+			return err
+		}
+		_, err := wfGitIO(ctx, dir, env, in.Bytes(), "update-index", "--add", "-z", "--stdin")
+		return err
+	})
+	if err != nil {
+		return "", err
+	}
+	tmp, err := os.MkdirTemp("", "rcweb-back-*")
 	if err != nil {
 		return "", err
 	}
 	defer os.RemoveAll(tmp)
-	env := []string{"GIT_INDEX_FILE=" + filepath.Join(tmp, "index")}
-	if _, err := wfGitCmdEnv(ctx, dir, env, "read-tree", base); err != nil {
-		return "", err
-	}
-	if err := g.setEntries(ctx, dir, env, paths, nil); err != nil {
-		return "", err
-	}
-	var present []string
-	for _, p := range paths {
-		if _, ok := raw[p]; ok {
-			present = append(present, p)
-		}
-	}
-	if len(present) > 0 {
-		if _, err := wfGitCmdEnv(ctx, dir, env, append([]string{"--literal-pathspecs", "add", "-f", "--"}, present...)...); err != nil {
-			return "", err
-		}
-	}
-	out, err := wfGitCmdEnv(ctx, dir, env, "write-tree")
-	if err != nil {
-		return "", err
-	}
-	tree := strings.TrimSpace(out)
-	back := filepath.Join(tmp, "back")
-	if err := g.materialize(ctx, dir, tree, present, back); err != nil {
+	if err := g.materialize(ctx, dir, tree, present, tmp); err != nil {
 		return "", err
 	}
 	for _, p := range present {
-		e, err := g.rawEntry(ctx, dir, filepath.Join(back, p))
-		if err != nil {
+		was, back := filepath.Join(dir, p), filepath.Join(tmp, p)
+		a, err1 := readDiskState(was)
+		b, err2 := readDiskState(back)
+		if err := errors.Join(err1, err2); err != nil {
 			return "", err
 		}
-		if e.sha != raw[p].sha {
-			return "", fmt.Errorf("%s 经过 git 的换行或过滤器转换后内容会变，引擎没法原样保留它的未提交改动，请先提交或移走再合入", p)
+		if a != b && (b == "" || a == "" || a[1:] == b[1:] || !sameButEOL(was, back)) {
+			return "", fmt.Errorf("%s 经过 git 的过滤器转换后内容会变，引擎没法原样保留它的未提交改动，请先提交或移走再合入", p)
 		}
 	}
 	return tree, nil
 }
 
+// commitTree 直接用树造提交：不跑钩子、不签名，也不碰任何工作区。
+func (g *wfGitManager) commitTree(ctx context.Context, dir, tree, msg string, parents ...string) (string, error) {
+	args := []string{"commit-tree", "-m", msg}
+	for _, p := range parents {
+		args = append(args, "-p", p)
+	}
+	out, err := wfGitCmd(ctx, dir, wfMergeIdentity(append(args, tree)...)...)
+	return strings.TrimSpace(out), err
+}
+
 // landOnBase 把 merged（必须是 base 的后代）推进到主线分支，并同步检出了主线的工作区。
-// 未提交改动与合入重叠而 carry 没备好（或备好之后用户又改了）时返回 wfWipOverlapError，什么都不动。
-// raced 是换入的瞬间又被用户改过、因此保留了用户版本的文件。
-func (g *wfGitManager) landOnBase(parent context.Context, repoDir, baseBranch, base, merged, taskShort string, carry *wfWipCarry) (raced []string, err error) {
+// 未提交改动与合入重叠而 carry 没备好（或备好之后用户又改了）时返回 wfWipOverlapError；
+// 主线或文件在此期间变了返回 errWfBaseMoved。返回任何错误时，主线和工作区都没有变。
+func (g *wfGitManager) landOnBase(parent context.Context, repoDir, baseBranch, base, merged, taskShort string, carry *wfWipCarry) (res wfLanded, err error) {
 	mu := g.repoLock(repoDir)
 	mu.Lock()
 	defer mu.Unlock()
 	if parent.Err() != nil {
-		return nil, parent.Err()
+		return res, parent.Err()
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), wfLandTimeout)
 	defer cancel()
 
-	dir, err := g.baseCheckout(ctx, repoDir, baseBranch)
+	dirs, err := g.checkouts(ctx, repoDir, baseBranch)
 	if err != nil {
-		return nil, err
+		return res, err
+	}
+	if len(dirs) > 1 {
+		return res, fmt.Errorf("%s 同时被多个工作区检出（%s），请只保留一个再合入", baseBranch, strings.Join(dirs, ", "))
 	}
 	// 主线没被检出时也占住主工作区的索引锁，免得用户恰好在这时切到主线
-	lockDir := dir
-	if lockDir == "" {
-		lockDir = repoDir
+	dir, lockDir := "", repoDir
+	if len(dirs) == 1 {
+		dir, lockDir = dirs[0], dirs[0]
 	}
 	index, unlock, err := g.lockIndex(ctx, lockDir)
 	if err != nil {
-		return nil, err
+		return res, err
 	}
 	defer unlock()
 
 	if live, err := g.refSHA(ctx, repoDir, baseBranch); err != nil {
-		return nil, err
+		return res, err
 	} else if live != base {
-		return nil, errWfBaseMoved
+		return res, errWfBaseMoved
 	}
 	if !g.isAncestor(ctx, repoDir, base, merged) {
-		return nil, fmt.Errorf("合入结果 %s 不包含主线最新提交 %s，拒绝推进 %s", shortSHA(merged), shortSHA(base), baseBranch)
+		return res, fmt.Errorf("合入结果 %s 不包含主线最新提交 %s，拒绝推进 %s", shortSHA(merged), shortSHA(base), baseBranch)
 	}
-	busy, err := g.baseBusy(ctx, repoDir, dir, baseBranch)
-	if err != nil {
-		return nil, err
-	}
-	if busy != "" {
-		return nil, fmt.Errorf("%s 所在的工作区有没做完的 git 操作（%s），请先完成或放弃它再合入", baseBranch, busy)
+	if busy, err := g.baseBusy(ctx, repoDir, dir, baseBranch); err != nil {
+		return res, err
+	} else if busy != "" {
+		return res, fmt.Errorf("%s 所在的工作区有没做完的 git 操作（%s），请先完成或放弃它再合入", baseBranch, busy)
 	}
 	// prepare 锁住主线分支和 HEAD。锁住之后再核对一遍检出位置：新建分支（switch -c）不经过 index.lock
 	prepare := func() (*wfRefTx, error) {
 		tx, err := g.prepareRef(ctx, lockDir, "refs/heads/"+baseBranch, merged, base, "merge workflow "+taskShort)
 		if err != nil {
-			return nil, err
+			if live, _ := g.refSHA(ctx, repoDir, baseBranch); live != base {
+				return nil, errWfBaseMoved
+			}
+			return nil, fmt.Errorf("锁定 %s 失败: %w", baseBranch, err)
 		}
-		again, err := g.baseCheckout(ctx, repoDir, baseBranch)
-		if err == nil && again != dir {
+		again, err := g.checkouts(ctx, repoDir, baseBranch)
+		if err == nil && strings.Join(again, "\x00") != strings.Join(dirs, "\x00") {
 			err = errWfBaseMoved
 		}
 		if err != nil {
@@ -654,159 +808,185 @@ func (g *wfGitManager) landOnBase(parent context.Context, repoDir, baseBranch, b
 	if dir == "" {
 		tx, err := prepare()
 		if err != nil {
-			return nil, err
+			return res, err
 		}
-		return nil, tx.commit()
+		if err := g.commitRef(ctx, tx, repoDir, baseBranch, merged); err != nil {
+			return res, err
+		}
+		// 别的 linked worktree 可能恰好在这一瞬间切到主线，它的文件停在旧版本
+		if now, _ := g.checkouts(ctx, repoDir, baseBranch); len(now) > 0 {
+			res.Note = fmt.Sprintf("工作区 %s 在写入的瞬间切到了 %s，里面的文件还是旧版本，请确认没有改动后执行 git reset --hard", strings.Join(now, ", "), baseBranch)
+		}
+		return res, nil
 	}
 
-	paths, err := g.overlapPaths(ctx, dir, base, merged)
+	pl, err := g.planLanding(ctx, dir, base, merged)
 	if err != nil {
-		return nil, err
+		return res, err
 	}
-	var raw map[string]wfTreeEntry
-	if len(paths) > 0 {
-		wip, err := g.snapshotWip(ctx, dir, base, taskShort, paths)
+	next := wfEntries{}
+	for p, e := range pl.merged {
+		next[p] = e
+	}
+	if len(pl.wip) > 0 {
+		wip, err := g.snapshotWip(ctx, dir, base, taskShort, pl)
 		if err != nil {
-			return nil, fmt.Errorf("备份主工作区未提交改动失败: %w", err)
+			return res, fmt.Errorf("备份主工作区未提交改动失败: %w", err)
 		}
-		if carry == nil || carry.Merged != merged || carry.Wip.Raw != wip.Raw || carry.Wip.Index != wip.Index {
-			return nil, &wfWipOverlapError{Wip: wip}
+		if carry == nil || carry.Merged != merged || carry.Wip.Base != base || carry.Wip.Raw != wip.Raw || carry.Wip.Index != wip.Index {
+			return res, &wfWipOverlapError{Wip: wip}
 		}
-		if raw, err = g.treeEntries(ctx, dir, wip.Raw, paths); err != nil {
-			return nil, err
+		staged, err := g.treeEntries(ctx, dir, carry.Index, pl.wip)
+		if err != nil {
+			return res, err
 		}
+		for _, p := range pl.wip {
+			next[p] = staged[p]
+		}
+		res.CarryUsed = true
 	}
 
-	// 重叠路径在检出目标里保持主线版本，read-tree 就不会碰它们
-	target := merged
-	var indexWant map[string]wfTreeEntry
-	stage := filepath.Join(dir, ".rc-wf", "land-"+randHexStr(8))
-	if len(paths) > 0 {
-		baseEntries, err := g.treeEntries(ctx, dir, base, paths)
-		if err != nil {
-			return nil, err
-		}
-		if target, err = g.treeWith(ctx, dir, merged, paths, baseEntries); err != nil {
-			return nil, err
-		}
-		if indexWant, err = g.treeEntries(ctx, dir, carry.Index, paths); err != nil {
-			return nil, err
-		}
-		_ = g.ensureCommonExclude(ctx, dir, ".rc-wf/")
-		if err := os.MkdirAll(filepath.Join(stage, "old"), 0o755); err != nil {
-			return nil, err
-		}
+	set, err := g.stageFiles(ctx, dir, merged, carry, pl)
+	if set != nil {
 		defer func() {
-			_ = os.RemoveAll(stage)
-			_ = os.Remove(filepath.Dir(stage))
+			// 换出来的旧文件只有在确认没人再写过、也没有没撤回的内容时才删
+			if late := set.lateWrites(); err == nil && len(late) > 0 {
+				res.Note = fmt.Sprintf("%s 在写入的瞬间又被保存过，那一份在 %s", strings.Join(late, ", "), set.stage)
+			} else if !set.keep {
+				_ = os.RemoveAll(set.stage)
+				_ = os.Remove(filepath.Dir(set.stage))
+			}
 		}()
-		if err := g.materialize(ctx, dir, carry.Work, paths, filepath.Join(stage, "new")); err != nil {
-			return nil, err
-		}
 	}
-	tmpIndex := index + ".rcweb"
-	if err := copyFile(index, tmpIndex); err != nil {
-		return nil, err
+	if err != nil {
+		return res, err
+	}
+	tmpIndex, err := g.buildIndex(ctx, dir, index, pl, next)
+	if err != nil {
+		return res, err
 	}
 	defer os.Remove(tmpIndex)
-	env := []string{"GIT_INDEX_FILE=" + tmpIndex}
-
 	tx, err := prepare()
 	if err != nil {
-		return nil, err
+		return res, err
 	}
-	if _, err := wfGitCmdEnv(ctx, dir, env, "read-tree", "-m", "-u", base, target); err != nil {
+	if err := set.apply(); err != nil {
 		tx.close()
-		// 核对之后用户又动了文件，git 会拒绝覆盖：按最新情况重来
-		if now, oerr := g.overlapPaths(ctx, dir, base, merged); oerr == nil && strings.Join(now, "\x00") != strings.Join(paths, "\x00") {
-			return nil, errWfBaseMoved
+		if errors.Is(err, errWfRaced) && !set.keep {
+			return res, errWfBaseMoved
 		}
-		return nil, fmt.Errorf("更新工作区失败: %w", err)
+		return res, err
 	}
-	if raced, err = g.swapFiles(ctx, dir, stage, paths, raw); err != nil {
+	backup := index + ".rcweb-old"
+	if err := errors.Join(copyFile(index, backup), os.Rename(tmpIndex, index)); err != nil {
 		tx.close()
-		return nil, fmt.Errorf("写回未提交改动失败: %w", err)
+		return res, errors.Join(fmt.Errorf("更新索引失败: %w", err), set.undo())
 	}
-	if err := g.setEntries(ctx, dir, env, paths, indexWant); err != nil {
-		tx.close()
-		return nil, err
+	defer os.Remove(backup)
+	if err := g.commitRef(ctx, tx, repoDir, baseBranch, merged); err != nil {
+		return res, errors.Join(err, os.Rename(backup, index), set.undo())
 	}
-	if err := os.Rename(tmpIndex, index); err != nil {
-		tx.close()
-		return nil, err
-	}
-	return raced, tx.commit()
+	return res, nil
 }
 
-// swapFiles 把 stage/new 里准备好的文件换进工作区。先把旧文件挪开再核对内容，保证任何时刻的用户内容都不会被盖掉。
-func (g *wfGitManager) swapFiles(ctx context.Context, dir, stage string, paths []string, raw map[string]wfTreeEntry) (raced []string, err error) {
-	for _, p := range paths {
-		dst, old, fresh := filepath.Join(dir, p), filepath.Join(stage, "old", p), filepath.Join(stage, "new", p)
-		if err := os.MkdirAll(filepath.Dir(old), 0o755); err != nil {
-			return raced, err
-		}
-		if err := os.Rename(dst, old); err != nil && !os.IsNotExist(err) {
-			return raced, err
-		}
-		got, err := g.rawEntry(ctx, dir, old)
-		if err == nil && got.sha == raw[p].sha {
-			err = placeNew(fresh, dst)
-			if err == nil || os.IsNotExist(err) {
-				continue
-			}
-		}
-		// 内容变了，或位置上又冒出新文件：留用户的版本
-		if perr := placeNew(old, dst); perr != nil && !os.IsNotExist(perr) && !os.IsExist(perr) {
-			return raced, fmt.Errorf("%s 没能放回原处: %w", p, perr)
-		}
-		if err != nil && !os.IsExist(err) {
-			return raced, err
-		}
-		raced = append(raced, p)
+// commitRef 提交引用事务。报错时以分支实际指向为准：已经推进了就算成功。
+func (g *wfGitManager) commitRef(ctx context.Context, tx *wfRefTx, repoDir, branch, want string) error {
+	err := tx.say("commit", "commit: ok")
+	if err == nil {
+		tx.close()
+		return nil
 	}
-	return raced, nil
+	if live, _ := g.refSHA(ctx, repoDir, branch); live == want {
+		return nil
+	}
+	return fmt.Errorf("推进 %s 失败，已撤回: %w", branch, err)
 }
 
-// placeNew 把 src 放到 dst，dst 已存在时返回 os.ErrExist，不覆盖。
-func placeNew(src, dst string) error {
-	fi, err := os.Lstat(src)
-	if err != nil {
-		return err
+// stageFiles 在工作区旁边备好全部新内容，得到换入计划。
+func (g *wfGitManager) stageFiles(ctx context.Context, dir, merged string, carry *wfWipCarry, pl *wfLandPlan) (*wfSwapSet, error) {
+	_ = g.ensureCommonExclude(ctx, dir, ".rc-wf/")
+	set := &wfSwapSet{dir: dir, stage: filepath.Join(dir, ".rc-wf", "land-"+randHexStr(8))}
+	isWip := map[string]bool{}
+	for _, p := range pl.wip {
+		isWip[p] = true
 	}
-	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-		return err
+	var plain []string
+	for _, p := range pl.paths {
+		if !isWip[p] {
+			plain = append(plain, p)
+		}
 	}
-	if fi.Mode()&os.ModeSymlink != 0 {
-		target, err := os.Readlink(src)
+	fresh := filepath.Join(set.stage, "new")
+	if err := g.materialize(ctx, dir, merged, plain, fresh); err != nil {
+		return set, err
+	}
+	work := wfEntries{}
+	if len(pl.wip) > 0 {
+		if err := g.materialize(ctx, dir, carry.Work, pl.wip, fresh); err != nil {
+			return set, err
+		}
+		var err error
+		if work, err = g.treeEntries(ctx, dir, carry.Work, pl.wip); err != nil {
+			return set, err
+		}
+	}
+	for _, p := range pl.paths {
+		entry := pl.merged[p]
+		if isWip[p] {
+			entry = work[p]
+		}
+		st, err := plannedState(filepath.Join(fresh, p), entry)
 		if err != nil {
-			return err
+			return set, err
 		}
-		return os.Symlink(target, dst)
+		if isWip[p] {
+			keepPerm(filepath.Join(dir, p), filepath.Join(fresh, p))
+		}
+		if st != pl.disk[p] {
+			set.swaps = append(set.swaps, wfSwap{path: p, want: pl.disk[p], next: st, late: pl.late[p]})
+		}
 	}
-	if err := os.Link(src, dst); err == nil || os.IsExist(err) {
-		return err
+	return set, nil
+}
+
+// keepPerm 用户改过的文件沿用原来的读写权限（可执行位以新内容为准）。
+func keepPerm(from, to string) {
+	a, err1 := os.Lstat(from)
+	b, err2 := os.Lstat(to)
+	if err1 == nil && err2 == nil && a.Mode().IsRegular() && b.Mode().IsRegular() {
+		perm := a.Mode().Perm() &^ 0o111
+		if b.Mode()&0o111 != 0 {
+			perm |= perm >> 2 & 0o111 // 能读的才能执行
+		}
+		_ = os.Chmod(to, perm)
 	}
-	// 文件系统不支持硬链接
-	in, err := os.Open(src)
-	if err != nil {
-		return err
+}
+
+// buildIndex 在真实索引旁边写好落地后的索引。复制时保留时间戳：git 靠它判断哪些条目需要重新比对内容。
+func (g *wfGitManager) buildIndex(ctx context.Context, dir, index string, pl *wfLandPlan, next wfEntries) (string, error) {
+	tmp := index + ".rcweb-" + randHexStr(8)
+	if err := copyFile(index, tmp); err != nil {
+		return "", err
 	}
-	defer in.Close()
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, fi.Mode().Perm())
-	if err != nil {
-		return err
+	paths := append(append([]string(nil), pl.paths...), pl.links...)
+	if err := g.setEntries(ctx, dir, []string{"GIT_INDEX_FILE=" + tmp}, paths, next); err != nil {
+		_ = os.Remove(tmp)
+		return "", err
 	}
-	if _, err := io.Copy(out, in); err != nil {
-		_ = out.Close()
-		return err
-	}
-	return out.Close()
+	return tmp, nil
 }
 
 func copyFile(src, dst string) error {
+	fi, err := os.Stat(src)
+	if err != nil {
+		return err
+	}
 	b, err := os.ReadFile(src)
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(dst, b, 0o644)
+	if err := os.WriteFile(dst, b, fi.Mode().Perm()); err != nil {
+		return err
+	}
+	return os.Chtimes(dst, fi.ModTime(), fi.ModTime())
 }
