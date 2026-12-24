@@ -362,7 +362,7 @@ func TestMergeMain_TestFailureGoesBackToAgent(t *testing.T) {
 			if !strings.Contains(prompt, "测试失败") {
 				t.Errorf("feedback: %s", prompt)
 			}
-			_ = os.WriteFile(filepath.Join(wt, "a.txt"), []byte("fixed\n"), 0o644)
+			resolveWith(t, wt, "a.txt", "fixed\n")
 		}
 		return "ok"
 	})
@@ -529,8 +529,8 @@ func TestMergeMain_PathShapeConflicts(t *testing.T) {
 			e.git(wt, "mv", "tmp", "B.txt")
 		})
 		e.wantCompleted(e.merge())
-		if e.status() != "" || diskRel(e.dir, "B.txt") != "B.txt" {
-			t.Fatalf("status=%q name=%q", e.status(), diskRel(e.dir, "B.txt"))
+		if e.status() != "" || relOnDisk(e.dir, "B.txt") != "B.txt" {
+			t.Fatalf("status=%q name=%q", e.status(), relOnDisk(e.dir, "B.txt"))
 		}
 	})
 	t.Run("tracked file whose edit a filter hides", func(t *testing.T) {
@@ -884,9 +884,9 @@ func TestMergeMain_AgentResultChecks(t *testing.T) {
 				for _, line := range strings.Split(prompt, "\n") {
 					p := strings.TrimPrefix(line, "- ")
 					if strings.HasPrefix(p, "junk") {
-						_ = os.Remove(filepath.Join(wt, p))
+						e.git(wt, "rm", "-q", "-f", p)
 					} else if p == "c.txt" {
-						_ = os.WriteFile(filepath.Join(wt, p), []byte(mergeBody), 0o644)
+						resolveWith(t, wt, p, mergeBody)
 					}
 				}
 			}
@@ -908,7 +908,7 @@ func TestMergeMain_AgentResultChecks(t *testing.T) {
 			if n == 1 {
 				resolveWith(t, wt, "a.txt", "broken\n")
 			} else {
-				_ = os.WriteFile(filepath.Join(wt, "a.txt"), []byte("fixed\n"), 0o644)
+				resolveWith(t, wt, "a.txt", "fixed\n")
 			}
 			return "ok"
 		})
@@ -1140,8 +1140,8 @@ func TestMergeMain_RawFactsDecide(t *testing.T) {
 			_ = os.WriteFile(filepath.Join(wt, "sub", "foo.txt"), []byte("v2\n"), 0o644)
 		})
 		e.wantCompleted(e.merge())
-		if e.read("sub/foo.txt") != "v2\n" || diskRel(e.dir, "sub/foo.txt") != "sub/foo.txt" || e.status() != "" {
-			t.Fatalf("foo=%q rel=%q status=%q", e.read("sub/foo.txt"), diskRel(e.dir, "sub/foo.txt"), e.status())
+		if e.read("sub/foo.txt") != "v2\n" || relOnDisk(e.dir, "sub/foo.txt") != "sub/foo.txt" || e.status() != "" {
+			t.Fatalf("foo=%q rel=%q status=%q", e.read("sub/foo.txt"), relOnDisk(e.dir, "sub/foo.txt"), e.status())
 		}
 	})
 	t.Run("staged content survives a case rename", func(t *testing.T) {
@@ -1210,7 +1210,7 @@ func TestMergeMain_ConfirmationsAndTests(t *testing.T) {
 				return "keep"
 			}
 			resolveWith(t, wt, "a.txt", map[bool]string{true: "usable\n", false: "broken\n"}[n > 2])
-			_ = os.WriteFile(filepath.Join(wt, "c.txt"), []byte(fmt.Sprintf("adapted %d\n", n)), 0o644)
+			resolveWith(t, wt, "c.txt", fmt.Sprintf("adapted %d\n", n))
 			return "ok"
 		})
 		_, _ = e.s.workflows.store.update(e.id, 0, func(t *WorkflowTask) error {
@@ -1249,5 +1249,144 @@ func TestMergeMain_CleanupKeepsTakenOverWorktree(t *testing.T) {
 	}
 	if b, _ := os.ReadFile(filepath.Join(wt, "c.txt")); string(b) != "mine\n" {
 		t.Fatal("the worktree the user took over was deleted")
+	}
+}
+
+func relOnDisk(dir, p string) string { return (&wfDisk{dir: dir, lists: map[string][]string{}}).rel(p) }
+
+func TestMergeMain_OnlyStagedContentCounts(t *testing.T) {
+	t.Run("a test run rewrites a resolved file", func(t *testing.T) {
+		e := newMergeEnv(t, func(n int, wt, prompt string) string {
+			if n == 1 {
+				resolveWith(t, wt, "a.txt", "resolved\n")
+				_ = os.WriteFile(filepath.Join(wt, "a.txt"), []byte("TEST_FIXTURE\n"), 0o644)
+			} else if !strings.Contains(prompt, "没有 git add") {
+				t.Errorf("prompt=%s", prompt)
+			}
+			return "ok"
+		})
+		e.commitMain("a.txt", "main\n")
+		e.wantCompleted(e.merge())
+		if e.read("a.txt") != "resolved\n" {
+			t.Fatalf("a=%q", e.read("a.txt"))
+		}
+	})
+	t.Run("a clean filter on main does not rewrite merged files", func(t *testing.T) {
+		e := newMergeEnv(t, func(int, string, string) string { return "ok" })
+		e.commitMain(".gitattributes", "a.txt filter=strip\n")
+		e.git(e.dir, "config", "filter.strip.clean", "sed /^one/d")
+		e.wantCompleted(e.merge())
+		if got := e.git(e.dir, "show", "main:a.txt"); !strings.HasPrefix(got, "one\n") {
+			t.Fatalf("committed=%q", got)
+		}
+	})
+	t.Run("ignored leftovers do not fake a pass", func(t *testing.T) {
+		e := newMergeEnv(t, func(int, string, string) string { return "ok" })
+		_, _ = e.s.workflows.store.update(e.id, 0, func(t *WorkflowTask) error {
+			t.RoleConfig.TestSteps = []CommandStep{{Argv: []string{"sh", "-c", "test -e out.bin && exit 0; echo partial > out.bin; exit 1"}, TimeoutSeconds: 10}}
+			return nil
+		})
+		e.commitMain(".gitignore", "out.bin\n")
+		if tk := e.merge(); tk.Status != wfTaskAwaitingMerge || !strings.Contains(tk.LastError, "测试失败") {
+			t.Fatalf("status=%s err=%q", tk.Status, tk.LastError)
+		}
+	})
+}
+
+func TestMergeMain_WorktreeLayerKeepsReverts(t *testing.T) {
+	// 暂存了和任务相同的修改，又在磁盘上改了回去：合入后磁盘上仍然是改回去的样子
+	e := newMergeEnv(t, nil)
+	e.write("a.txt", strings.Replace(strings.Replace(mergeBody, "1\n", "one\n", 1), "9\n", "stage\n", 1))
+	e.git(e.dir, "add", "a.txt")
+	want := strings.Replace(mergeBody, "9\n", "stage\n", 1)
+	e.write("a.txt", want)
+	e.wantCompleted(e.merge())
+	if e.status() != "MM a.txt" || e.read("a.txt") != want {
+		t.Fatalf("status=%q a=%q", e.status(), e.read("a.txt"))
+	}
+}
+
+func TestMergeMain_CaseAliases(t *testing.T) {
+	fold := func(e *mergeEnv) {
+		if _, err := os.Stat(filepath.Join(e.dir, "A.TXT")); err != nil {
+			t.Skip("case-sensitive filesystem")
+		}
+	}
+	t.Run("already renamed on disk", func(t *testing.T) {
+		e := newMergeEnv(t, nil)
+		fold(e)
+		e.changeInt(func(wt string) {
+			e.git(wt, "mv", "b.txt", "tmp")
+			e.git(wt, "mv", "tmp", "B.txt")
+		})
+		if err := os.Rename(filepath.Join(e.dir, "b.txt"), filepath.Join(e.dir, "B.txt")); err != nil {
+			t.Fatal(err)
+		}
+		e.wantCompleted(e.merge())
+		if e.read("B.txt") != mergeBody || e.status() != "" {
+			t.Fatalf("status=%q", e.status())
+		}
+	})
+	t.Run("branch checked out under another case", func(t *testing.T) {
+		e := newMergeEnv(t, nil)
+		fold(e)
+		e.git(e.dir, "switch", "-q", "-c", "other")
+		e.git(e.dir, "switch", "-q", "Main")
+		e.refused("只差大小写")
+	})
+}
+
+func TestMergeMain_EmptyDirInTheWay(t *testing.T) {
+	e := newMergeEnv(t, nil)
+	_ = os.MkdirAll(filepath.Join(e.dir, "new.txt"), 0o755)
+	e.wantCompleted(e.merge())
+	if e.read("new.txt") != "new\n" {
+		t.Fatal("new.txt missing")
+	}
+}
+
+func TestMergeMain_TakenOverMergeWorktree(t *testing.T) {
+	var e *mergeEnv
+	var scene string
+	started, release := make(chan struct{}), make(chan struct{})
+	e = newMergeEnv(t, func(n int, wt, _ string) string {
+		scene = wt
+		close(started)
+		<-release
+		return "ok"
+	})
+	e.commitMain("a.txt", "main\n")
+	e.git(e.dir, "checkout", "-q", "-b", "elsewhere")
+	if _, err := e.s.workflows.mergeMain(context.Background(), e.id, MergeMainReq{}); err != nil {
+		t.Fatal(err)
+	}
+	<-started
+	e.git(scene, "merge", "--abort")
+	e.git(scene, "switch", "-q", "main")
+	_ = os.WriteFile(filepath.Join(scene, "manual.txt"), []byte("by hand\n"), 0o644)
+	time.AfterFunc(50*time.Millisecond, func() { close(release) })
+	if _, err := e.s.workflows.controlTask(e.id, "stop_merge"); err != nil {
+		t.Fatal(err)
+	}
+	warn, err := e.s.workflows.deleteTask(context.Background(), e.id, true)
+	if err != nil || !strings.Contains(warn, filepath.Base(scene)) {
+		t.Fatalf("warn=%q err=%v", warn, err)
+	}
+	if _, err := os.Stat(filepath.Join(scene, "manual.txt")); err != nil {
+		t.Fatal("the user's worktree was deleted")
+	}
+}
+
+func TestSnapshotRejectsFilesThatChangedSincePlanning(t *testing.T) {
+	e := newMergeEnv(t, nil)
+	g, ctx := e.s.workflows.git, context.Background()
+	e.write("a.txt", "v1\n")
+	pl, err := g.planLanding(ctx, e.dir, e.task().BaseSHA, e.task().IntegrationSHA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.write("a.txt", "v2\n")
+	if _, err := g.snapshotWip(ctx, e.dir, e.task().BaseSHA, "merge1", pl); !errors.Is(err, errWfBaseMoved) {
+		t.Fatalf("err=%v", err)
 	}
 }

@@ -881,7 +881,7 @@ func (g *wfGitManager) ownPathsAfterSync(ctx context.Context, repoDir, integrati
 
 // cleanupTaskNamespace 仅清理本任务的 .rc-worktrees/<project>/<short> 与 wf/<short>/* 分支，
 // 绝不调用全局 git worktree prune；若某个 worktree remove 失败，严禁暴力 os.RemoveAll 整个目录。
-// keepManual 为真时保留可能被用户接手过的目录：合入失败留下的 _merge-* 现场，以及被切到任务以外分支上的 worktree。
+// 被切到任务以外分支上的 worktree 是用户接手了，任何时候都不删；keepManual 为真时合入失败留下的 _merge-* 现场也保留。
 func (g *wfGitManager) cleanupTaskNamespace(ctx context.Context, rcRoot, repoDir, project, taskShort string, keepManual bool) error {
 	mu := g.repoLock(repoDir)
 	mu.Lock()
@@ -901,7 +901,7 @@ func (g *wfGitManager) cleanupTaskNamespace(ctx context.Context, rcRoot, repoDir
 				continue
 			}
 			wtPath := filepath.Join(base, de.Name())
-			if keepManual && (strings.HasPrefix(de.Name(), wfMergeDirPrefix) || foreign[evalCleanPath(wtPath)]) {
+			if foreign[evalCleanPath(wtPath)] || keepManual && strings.HasPrefix(de.Name(), wfMergeDirPrefix) {
 				allRemoved = false
 				errs = append(errs, "可能有你手工处理过的内容，没有删除 "+wtPath)
 				continue

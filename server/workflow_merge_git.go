@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"os"
@@ -52,13 +51,27 @@ func (g *wfGitManager) createMergeWorktree(ctx context.Context, rcRoot, repoDir,
 	return wtDir, nil
 }
 
-// removeMergeWorktree 合入成功后删掉这次建的合入 worktree。以前失败留下的现场不动，里面可能有人工改动。
+// removeMergeWorktree 删掉这次建的合入 worktree。已经被用户切到别的分支接手的不删。
 func (g *wfGitManager) removeMergeWorktree(ctx context.Context, repoDir, wtDir string) error {
 	mu := g.repoLock(repoDir)
 	mu.Lock()
 	defer mu.Unlock()
+	if err := g.stillOurs(ctx, wtDir); err != nil {
+		return err
+	}
 	_, err := wfGitCmd(ctx, repoDir, "worktree", "remove", "--force", wtDir)
 	return err
+}
+
+// stillOurs 合入 worktree 由引擎以 detached HEAD 独占；停在某个分支上说明用户接手了，不能再重置或删除。
+func (g *wfGitManager) stillOurs(ctx context.Context, wtDir string) error {
+	if !strings.HasPrefix(filepath.Base(wtDir), wfMergeDirPrefix) {
+		return fmt.Errorf("%s 不是合入 worktree", wtDir)
+	}
+	if out, err := wfGitCmd(ctx, wtDir, "symbolic-ref", "--short", "-q", "HEAD"); err == nil {
+		return fmt.Errorf("合入 worktree %s 被切到了 %s 分支，已保留，不再改动", wtDir, strings.TrimSpace(out))
+	}
+	return nil
 }
 
 // mergeInto 在合入 worktree 里切到最新主线并并入 other，停在提交之前（提交由引擎用最终的文件树来造）。
@@ -81,9 +94,13 @@ func (g *wfGitManager) squashInto(ctx context.Context, wtDir, baseSHA, from, tre
 	return g.pick(ctx, wtDir, from, tree)
 }
 
-// pick 把「from→tree」的差异三方合并到 worktree 当前提交上，不提交。
+// pick 把「from→tree」的差异三方合并到 worktree 当前提交上，不提交。from、tree 都是树。
 func (g *wfGitManager) pick(ctx context.Context, wtDir, from, tree string) (conflicts []string, err error) {
-	layer, err := g.commitTree(ctx, wtDir, tree, "rcweb: 待套用的改动", from)
+	start, err := g.commitTree(ctx, wtDir, from, "rcweb: 起点")
+	if err != nil {
+		return nil, err
+	}
+	layer, err := g.commitTree(ctx, wtDir, tree, "rcweb: 待套用的改动", start)
 	if err != nil {
 		return nil, err
 	}
@@ -112,9 +129,9 @@ func (g *wfGitManager) conflictsOr(ctx context.Context, wtDir string, gitErr err
 	return conflicts, nil
 }
 
-// worktreeTree 把合入 worktree 当前的内容写成一棵树，不动它的索引。
-// tracked 为真时只算已跟踪的文件；否则也含未跟踪的（被忽略的除外，但 force 里的一定算）。
-func (g *wfGitManager) worktreeTree(ctx context.Context, wtDir string, tracked bool, force ...string) (string, error) {
+// indexTree 把合入 worktree 的索引写成一棵树，without 里的路径不算（还有冲突的条目写不成树）。
+// 只认索引：git 合并出来的条目和子代理 git add 过的内容。磁盘上测试改写的、过滤器会改写的都不算数。
+func (g *wfGitManager) indexTree(ctx context.Context, wtDir string, without []string) (string, error) {
 	index, err := g.gitPath(ctx, wtDir, "index")
 	if err != nil {
 		return "", err
@@ -128,21 +145,8 @@ func (g *wfGitManager) worktreeTree(ctx context.Context, wtDir string, tracked b
 	if err := copyFile(index, filepath.Join(tmp, "index")); err != nil {
 		return "", err
 	}
-	mode := "-A"
-	if tracked {
-		mode = "-u"
-	}
-	if _, err := wfGitCmdEnv(ctx, wtDir, env, "add", mode); err != nil {
-		return "", err
-	}
-	var in bytes.Buffer
-	for _, p := range force {
-		if st, _ := stateIn(wtDir, p); st != "" && st != diskDir {
-			in.WriteString(p + "\x00")
-		}
-	}
-	if in.Len() > 0 {
-		if _, err := wfGitIO(ctx, wtDir, env, in.Bytes(), "update-index", "--add", "-z", "--stdin"); err != nil {
+	if len(without) > 0 {
+		if err := g.setEntries(ctx, wtDir, env, without, nil); err != nil {
 			return "", err
 		}
 	}
@@ -150,18 +154,24 @@ func (g *wfGitManager) worktreeTree(ctx context.Context, wtDir string, tracked b
 	return strings.TrimSpace(out), err
 }
 
-// takeVersion 用 tree 里的版本解决 path 的冲突；tree 里没有就删掉。
-func (g *wfGitManager) takeVersion(ctx context.Context, wtDir, tree, path string) error {
-	have, err := g.treeEntries(ctx, wtDir, tree, []string{path})
-	if err != nil {
-		return err
+// unstaged 磁盘上有、但没进索引的内容：没暂存的修改和未跟踪文件，带上当时的状态。
+func (g *wfGitManager) unstaged(ctx context.Context, wtDir string) (map[string]diskState, error) {
+	res := map[string]diskState{}
+	for _, args := range [][]string{{"diff-files", "--name-only", "-z"}, {"ls-files", "--others", "--exclude-standard", "-z"}} {
+		if args[0] == "diff-files" {
+			_, _ = wfGitCmd(ctx, wtDir, "update-index", "-q", "--refresh")
+		}
+		out, err := wfGitIO(ctx, wtDir, nil, nil, args...)
+		if err != nil {
+			return nil, err
+		}
+		for _, p := range splitNul(out) {
+			if res[p], err = readDiskState(filepath.Join(wtDir, p)); err != nil {
+				return nil, err
+			}
+		}
 	}
-	if _, ok := have[path]; !ok {
-		_, err = wfGitCmd(ctx, wtDir, "--literal-pathspecs", "rm", "-q", "-f", "--ignore-unmatch", "--", path)
-		return err
-	}
-	_, err = wfGitCmd(ctx, wtDir, "--literal-pathspecs", "checkout", tree, "--", path)
-	return err
+	return res, nil
 }
 
 // takeBinary path 是二进制冲突时保留被套用的那一方（用户的版本）并返回 true。
@@ -199,19 +209,11 @@ func (g *wfGitManager) takeBinary(ctx context.Context, wtDir, path string) (bool
 	return true, err
 }
 
-// replayTree 在合入 worktree 里把「base→tree」的改动三方合并到 merged 上。有冲突时保留现场并返回冲突文件。
-func (g *wfGitManager) replayTree(ctx context.Context, wtDir, merged, base, tree string) (conflicts []string, err error) {
-	if err := g.resetWorktree(ctx, wtDir, merged); err != nil {
-		return nil, err
-	}
-	return g.pick(ctx, wtDir, base, tree)
-}
-
 // resetWorktree 把合入 worktree 还原成 sha 的样子。被忽略的文件（依赖目录之类）默认留着，传 -x 一起清。
 // 只用于引擎自己建的合入 worktree。
 func (g *wfGitManager) resetWorktree(ctx context.Context, wtDir, sha string, clean ...string) error {
-	if !strings.HasPrefix(filepath.Base(wtDir), wfMergeDirPrefix) {
-		return fmt.Errorf("拒绝重置非合入 worktree: %s", wtDir)
+	if err := g.stillOurs(ctx, wtDir); err != nil {
+		return err
 	}
 	if _, err := wfGitCmd(ctx, wtDir, wfMergeIdentity("checkout", "-q", "-f", "--detach", sha)...); err != nil {
 		return err

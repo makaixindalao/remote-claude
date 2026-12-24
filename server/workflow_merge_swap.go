@@ -59,12 +59,50 @@ func readDiskState(full string) (diskState, error) {
 	return diskState(kind + hex.EncodeToString(h.Sum(nil))), nil
 }
 
-// stateIn dir 下 path 的状态。上级目录被换成软链时按不存在算：那边的文件不属于这个工作区（git 也这样认定）。
-func stateIn(dir, path string) (diskState, error) {
-	if linkedParent(dir, path) != "" {
+// wfDisk 一个工作区的磁盘视图。目录列表有缓存，只在一次规划里用。
+type wfDisk struct {
+	dir   string
+	lists map[string][]string
+}
+
+// rel p 在磁盘上真实的相对路径。不区分大小写的磁盘上，每一级都可能和访问用的名字不同。
+func (d *wfDisk) rel(p string) string {
+	real := ""
+	for _, name := range strings.Split(p, "/") {
+		list, ok := d.lists[real]
+		if !ok {
+			entries, _ := os.ReadDir(filepath.Join(d.dir, real))
+			for _, de := range entries {
+				list = append(list, de.Name())
+			}
+			d.lists[real] = list
+		}
+		found := name
+		for _, n := range list {
+			if n == name {
+				found = name
+				break
+			}
+			if strings.EqualFold(n, name) {
+				found = n
+			}
+		}
+		real = filepath.Join(real, found)
+	}
+	return real
+}
+
+// state p 的状态，名字要一字不差才算存在。上级目录被换成软链时按不存在算：
+// 那边的文件不属于这个工作区（git 也这样认定）。
+func (d *wfDisk) state(p string) (diskState, error) {
+	if linkedParent(d.dir, p) != "" {
 		return "", nil
 	}
-	return readDiskState(filepath.Join(dir, path))
+	st, err := readDiskState(filepath.Join(d.dir, p))
+	if err != nil || st == "" || d.rel(p) != p {
+		return "", err
+	}
+	return st, nil
 }
 
 // linkedParent path 的上级目录里是软链的那一级；没有则返回空串。
@@ -96,8 +134,8 @@ func exchangePaths(a, b string) error {
 		return err
 	}
 	if err := placeNew(a, b); err != nil {
-		if perr := placeNew(tmp, b); perr != nil && !os.IsExist(perr) {
-			return fmt.Errorf("%s 没能放回原处，内容在 %s: %w", b, tmp, perr)
+		if perr := placeNew(tmp, b); perr != nil {
+			return fmt.Errorf("%s 没能放回原处，内容在 %s: %w", b, tmp, errors.New(perr.Error()))
 		}
 		return err
 	}
@@ -240,6 +278,9 @@ func (s *wfSwapSet) apply() error {
 			if linkedParent(s.dir, w.path) != "" {
 				return errors.Join(fmt.Errorf("更新 %s: %w", w.path, errWfRaced), s.undo())
 			}
+			if w.late {
+				_ = syscall.Rmdir(filepath.Join(s.dir, w.path)) // 位置上剩一个空目录时先挪开
+			}
 			if err := swapPath(filepath.Join(s.dir, w.path), s.at("new", w.path), s.at("old", w.id), w.want, w.next); err != nil {
 				s.keep = s.keep || !errors.Is(err, errWfRaced)
 				return errors.Join(fmt.Errorf("更新 %s: %w", w.path, err), s.undo())
@@ -295,4 +336,39 @@ func (s *wfSwapSet) lateWrites() []string {
 		}
 	}
 	return res
+}
+
+// copyEntry 把一个文件或软链原样复制到 dst。
+func copyEntry(src, dst string) error {
+	fi, err := os.Lstat(src)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		target, err := os.Readlink(src)
+		if err != nil {
+			return err
+		}
+		return os.Symlink(target, dst)
+	}
+	return copyFile(src, dst)
+}
+
+// copyFile 复制内容、权限和修改时间。
+func copyFile(src, dst string) error {
+	fi, err := os.Stat(src)
+	if err != nil {
+		return err
+	}
+	b, err := os.ReadFile(src)
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(dst, b, fi.Mode().Perm()); err != nil {
+		return err
+	}
+	return os.Chtimes(dst, fi.ModTime(), fi.ModTime())
 }

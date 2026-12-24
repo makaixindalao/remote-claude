@@ -44,11 +44,10 @@ var errWfBaseMoved = errors.New("主线或主工作区在合入期间有变动")
 type wfWip struct {
 	Base  string
 	Paths []string
-	Raw   string            // 工作区文件的原始字节，不经过任何过滤器；用于备份和核对有没有再被改过
-	Work  string            // 工作区内容按 git 规则转换后的树，用于三方合并
-	Index string            // 暂存区内容
-	Ref   string            // 备份引用：树是工作区原样，第二父提交是暂存区，第一父提交是当时的主线
-	Moved map[string]string // 被合入改了名的路径：新路径 -> 旧路径
+	Raw   string // 工作区文件的原始字节，不经过任何过滤器；用于备份和核对有没有再被改过
+	Work  string // 工作区内容按 git 规则转换后的树，用于三方合并
+	Index string // 暂存区内容
+	Ref   string // 备份引用：树是工作区原样，第二父提交是暂存区，第一父提交是当时的主线
 }
 
 // wfWipCarry 已经套到 Merged 上的未提交改动。Work、Index 分别是落地后工作区和暂存区该有的树。
@@ -100,7 +99,8 @@ func (g *wfGitManager) gitPath(ctx context.Context, dir, name string) (string, e
 	return filepath.Join(evalCleanPath(filepath.Dir(p)), filepath.Base(p)), nil
 }
 
-// checkouts 检出了 branch 的全部工作区。
+// checkouts 检出了 branch 的全部工作区。不区分大小写的磁盘上，HEAD 写成 Main 也能指到 main，
+// git 自己不认为它检出了 main，这种现场没法可靠同步，直接报错。
 func (g *wfGitManager) checkouts(ctx context.Context, repoDir, branch string) ([]string, error) {
 	out, err := wfGitIO(ctx, repoDir, nil, nil, "worktree", "list", "--porcelain")
 	if err != nil {
@@ -111,8 +111,14 @@ func (g *wfGitManager) checkouts(ctx context.Context, repoDir, branch string) ([
 	for _, line := range strings.Split(out, "\n") {
 		if p, ok := strings.CutPrefix(line, "worktree "); ok {
 			cur = p
-		} else if line == "branch refs/heads/"+branch && isDir(cur) {
-			res = append(res, cur)
+		} else if b, ok := strings.CutPrefix(line, "branch refs/heads/"); ok && isDir(cur) {
+			if b == branch {
+				res = append(res, cur)
+			} else if strings.EqualFold(b, branch) {
+				if fold, _ := wfGitCmd(ctx, repoDir, "config", "--type=bool", "core.ignoreCase"); strings.TrimSpace(fold) == "true" {
+					return nil, fmt.Errorf("工作区 %s 检出的分支写成了 %s，和 %s 只差大小写，请先执行 git switch %s 再合入", cur, b, branch, branch)
+				}
+			}
 		}
 	}
 	return res, nil
@@ -389,42 +395,6 @@ func (g *wfGitManager) materialize(ctx context.Context, dir, tree string, paths 
 	return err
 }
 
-// rawEntries paths 在磁盘上的原始内容，写入对象库，不经过过滤器。
-func (g *wfGitManager) rawEntries(ctx context.Context, dir string, paths []string) (wfEntries, error) {
-	res := wfEntries{}
-	for _, p := range paths {
-		full := filepath.Join(dir, p)
-		st, err := stateIn(dir, p)
-		if err != nil {
-			return nil, err
-		}
-		var e wfTreeEntry
-		switch {
-		case st == "":
-			continue
-		case strings.HasPrefix(string(st), "l:"):
-			out, err := wfGitIO(ctx, dir, nil, []byte(strings.TrimPrefix(string(st), "l:")), "hash-object", "-w", "--stdin")
-			if err != nil {
-				return nil, err
-			}
-			e = wfTreeEntry{"120000", strings.TrimSpace(out)}
-		case strings.HasPrefix(string(st), "f:"), strings.HasPrefix(string(st), "x:"):
-			out, err := wfGitCmd(ctx, dir, "hash-object", "-w", "--no-filters", "--", full)
-			if err != nil {
-				return nil, err
-			}
-			e = wfTreeEntry{"100644", strings.TrimSpace(out)}
-			if st[0] == 'x' {
-				e.mode = "100755"
-			}
-		default:
-			return nil, fmt.Errorf("%s 不是普通文件，引擎没法保留它的改动，请先提交或移走再合入", p)
-		}
-		res[p] = e
-	}
-	return res, nil
-}
-
 // wfLandPlan 落地涉及的全部路径，以及它们在主线、合入结果、暂存区和磁盘上的样子。
 type wfLandPlan struct {
 	paths               []string // 合入改到的路径，不含子模块
@@ -439,7 +409,7 @@ type wfLandPlan struct {
 // planLanding 比对每个要改的路径。与主线版本一致（只差换行也算）或已经是合入后内容的不用管，其余都是未提交改动。
 // 引擎没法稳妥处理的情况直接说明原因。
 func (g *wfGitManager) planLanding(ctx context.Context, dir, base, merged string) (*wfLandPlan, error) {
-	pl := &wfLandPlan{base: wfEntries{}, merged: wfEntries{}, index: wfEntries{}, disk: map[string]diskState{}, late: map[string]bool{}, moved: map[string]string{}}
+	pl := &wfLandPlan{base: wfEntries{}, merged: wfEntries{}, index: wfEntries{}, disk: map[string]diskState{}, late: map[string]bool{}}
 	out, err := wfGitIO(ctx, dir, nil, nil, "diff-tree", "-r", "-z", "--raw", "--no-renames", "--no-abbrev", base, merged)
 	if err != nil {
 		return nil, err
@@ -490,9 +460,10 @@ func (g *wfGitManager) planLanding(ctx context.Context, dir, base, merged string
 	if err := g.materialize(ctx, dir, merged, pl.paths, filepath.Join(tmp, "merged")); err != nil {
 		return nil, err
 	}
+	disk := &wfDisk{dir: dir, lists: map[string][]string{}}
 	dirty := map[string]bool{}
 	for _, p := range pl.paths {
-		if pl.disk[p], err = stateIn(dir, p); err != nil {
+		if pl.disk[p], err = disk.state(p); err != nil {
 			return nil, err
 		}
 		if pl.merged[p].sha == "" && (pl.disk[p] == diskDir || pl.index[p].sha == "") {
@@ -510,7 +481,7 @@ func (g *wfGitManager) planLanding(ctx context.Context, dir, base, merged string
 		clean := pl.index[p] == pl.base[p] && (same["base"] || same["merged"]) || pl.index[p] == pl.merged[p] && same["merged"]
 		dirty[p] = !clean
 	}
-	if err := g.checkShapes(ctx, dir, pl, allIndex, dirty); err != nil {
+	if err := g.checkShapes(ctx, disk, pl, allIndex, dirty); err != nil {
 		return nil, err
 	}
 	for _, p := range pl.paths {
@@ -527,11 +498,7 @@ func (g *wfGitManager) planLanding(ctx context.Context, dir, base, merged string
 		return nil, err
 	}
 	for f := splitNul(out); len(f) >= 3; f = f[3:] {
-		if !dirty[f[1]] {
-			continue
-		}
-		pl.moved[f[2]] = f[1]
-		if !dirty[f[2]] {
+		if dirty[f[1]] && !dirty[f[2]] {
 			dirty[f[2]] = true
 			pl.wip = append(pl.wip, f[2])
 		}
@@ -589,13 +556,12 @@ func (g *wfGitManager) readIndex(ctx context.Context, dir, base string) (wfEntri
 }
 
 // checkShapes 处理路径之间的占位关系：目录变文件、文件变目录、只改大小写。
-func (g *wfGitManager) checkShapes(ctx context.Context, dir string, pl *wfLandPlan, allIndex wfEntries, dirty map[string]bool) error {
+func (g *wfGitManager) checkShapes(ctx context.Context, disk *wfDisk, pl *wfLandPlan, allIndex wfEntries, dirty map[string]bool) error {
+	dir := disk.dir
 	leaving := map[string]bool{} // 合入后不再存在、且没有未提交改动的路径
-	folded := map[string]string{}
 	for _, p := range pl.paths {
 		if pl.merged[p].sha == "" && !dirty[p] {
 			leaving[p] = true
-			folded[strings.ToLower(p)] = p
 		}
 	}
 	for _, p := range pl.paths {
@@ -604,38 +570,39 @@ func (g *wfGitManager) checkShapes(ctx context.Context, dir string, pl *wfLandPl
 		}
 		for d := filepath.Dir(p); d != "."; d = filepath.Dir(d) {
 			if st, _ := readDiskState(filepath.Join(dir, d)); st != "" && st != diskDir {
-				if !leaving[diskRel(dir, d)] {
+				if !leaving[disk.rel(d)] {
 					return fmt.Errorf("主工作区的文件 %s 占用了合入要新建的目录，请先提交或移走再合入", d)
 				}
 				pl.late[p] = true
 			}
 		}
-		if pl.disk[p] == "" || pl.base[p].sha != "" && pl.disk[p] != diskDir {
-			continue
-		}
-		if pl.disk[p] == diskDir {
-			if pl.base[p].sha != "" {
-				return fmt.Errorf("%s 在主工作区里被换成了目录，不是普通文件，请先提交或移走再合入", p)
-			}
-			out, err := wfGitIO(ctx, dir, nil, nil, "--literal-pathspecs", "ls-files", "--cached", "--others", "-z", "--", diskRel(dir, p))
-			if err != nil {
-				return err
-			}
-			for _, own := range splitNul(out) {
-				if !leaving[own] {
-					return fmt.Errorf("合入要把目录 %s 换成文件，但里面有没提交的内容（%s），请先移走再合入", p, own)
+		alias := disk.rel(p)
+		if alias != p {
+			// 只差大小写的另一个文件占着位置。它要是正好被合入改名走，等旧名删掉再放新名；否则是用户自己的文件
+			if st, _ := readDiskState(filepath.Join(dir, alias)); st != "" && st != diskDir {
+				if !leaving[alias] {
+					return fmt.Errorf("主工作区的 %s 和合入要写的 %s 只差大小写，在这块磁盘上是同一个文件，请先提交或移走再合入", alias, p)
 				}
+				pl.late[p] = true
+				continue
 			}
-			pl.disk[p], pl.late[p], dirty[p] = "", true, false
+		}
+		if st, _ := readDiskState(filepath.Join(dir, alias)); st != diskDir {
 			continue
 		}
-		if alias := diskRel(dir, p); alias != p {
-			if folded[strings.ToLower(p)] != alias {
-				return fmt.Errorf("主工作区的 %s 和合入要新增的 %s 只差大小写，在这块磁盘上是同一个文件，请先提交或移走再合入", alias, p)
-			}
-			// 只改大小写的改名：旧名删掉后再建新名。磁盘上这份是旧名的，暂存区有没有改动另算
-			pl.disk[p], pl.late[p], dirty[p] = "", true, pl.index[p] != pl.base[p] && pl.index[p] != pl.merged[p]
+		if pl.base[p].sha != "" {
+			return fmt.Errorf("%s 在主工作区里被换成了目录，不是普通文件，请先提交或移走再合入", p)
 		}
+		out, err := wfGitIO(ctx, dir, nil, nil, "--literal-pathspecs", "ls-files", "--cached", "--others", "-z", "--", alias)
+		if err != nil {
+			return err
+		}
+		for _, own := range splitNul(out) {
+			if !leaving[own] {
+				return fmt.Errorf("合入要把目录 %s 换成文件，但里面有没提交的内容（%s），请先移走再合入", p, own)
+			}
+		}
+		pl.disk[p], pl.late[p], dirty[p] = "", true, pl.index[p] != pl.base[p] && pl.index[p] != pl.merged[p]
 	}
 	// 合入后的索引里不能既有 d 又有 d/x：用户暂存的新文件可能正好占位
 	after := map[string]bool{}
@@ -658,41 +625,78 @@ func (g *wfGitManager) checkShapes(ctx context.Context, dir string, pl *wfLandPl
 	return nil
 }
 
-// diskRel p 在磁盘上真实的相对路径。不区分大小写的磁盘上，每一级都可能和访问用的名字不同。
-func diskRel(dir, p string) string {
-	real := ""
-	for _, name := range strings.Split(p, "/") {
-		entries, _ := os.ReadDir(filepath.Join(dir, real))
-		found := name
-		for _, de := range entries {
-			if de.Name() == name {
-				found = name
-				break
-			}
-			if strings.EqualFold(de.Name(), name) {
-				found = de.Name()
-			}
-		}
-		real = filepath.Join(real, found)
-	}
-	return real
-}
-
 // snapshotWip 记录并备份未提交改动。只写对象库和 refs/rcweb/wip/，不动工作区和暂存区。
+// 先把文件各复制一份，之后的备份、合并都用副本；副本与规划时看到的不一致就重来，
+// 这样「备份的」「套到合入结果上的」和「换入时核对的」一定是同一份内容。
 func (g *wfGitManager) snapshotWip(ctx context.Context, dir, base, taskShort string, pl *wfLandPlan) (*wfWip, error) {
-	raw, err := g.rawEntries(ctx, dir, pl.wip)
+	tmp, err := os.MkdirTemp("", "rcweb-wip-*")
 	if err != nil {
 		return nil, err
 	}
-	w := &wfWip{Base: base, Paths: pl.wip, Moved: pl.moved}
-	if w.Raw, err = g.treeWith(ctx, dir, base, pl.wip, raw); err != nil {
+	defer os.RemoveAll(tmp)
+	raw, work := wfEntries{}, wfEntries{}
+	var present []string
+	for _, p := range pl.wip {
+		st := pl.disk[p]
+		if st == "" {
+			continue
+		}
+		if st == diskDir || strings.HasPrefix(string(st), "other:") {
+			return nil, fmt.Errorf("%s 不是普通文件，引擎没法保留它的改动，请先提交或移走再合入", p)
+		}
+		copied := filepath.Join(tmp, "copy", p)
+		if err := copyEntry(filepath.Join(dir, p), copied); err != nil {
+			return nil, errWfBaseMoved
+		}
+		if got, err := readDiskState(copied); err != nil || got != st {
+			return nil, errWfBaseMoved
+		}
+		present = append(present, p)
+		if target, ok := strings.CutPrefix(string(st), "l:"); ok {
+			out, err := wfGitIO(ctx, dir, nil, []byte(target), "hash-object", "-w", "--stdin")
+			if err != nil {
+				return nil, err
+			}
+			raw[p] = wfTreeEntry{"120000", strings.TrimSpace(out)}
+			work[p] = raw[p]
+			continue
+		}
+		mode := "100644"
+		if st[0] == 'x' {
+			mode = "100755"
+		}
+		out, err := wfGitCmd(ctx, dir, "hash-object", "-w", "--no-filters", "--", copied)
+		if err != nil {
+			return nil, err
+		}
+		raw[p] = wfTreeEntry{mode, strings.TrimSpace(out)}
+		if out, err = wfGitCmd(ctx, dir, "hash-object", "-w", "--path="+p, "--", copied); err != nil {
+			return nil, err
+		}
+		work[p] = wfTreeEntry{mode, strings.TrimSpace(out)}
+	}
+	w := &wfWip{Base: base, Paths: pl.wip}
+	for _, t := range []struct {
+		out     *string
+		entries wfEntries
+	}{{&w.Raw, raw}, {&w.Index, pl.index}, {&w.Work, work}} {
+		if *t.out, err = g.treeWith(ctx, dir, base, pl.wip, t.entries); err != nil {
+			return nil, err
+		}
+	}
+	// 转换会丢内容的文件（clean 过滤器）没法经三方合并再原样写回，说明原因让用户处理
+	if err := g.materialize(ctx, dir, w.Work, present, filepath.Join(tmp, "back")); err != nil {
 		return nil, err
 	}
-	if w.Index, err = g.treeWith(ctx, dir, base, pl.wip, pl.index); err != nil {
-		return nil, err
-	}
-	if w.Work, err = g.normalizedTree(ctx, dir, base, pl.wip, raw); err != nil {
-		return nil, err
+	for _, p := range present {
+		was, back := filepath.Join(tmp, "copy", p), filepath.Join(tmp, "back", p)
+		a, b := pl.disk[p], diskState("")
+		if b, err = readDiskState(back); err != nil {
+			return nil, err
+		}
+		if a != b && (b == "" || a[0] != b[0] || a[0] == 'l' || !sameButEOL(was, back)) {
+			return nil, fmt.Errorf("%s 经过 git 的过滤器转换后内容会变，引擎没法原样保留它的未提交改动，请先提交或移走再合入", p)
+		}
 	}
 	idxCommit, err := g.commitTree(ctx, dir, w.Index, "rcweb: 合入前的暂存区", base)
 	if err != nil {
@@ -708,49 +712,6 @@ func (g *wfGitManager) snapshotWip(ctx context.Context, dir, base, taskShort str
 		return nil, err
 	}
 	return w, nil
-}
-
-// normalizedTree 工作区内容按 git add 的规则转换后的树。转换会丢内容的文件（clean 过滤器）
-// 没法经三方合并再原样写回，直接说明原因让用户处理。
-func (g *wfGitManager) normalizedTree(ctx context.Context, dir, base string, paths []string, raw wfEntries) (string, error) {
-	var present []string
-	var in bytes.Buffer
-	for _, p := range paths {
-		if _, ok := raw[p]; ok {
-			present = append(present, p)
-			in.WriteString(p + "\x00")
-		}
-	}
-	tree, err := g.withIndex(ctx, dir, base, func(env []string) error {
-		if err := g.setEntries(ctx, dir, env, paths, nil); err != nil || len(present) == 0 {
-			return err
-		}
-		_, err := wfGitIO(ctx, dir, env, in.Bytes(), "update-index", "--add", "-z", "--stdin")
-		return err
-	})
-	if err != nil {
-		return "", err
-	}
-	tmp, err := os.MkdirTemp("", "rcweb-back-*")
-	if err != nil {
-		return "", err
-	}
-	defer os.RemoveAll(tmp)
-	if err := g.materialize(ctx, dir, tree, present, tmp); err != nil {
-		return "", err
-	}
-	for _, p := range present {
-		was, back := filepath.Join(dir, p), filepath.Join(tmp, p)
-		a, err1 := readDiskState(was)
-		b, err2 := readDiskState(back)
-		if err := errors.Join(err1, err2); err != nil {
-			return "", err
-		}
-		if a != b && (a == "" || b == "" || a[0] != b[0] || a[0] == 'l' || !sameButEOL(was, back)) {
-			return "", fmt.Errorf("%s 经过 git 的过滤器转换后内容会变，引擎没法原样保留它的未提交改动，请先提交或移走再合入", p)
-		}
-	}
-	return tree, nil
 }
 
 // commitTree 直接用树造提交：不跑钩子、不签名，也不碰任何工作区。
@@ -862,6 +823,9 @@ func (g *wfGitManager) landOnBase(parent context.Context, repoDir, baseBranch, b
 	}
 	if len(pl.wip) > 0 {
 		wip, err := g.snapshotWip(ctx, dir, base, taskShort, pl)
+		if errors.Is(err, errWfBaseMoved) {
+			return res, err
+		}
 		if err != nil {
 			return res, fmt.Errorf("备份主工作区未提交改动失败: %w", err)
 		}
@@ -878,9 +842,7 @@ func (g *wfGitManager) landOnBase(parent context.Context, repoDir, baseBranch, b
 		res.CarryUsed = true
 	}
 
-	if left := g.leftoverStages(dir); len(left) > 0 {
-		res.Note = "之前有合入被强行中断或没能完全撤回，当时换出来的文件还在 " + strings.Join(left, ", ") + "，确认不需要后可以删掉"
-	}
+	res.Note = g.leftoverNote(dir)
 	set, err := g.stageFiles(ctx, dir, merged, carry, pl)
 	if set != nil {
 		defer func() {
@@ -983,16 +945,22 @@ func (g *wfGitManager) stageFiles(ctx context.Context, dir, merged string, carry
 	return set, nil
 }
 
-// leftoverStages 以前落地被强行中断或没能完全撤回时留下的换出文件。
-func (g *wfGitManager) leftoverStages(dir string) []string {
-	var res []string
+// leftoverNote 以前落地被强行中断或没能完全撤回时，换出来的文件还留着；告诉用户在哪。
+func (g *wfGitManager) leftoverNote(dir string) string {
+	if dir == "" {
+		return ""
+	}
+	var left []string
 	entries, _ := os.ReadDir(filepath.Join(dir, ".rc-wf"))
 	for _, de := range entries {
 		if de.IsDir() && strings.HasPrefix(de.Name(), wfStagePrefix) {
-			res = append(res, filepath.Join(dir, ".rc-wf", de.Name(), "old"))
+			left = append(left, filepath.Join(dir, ".rc-wf", de.Name(), "old"))
 		}
 	}
-	return res
+	if len(left) == 0 {
+		return ""
+	}
+	return "之前有合入被强行中断或没能完全撤回，当时换出来的文件还在 " + strings.Join(left, ", ") + "，确认不需要后可以删掉"
 }
 
 // keepPerm 用户改过的文件沿用原来的读写权限（可执行位以新内容为准）。
@@ -1020,19 +988,4 @@ func (g *wfGitManager) buildIndex(ctx context.Context, dir, index string, pl *wf
 		return "", err
 	}
 	return tmp, nil
-}
-
-func copyFile(src, dst string) error {
-	fi, err := os.Stat(src)
-	if err != nil {
-		return err
-	}
-	b, err := os.ReadFile(src)
-	if err != nil {
-		return err
-	}
-	if err := os.WriteFile(dst, b, fi.Mode().Perm()); err != nil {
-		return err
-	}
-	return os.Chtimes(dst, fi.ModTime(), fi.ModTime())
 }
