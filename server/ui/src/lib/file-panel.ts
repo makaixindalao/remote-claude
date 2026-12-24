@@ -33,6 +33,7 @@ export function openFile(ref: string) {
       /* 保留原串 */
     }
   }
+  s = s.replace(/^\/(?=[A-Za-z]:[\\/])/, '') // file:///C:/a → C:/a
   const m = /^(.*?)(?::(\d+)(?:-\d+)?|#L?(\d+)(?:-L?\d+)?)?$/i.exec(s)
   const lineStr = m?.[2] ?? m?.[3]
   panels.set(paneFocus(), { kind: 'file', path: m?.[1] || s, line: lineStr ? Number(lineStr) : undefined })

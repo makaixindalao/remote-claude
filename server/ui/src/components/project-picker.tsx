@@ -1,3 +1,4 @@
+import { inDir } from '@/lib/path'
 import { useEffect, useMemo, useRef, type KeyboardEvent, type ReactNode } from 'react'
 import { AgentMark } from '@/components/agent-mark'
 import { StatusDot } from '@/components/state-dot'
@@ -19,7 +20,7 @@ export function liveByProject(projects: Project[], tmux: TmuxSession[]) {
   const live = new Map<string, Live>()
   for (const t of tmux) {
     if (!isAgent(t) || (t.status !== 'running' && t.status !== 'waiting')) continue
-    const p = deepFirst.find((p) => t.path === p.path || t.path.startsWith(p.path + '/'))
+    const p = deepFirst.find((p) => inDir(p.path, t.path))
     if (!p) continue
     const n = live.get(p.name) ?? { running: 0, waiting: 0 }
     n[t.status]++

@@ -14,7 +14,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 )
 
@@ -171,7 +170,7 @@ func liveSession(cfg string) int {
 		if err != nil || !strings.HasSuffix(e.Name(), ".json") || pid <= 0 {
 			continue
 		}
-		if syscall.Kill(pid, 0) == nil {
+		if ownAlive(pid) {
 			return pid
 		}
 	}

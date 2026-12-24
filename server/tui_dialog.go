@@ -513,13 +513,27 @@ func (rm *room) onCardLocked(id string) bool {
 	return false
 }
 
+func (h *chatHub) watching(name string) bool {
+	h.mu.Lock()
+	rm := h.rooms[name]
+	h.mu.Unlock()
+	if rm == nil {
+		return false
+	}
+	rm.mu.Lock()
+	active := rm.stop != nil
+	rm.mu.Unlock()
+	return active
+}
+
 // watchDialogs：没人开着对话页也得数着 —— 终端里等着的权限确认到点了替你选 Yes。
 // 只碰标着「等你回答」的对话（claude 自己说它在等），加上已经在数的（看它还在不在）。
 // 切模型 / effort 的确认框不标「等你回答」，每个对话都看一眼
 func (h *chatHub) watchDialogs() {
-	t := time.NewTicker(3 * time.Second)
+	t := time.NewTicker(time.Second)
 	defer t.Stop()
-	for range t.C {
+	for tick := 0; ; tick++ {
+		<-t.C
 		chats := h.s.status.chats()
 		h.mu.Lock()
 		tracked := make(map[string]bool, len(h.dialogs))
@@ -531,17 +545,32 @@ func (h *chatHub) watchDialogs() {
 			tracked[name] = true
 		}
 		h.mu.Unlock()
-		for name, a := range chats {
-			if normAgent(a.Agent) == agentClaude {
-				h.watchSwitch(name)
+		if tick%3 == 0 {
+			for name, a := range chats {
+				if normAgent(a.Agent) == agentClaude {
+					h.watchSwitch(name)
+				}
 			}
 		}
-		if h.s.autoApprove() == 0 {
+		auto := h.s.autoApprove()
+		if auto == 0 {
 			continue
+		}
+		// 没人开着对话页时 watchTmux 15 秒才扫一次，开启自动同意时加快重扫正在跑的扫态对话（3/5/15s 档位及时生效）
+		rescanEvery := 3
+		if auto <= 15*time.Second {
+			rescanEvery = 2
 		}
 		for name, a := range chats {
 			if a.Status == "waiting" || tracked[name] {
 				h.autoApproveDialog(name)
+				continue
+			}
+			if tick%rescanEvery == 0 && a.Scanned && a.Asleep == 0 && a.Status == "running" && !h.watching(name) {
+				h.s.rescan(name)
+				if fresh, ok := h.s.status.chat(name); ok && fresh.Status == "waiting" {
+					h.autoApproveDialog(name)
+				}
 			}
 		}
 	}
@@ -567,6 +596,7 @@ func (h *chatHub) autoApproveDialog(name string) {
 		log.Printf("超时自动同意 %s 没按成: %v", name, err)
 		return
 	}
+	h.trackDialog(name, nil)
 	what := d.Title
 	if what == "" {
 		what = d.Question

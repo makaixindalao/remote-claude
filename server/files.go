@@ -25,7 +25,8 @@ func (s *Server) resolveFile(q url.Values) (real, root string, code int, msg str
 	if p == "" {
 		return "", "", http.StatusBadRequest, "缺少 path"
 	}
-	if rest, ok := strings.CutPrefix(p, "~/"); ok {
+	p = nativePath(p)
+	if rest, ok := strings.CutPrefix(p, "~"+string(filepath.Separator)); ok {
 		home, _ := os.UserHomeDir()
 		p = filepath.Join(home, rest)
 	}
@@ -33,7 +34,7 @@ func (s *Server) resolveFile(q url.Values) (real, root string, code int, msg str
 	if filepath.IsAbs(p) {
 		cands = []string{p}
 	} else {
-		if c := q.Get("cwd"); filepath.IsAbs(c) {
+		if c := nativePath(q.Get("cwd")); filepath.IsAbs(c) {
 			cands = append(cands, filepath.Join(c, p))
 		}
 		if proj, ok := s.projectPath(q.Get("project")); ok {
@@ -62,7 +63,7 @@ func (s *Server) resolveFile(q url.Values) (real, root string, code int, msg str
 func displayPath(root, real string) string {
 	if within(root, real) {
 		rel, _ := filepath.Rel(root, real)
-		return rel
+		return filepath.ToSlash(rel)
 	}
 	if home, err := os.UserHomeDir(); err == nil {
 		if h, err := filepath.EvalSymlinks(home); err == nil {
@@ -79,7 +80,7 @@ func displayPath(root, real string) string {
 // within：p 是 dir 自己或者在它下面。两边都得是解开符号链接后的路径
 func within(dir, p string) bool {
 	rel, err := filepath.Rel(dir, p)
-	return err == nil && rel != ".." && !strings.HasPrefix(rel, "../")
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
 func (s *Server) handleFile(w http.ResponseWriter, r *http.Request) {

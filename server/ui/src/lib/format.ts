@@ -1,3 +1,5 @@
+import { relTo, slashed } from './path'
+
 export function timeAgo(ms: number) {
   if (!ms) return ''
   const s = Math.max(0, (Date.now() - ms) / 1000)
@@ -30,8 +32,7 @@ export function fileSize(n: number) {
 
 export function shortPath(p: string | undefined, cwd?: string) {
   if (!p) return ''
-  if (cwd && p.startsWith(cwd + '/')) return p.slice(cwd.length + 1)
-  return p
+  return (cwd && relTo(cwd, p)) || slashed(p)
 }
 
 export const isTouch = () => window.matchMedia('(pointer: coarse)').matches

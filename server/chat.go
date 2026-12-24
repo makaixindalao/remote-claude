@@ -2054,7 +2054,7 @@ func (h *chatHub) submitWith(name, text string, enter ...string) error {
 		return err
 	}
 	// 粘贴完稍等一下再回车：TUI 处理完粘贴之前来的回车会被当成粘贴内容的一部分
-	time.Sleep(150 * time.Millisecond)
+	time.Sleep(submitPause(text))
 	if err := h.s.keys(name, enter...); err != nil {
 		return err
 	}
@@ -2063,14 +2063,47 @@ func (h *chatHub) submitWith(name, text string, enter ...string) error {
 	for i := 0; i < 20; i++ {
 		time.Sleep(200 * time.Millisecond)
 		styled, plain, err := h.s.captureStyled(name)
-		if err != nil || !inputReadyFor(agent, plain) || promptTextFor(agent, styled) == "" {
+		if err != nil || !inputReadyFor(agent, plain) || promptTextFor(agent, styled) == "" && !(checkOrcaDraft && h.s.draftHolds(name, text)) {
 			return nil
 		}
-		if i == 9 {
+		if i == 9 || checkOrcaDraft && i == 3 {
 			_ = h.s.keys(name, enter...)
 		}
 	}
 	return errNotSent
+}
+
+// checkOrcaDraft：回车以后再看一眼 Orca 说的输入框（draft）里是不是还有刚打的字。Orca 的屏没有颜色，上面按颜色看的
+// promptTextFor 一律是空的，回车被吞了也看不出来。Windows 的控制台不给程序报「这是粘贴」，codex 靠来得快不快猜，
+// 紧跟着的回车常被当成粘贴里的换行（2026-12-23 实测），所以那边要看；别的系统上没有这回事，不多问这一次
+var checkOrcaDraft = onWindows
+
+// submitPause：打完字到按回车之间等多久。Windows 上长的要多等：字是一个个键送进去的
+func submitPause(text string) time.Duration {
+	if !onWindows {
+		return 150 * time.Millisecond
+	}
+	return min(400*time.Millisecond+time.Duration(len(text)/20)*time.Millisecond, 2*time.Second)
+}
+
+// draftHolds：Orca 终端的输入框里还留着 text（刚打进去的）
+func (s *Server) draftHolds(name, text string) bool {
+	t, ok := s.orca.term(name)
+	if !ok || t.Chat != "" {
+		return false
+	}
+	_, draft, err := s.orca.screenDraft(t)
+	return err == nil && draftIs(draft, text)
+}
+
+// draftIs：draft 里是不是 text：对上开头那一小段就算。长的 codex / claude 收成一个「[Pasted …]」
+func draftIs(draft, text string) bool {
+	squash := func(s string) string { return strings.Join(strings.Fields(s), "") }
+	d, head := squash(draft), []rune(squash(text))
+	if d == "" || len(head) == 0 {
+		return false
+	}
+	return strings.HasPrefix(d, "[Pasted") || strings.HasPrefix(d, string(head[:min(len(head), 16)]))
 }
 
 // send：网页上发的一条。now = 立即发送（Ctrl+Enter）：Claude 在忙的话不等它做完手上这一步，
@@ -2582,7 +2615,7 @@ func chatNameFor(agent, projectPath, id string) string {
 	case agentOpencode:
 		name = "oc"
 	}
-	if base != "" && base != "/" {
+	if base != "" && base != string(filepath.Separator) {
 		name += "-" + base
 	}
 	return name + "-" + sessionNameToken(id)
@@ -2713,7 +2746,7 @@ func (s *Server) startChat(o ChatStart) (ChatInfo, error) {
 			return ChatInfo{}, errors.New("这台机器上没装 codex")
 		}
 		if err := s.createSession(name, dir, s.codexChatCommand(resume, o), 120, 40); err != nil {
-			return ChatInfo{}, errors.New("建 tmux 会话失败: " + err.Error())
+			return ChatInfo{}, errors.New("建会话失败: " + err.Error())
 		}
 		// codex 没有 hooks，状态是扫出来的（Scanned）；新会话的 ID 要等它说了第一句话、扫到了会话文件才知道
 		_, pid := paneAgent(s.panePid(name))
@@ -2741,7 +2774,7 @@ func (s *Server) startChat(o ChatStart) (ChatInfo, error) {
 			return ChatInfo{}, errors.New("这台机器上没装 agy")
 		}
 		if err := s.createSession(name, dir, s.agyChatCommand(resume, o), 120, 40); err != nil {
-			return ChatInfo{}, errors.New("建 tmux 会话失败: " + err.Error())
+			return ChatInfo{}, errors.New("建会话失败: " + err.Error())
 		}
 		// agy 也没有 hooks，状态是扫出来的（Scanned）；新会话的 ID 要等它说了第一句话、建了会话库才知道
 		_, pid := paneAgent(s.panePid(name))
@@ -2769,7 +2802,7 @@ func (s *Server) startChat(o ChatStart) (ChatInfo, error) {
 			return ChatInfo{}, errors.New("这台机器上没装 omp")
 		}
 		if err := s.createSession(name, dir, s.ompChatCommand(resume, newID, o), 120, 40); err != nil {
-			return ChatInfo{}, errors.New("建 tmux 会话失败: " + err.Error())
+			return ChatInfo{}, errors.New("建会话失败: " + err.Error())
 		}
 		_, pid := paneAgent(s.panePid(name))
 		s.status.update(name, true, func(a *agentState) {
@@ -2803,7 +2836,7 @@ func (s *Server) startChat(o ChatStart) (ChatInfo, error) {
 				}
 			}
 			if err := s.createSession(name, dir, s.opencodeChatCommand(resume, o), 120, 40); err != nil {
-				return errors.New("建 tmux 会话失败: " + err.Error())
+				return errors.New("建会话失败: " + err.Error())
 			}
 			_, pid := paneAgent(s.panePid(name))
 			s.status.update(name, true, func(a *agentState) {
@@ -2845,7 +2878,7 @@ func (s *Server) startChat(o ChatStart) (ChatInfo, error) {
 	}
 	s.shareNewBinding() // reclaude 在终端里换了新绑定：先接到共用数据上，不然起来的 claude 没有原来的设置（见 reclaude_share.go）
 	if err := s.createSession(name, dir, s.chatCommand(name, resume, newID, o), 120, 40); err != nil {
-		return ChatInfo{}, errors.New("建 tmux 会话失败: " + err.Error())
+		return ChatInfo{}, errors.New("建会话失败: " + err.Error())
 	}
 	s.status.update(name, true, func(a *agentState) {
 		*a = agentState{Agent: agentClaude, SessionID: sid, Cwd: dir, Status: "idle", Model: o.Model, Effort: o.Effort,

@@ -118,7 +118,7 @@ func agentOfArgs(comm string, args []string) (agent string, cli bool) {
 	if len(args) == 0 {
 		return "", false
 	}
-	names := []string{comm, filepath.Base(args[0])}
+	names := []string{cliName(comm), cliName(filepath.Base(args[0]))}
 	rest := args[1:]
 	// npm / bun 装的是 node / bun 跑脚本：按脚本基名或 node_modules 包名精确识别
 	if n := names[1]; (n == "node" || n == "bun") && len(rest) > 0 {
@@ -235,17 +235,18 @@ type claudeProc struct {
 
 func (s *Server) claudeProc(pid int) (claudeProc, bool) {
 	var c claudeProc
-	data, err := os.ReadFile(filepath.Join(s.claudeDir(), "sessions", strconv.Itoa(pid)+".json"))
+	file := filepath.Join(s.claudeDir(), "sessions", strconv.Itoa(pid)+".json")
+	data, err := os.ReadFile(file)
 	if err != nil || json.Unmarshal(data, &c) != nil {
 		return c, false
 	}
 	if !sessionIDRe.MatchString(c.SessionID) || !filepath.IsAbs(c.Cwd) || (c.Kind != "" && c.Kind != "interactive") {
 		return c, false
 	}
-	if c.ProcStart != "" && procStart(pid) != c.ProcStart {
+	if c.ProcStart != "" && !procStartMatches(pid, c.ProcStart, file) {
 		return c, false
 	}
-	c.Pid = pid
+	c.Pid, c.Cwd = pid, nativePath(c.Cwd)
 	args := procArgs(pid)
 	for i, a := range args {
 		if v, ok := strings.CutPrefix(a, "--model="); ok {

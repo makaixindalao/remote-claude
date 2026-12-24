@@ -73,6 +73,9 @@ func main() {
 			fmt.Println(cmp.Or(buildID, "dev"))
 			return
 		}
+		if runPlatformCommand(os.Args[1:]) {
+			return
+		}
 	}
 	ensureHome()
 	if err := loadDotEnv(); err != nil {
@@ -101,6 +104,7 @@ func main() {
 	s := newServer(cfg)
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	onSelfStop(stop)
 	if s.uplink != nil {
 		go s.uplink.run(ctx)         // 这台是节点：连到主机上挂着
 		go watchUpgradeDeadline(ctx) // 升级换上来的十分钟都没连上主机：换回旧的
@@ -164,7 +168,7 @@ func main() {
 // os.UserHomeDir 拿不到：找不到 ~/.rec（reclaude 的绑定，见 reclaude.go 的 claudeDir），各绑定也接不到共用数据上
 // （reclaude_share.go），起的 tmux、claude 也没有 HOME。按当前账号补上
 func ensureHome() {
-	if os.Getenv("HOME") != "" {
+	if os.Getenv("HOME") != "" || onWindows { // Windows 认的是 USERPROFILE，一直有
 		return
 	}
 	if u, err := user.Current(); err == nil && u.HomeDir != "" {
@@ -194,6 +198,14 @@ func mergeExtraPaths(pathEnv, home string) string {
 		filepath.Join(home, ".bun", "bin"),
 		filepath.Join(home, ".opencode", "bin"),
 		filepath.Join(home, ".grok", "bin"),
+	}
+	if onWindows { // npm 的全局程序、agy 的安装器放的地方
+		if d := os.Getenv("APPDATA"); d != "" {
+			extras = append(extras, filepath.Join(d, "npm"))
+		}
+		if d := os.Getenv("LOCALAPPDATA"); d != "" {
+			extras = append(extras, filepath.Join(d, "agy", "bin"))
+		}
 	}
 	parts := filepath.SplitList(pathEnv)
 	seen := make(map[string]bool, len(parts))

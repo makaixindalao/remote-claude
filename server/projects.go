@@ -157,7 +157,7 @@ func (s *Server) projectList() []projRef {
 		if err != nil || rel == "." || strings.HasPrefix(rel, "..") || ownedBy(cwd, refPaths(out)) != "" || ownedBy(cwd, gone) != "" || !isDir(cwd) {
 			continue
 		}
-		add(rel, true)
+		add(filepath.ToSlash(rel), true) // 项目名一律用 /，接口和页面上都拿它当 key
 	}
 	return out
 }
@@ -173,7 +173,7 @@ func syncedProjects(root string) []string {
 	for _, l := range strings.Split(string(data), "\n") {
 		l = strings.TrimSpace(l)
 		if l != "" && l != "." && filepath.IsLocal(l) && isDir(filepath.Join(root, l)) {
-			out = append(out, filepath.Clean(l))
+			out = append(out, filepath.ToSlash(filepath.Clean(l)))
 		}
 	}
 	return out
@@ -191,7 +191,7 @@ func refPaths(refs []projRef) []string {
 func ownedBy(cwd string, paths []string) string {
 	best := ""
 	for _, p := range paths {
-		if (cwd == p || strings.HasPrefix(cwd, p+"/")) && len(p) > len(best) {
+		if underPath(p, cwd) && len(p) > len(best) {
 			best = p
 		}
 	}
@@ -519,7 +519,7 @@ func (s *Server) meta(path string, fi os.FileInfo) cachedMeta {
 		var r record
 		if json.Unmarshal(line, &r) == nil {
 			if c.cwd == "" && r.Cwd != "" {
-				c.cwd = r.Cwd
+				c.cwd = nativePath(r.Cwd)
 			}
 			if prompt == "" {
 				prompt = promptTitle(&r)

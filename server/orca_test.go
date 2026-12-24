@@ -357,7 +357,7 @@ func TestOrcaCreatesSession(t *testing.T) {
 }
 
 func TestOrcaHelpers(t *testing.T) {
-	for k, want := range map[string]string{"Enter": "\r", "C-x": "\x18", "C-S": "\x13", "BTab": "\x1b[Z", "Up": "\x1b[A", "s": "s", "1": "1"} {
+	for k, want := range map[string]string{"Enter": "\r", "C-x": "\x18", "C-S": "\x13", "M-j": "\x1bj", "BTab": "\x1b[Z", "Up": "\x1b[A", "s": "s", "1": "1"} {
 		if got := tmuxKeyBytes(k); got != want {
 			t.Errorf("tmuxKeyBytes(%q) = %q, 要 %q", k, got, want)
 		}

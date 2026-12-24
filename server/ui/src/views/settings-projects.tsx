@@ -1,3 +1,4 @@
+import { isAbs, relTo } from '@/lib/path'
 import { useEffect, useId, useRef, useState, type FormEvent } from 'react'
 import { EyeIcon, EyeOffIcon, FolderGit2Icon, FolderIcon, FolderXIcon, Loader2Icon, PencilIcon, PlusIcon, Trash2Icon, XIcon } from 'lucide-react'
 import { toast } from 'sonner'
@@ -215,12 +216,11 @@ function CreateProject({ root, here, onClose }: { root: string; here: string; on
   const id = useId()
   const trimmed = name.trim()
   const typed = trimmed.replace(/\/+$/, '')
-  const base = root.replace(/\/+$/, '')
-  const relHint = base && typed.startsWith(`${base}/`) ? typed.slice(base.length + 1).replace(/^\/+/, '') : ''
-  const absErr = trimmed.startsWith('/')
+  const relHint = (root && relTo(root, typed)) || ''
+  const absErr = isAbs(trimmed)
     ? relHint
-      ? `项目名不能以 / 开头；要添加已有目录，请直接填 ${relHint}`
-      : '项目名不能以 / 开头，请填相对根目录的路径'
+      ? `项目名不能是绝对路径；要添加已有目录，请直接填 ${relHint}`
+      : '项目名不能是绝对路径，请填相对根目录的路径'
     : ''
   const shownErr = err || absErr
 

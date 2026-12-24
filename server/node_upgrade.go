@@ -18,7 +18,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 )
 
@@ -48,7 +47,7 @@ const (
 	upgradeConfirmBy = 10 * time.Minute
 )
 
-var releaseFileRe = regexp.MustCompile(`^(linux|darwin)-(amd64|arm64)$`)
+var releaseFileRe = regexp.MustCompile(`^(linux|darwin|windows)-(amd64|arm64)$`)
 
 type releaseFile struct {
 	SHA256 string `json:"sha256"`
@@ -181,7 +180,7 @@ func checkUpgradeOnStart() {
 func rollback(m upgradeState, why string) {
 	log.Printf("升级失败，换回 %s: %s", m.From, why)
 	_ = os.WriteFile(filepath.Join(stateDir(), upgradeSkipFile), []byte(m.To+"\n"), 0o600)
-	if err := os.Rename(m.Prev, m.Exe); err != nil {
+	if err := replaceRunning(m.Prev, m.Exe); err != nil { // m.Exe 就是正在跑的自己
 		log.Printf("换回旧版本失败: %v（手动把 %s 改回 %s）", err, m.Prev, m.Exe)
 		_ = os.Remove(markerPath())
 		return
@@ -226,7 +225,7 @@ var restartRequested atomic.Bool
 
 var requestRestart = func() {
 	restartRequested.Store(true)
-	_ = syscall.Kill(os.Getpid(), syscall.SIGTERM) // 走正常的退出：挂着的 hook 先回掉
+	terminateSelf() // 走正常的退出：挂着的 hook 先回掉
 }
 
 // maybeUpgrade：主机说现在是 release 这个版本。不一样、能换、没试坏过，就去换（一个进程只试一次）
@@ -284,7 +283,7 @@ func (u *nodeUplink) upgrade(base, release string) error {
 		return fmt.Errorf("下载到的是 %s，不是 %s（主机刚换了版本？下次连上再说）", got, release)
 	}
 	want := resp.Header.Get("X-Rcweb-Sha256")
-	newPath := exe + ".new"
+	newPath := upgradeNewPath(exe)
 	f, err := os.OpenFile(newPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o755)
 	if err != nil {
 		return fmt.Errorf("写不了 %s: %w", newPath, err)

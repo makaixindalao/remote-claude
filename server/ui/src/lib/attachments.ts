@@ -1,3 +1,4 @@
+import { slashed } from './path'
 import { hostPath } from '@/lib/host'
 
 // 附件（见 ../../uploads.go）：对话输入框里粘贴、拖进来、点回形针选的文件和图片，选中就开始传，发消息时只带 id。
@@ -65,7 +66,7 @@ export function splitAttachments(text: string): { text: string; files: Attachmen
   for (const line of m[1].split('\n')) {
     const f = /^- (.+?)( \(image\))?$/.exec(line)
     if (!f) continue
-    const path = f[1]
+    const path = slashed(f[1])
     files.push({ path, name: path.split('/').pop() || path, image: !!f[2], id: /\/uploads\/([0-9a-f]{16})\/[^/]+$/.exec(path)?.[1] })
   }
   const rest = [text.slice(0, m.index), text.slice(m.index + m[0].length)].filter((s) => s.trim()).join('\n')

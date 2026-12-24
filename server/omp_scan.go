@@ -53,7 +53,7 @@ func (s *Server) ompOpenFileOf(pid int) string {
 	}
 	var found string
 	if len(prefixes) > 0 {
-		files := procFiles(pid, func(p string) bool {
+		files := procFiles(pid, []string{filepath.Clean(root)}, func(p string) bool {
 			if !strings.HasSuffix(p, ".jsonl") || strings.HasPrefix(filepath.Base(p), ".") {
 				return false
 			}
@@ -198,7 +198,7 @@ func (s *Server) ompFileOfWith(pid int, args []string, cwd string, started int64
 		if f, ok := s.ompByID(prev); ok && free(f) {
 			return f, true
 		}
-		if strings.Contains(prev, "/") || strings.HasSuffix(prev, ".jsonl") {
+		if strings.ContainsRune(prev, filepath.Separator) || strings.HasSuffix(prev, ".jsonl") {
 			if f, ok := matchPath(prev); ok {
 				return f, true
 			}
@@ -210,7 +210,7 @@ func (s *Server) ompFileOfWith(pid int, args []string, cwd string, started int64
 	if hint := ompArgsSessionHint(args); hint != "" {
 		var argFile ompFile
 		var foundArg bool
-		if strings.Contains(hint, "/") || strings.HasSuffix(hint, ".jsonl") {
+		if strings.ContainsAny(hint, "/"+string(filepath.Separator)) || strings.HasSuffix(hint, ".jsonl") {
 			argFile, foundArg = matchPath(hint)
 		} else {
 			if f, ok := s.ompByID(hint); ok && free(f) {

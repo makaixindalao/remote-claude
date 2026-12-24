@@ -62,7 +62,7 @@ func (s *Server) scanGrok() []grokSession {
 		}
 		gdir := filepath.Join(root, g.Name())
 		cwd := grokGroupCwd(gdir, g.Name())
-		if cwd == "" || (cwd != s.cfg.Root && !strings.HasPrefix(cwd, s.cfg.Root+"/")) {
+		if cwd == "" || !underPath(s.cfg.Root, cwd) {
 			continue
 		}
 		sessions, _ := os.ReadDir(gdir)
@@ -90,13 +90,13 @@ func (s *Server) scanGrok() []grokSession {
 }
 
 func grokGroupCwd(gdir, name string) string {
-	if strings.HasPrefix(name, "%2F") {
+	if strings.HasPrefix(name, "%2F") || onWindows && len(name) > 4 && strings.HasPrefix(name[1:], "%3A") { // C%3A%5Cworkspace%5Cx
 		if p, err := url.PathUnescape(name); err == nil {
-			return filepath.Clean(p)
+			return nativePath(filepath.Clean(p))
 		}
 	}
 	if b, err := os.ReadFile(filepath.Join(gdir, ".cwd")); err == nil {
-		return filepath.Clean(strings.TrimSpace(string(b)))
+		return nativePath(filepath.Clean(strings.TrimSpace(string(b))))
 	}
 	return ""
 }

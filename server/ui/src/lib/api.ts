@@ -1,4 +1,5 @@
 // 和 rcweb 后端（../../*.go）对应的类型与请求封装
+import { baseName } from './path'
 import type { Agent } from '@/lib/agents'
 import { checkBuild } from '@/lib/build'
 import { hostEpoch, hostPath } from '@/lib/host'
@@ -104,7 +105,7 @@ export type TmuxSession = {
 }
 
 // 会话在哪个目录里：一般写目录名，那个目录是改过名称的项目就写项目的名称
-export const placeOf = (t: Pick<TmuxSession, 'path' | 'place'>) => t.place || t.path.split('/').filter(Boolean).pop()
+export const placeOf = (t: Pick<TmuxSession, 'path' | 'place'>) => t.place || baseName(t.path)
 
 // 一个限额窗口（如 codex 的 5h primary / 7d secondary，保留 0%）
 export type RateWindow = {
@@ -286,7 +287,7 @@ export type NodesInfo = {
   release: { build?: string; files: string[] } // 主机上放着给节点升级的版本
 }
 // 加一台 / 换钥匙的应答：钥匙只在这时候给一次
-export type NodeKey = { name: string; key: string; command: string }
+export type NodeKey = { name: string; key: string; command: string; commandPS?: string }
 
 // 项目的 git 状态（../../projects_git.go）
 export type GitStatus = {

@@ -445,7 +445,23 @@ func agyFooter(pane string) (mode, model, effort string, ok bool) {
 	return agyFooterMode(mode), model, effort, true
 }
 
-// parseAgyDialog 从窗格里认出 agy 弹着的、带编号的选择列表（批准命令、改文件……）。调用的人先确认过输入框不在。样子（1.5.14）：
+func isAgyDialogHint(l string) bool {
+	t := strings.TrimSpace(l)
+	low := strings.ToLower(t)
+	return strings.Contains(low, "navigate") || strings.Contains(t, "↑/↓") || strings.Contains(t, "←/→") ||
+		strings.Contains(low, "ctrl+g") || (strings.Contains(low, "enter") && strings.Contains(low, "esc"))
+}
+
+func isAgyDialogFooter(l string) bool {
+	t := strings.TrimSpace(l)
+	if strings.HasPrefix(t, "esc to cancel") || strings.HasPrefix(t, "? for shortcuts") {
+		return true
+	}
+	_, _, _, ok := agyFooter(l)
+	return ok
+}
+
+// parseAgyDialog 从窗格里认出 agy 弹着的、带编号的选择列表（批准命令、改文件……）。调用的人先确认过输入框不在。样子（1.5.14 / 1.6.3）：
 //
 //	Command
 //	────────────────────────────────
@@ -459,7 +475,8 @@ func agyFooter(pane string) (mode, model, effort string, ok bool) {
 //	  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command
 //	esc to cancel                                   Gemini 3.8 Flash · low
 //
-// 只认贴着窗格底部的那一块（下面最多一行按键提示、一行状态栏），对话内容里人说过的「> 1. …」不算
+// 只认贴着窗格底部的那一块（下面最多是按键提示和状态栏），对话内容里人说过的「> 1. …」不算；
+// 较长的选项文案会被 agy / 终端直接折到第 0 列续行（没有缩进），按连续递减的选项编号往上收齐
 func parseAgyDialog(text string) (TUIDialog, bool) {
 	lines := paneLines(text)
 	type opt struct {
@@ -475,55 +492,97 @@ func parseAgyDialog(text string) (TUIDialog, bool) {
 		n, _ := strconv.Atoi(m[2])
 		return opt{n: n, cursor: m[1] == "> ", label: strings.TrimSpace(m[3])}, true
 	}
-	// 最后一项：从底下往上，跳过状态栏和按键提示（最多几行）
-	last := -1
-	for i := len(lines) - 1; i >= 0 && i >= len(lines)-6; i-- {
-		if _, ok := at(i); ok {
-			last = i
+	// 最后一项：从底下往上，跳过状态栏、按键提示（可能折行）和最后一项自己的折行，碰上横线就停
+	last, lastN := -1, 0
+	for i := len(lines) - 1; i >= 0 && i >= len(lines)-14; i-- {
+		if agyRuleRe.MatchString(strings.TrimSpace(lines[i])) {
+			break
+		}
+		if o, ok := at(i); ok && o.n >= 2 {
+			last, lastN = i, o.n
 			break
 		}
 	}
 	if last < 0 {
 		return TUIDialog{}, false
 	}
-	deeper := func(l string) bool { return strings.HasPrefix(l, "     ") }
-	first := last
-	for i := last - 1; i >= 0 && last-i < 40; i-- {
-		if _, ok := at(i); ok {
-			first = i
-		} else if !deeper(lines[i]) {
-			break
-		}
-	}
 	d := TUIDialog{Cursor: -1}
-	for i := first; i <= last; i++ {
-		o, ok := at(i)
-		if !ok {
-			if k := len(d.Options) - 1; k >= 0 {
-				d.Options[k].Desc = strings.TrimSpace(d.Options[k].Desc + " " + strings.TrimSpace(lines[i]))
-			}
+	optEnd := last
+	inCont := true
+	for i := last + 1; i < len(lines); i++ {
+		t := strings.TrimSpace(lines[i])
+		if t == "" || agyRuleRe.MatchString(t) {
+			inCont = false
 			continue
 		}
-		if o.cursor {
-			d.Cursor = len(d.Options)
+		if isAgyDialogHint(lines[i]) {
+			d.Hint = t
+			break
 		}
-		d.Options = append(d.Options, DialogOption{N: o.n, Label: o.label})
-	}
-	if d.Cursor < 0 || len(d.Options) < 2 || d.Options[0].N != 1 {
-		return TUIDialog{}, false
-	}
-	for k, o := range d.Options {
-		if o.N != k+1 {
-			return TUIDialog{}, false
+		if isAgyDialogFooter(lines[i]) {
+			break
+		}
+		if inCont {
+			optEnd = i
 		}
 	}
-	// 按键提示：1.5.30 和最后一项之间空着一行
-	for i := last + 1; i < len(lines) && i <= last+2; i++ {
-		if h := strings.TrimSpace(lines[i]); strings.Contains(h, "Navigate") || strings.Contains(h, "↑/↓") {
-			d.Hint = h
+	starts := make([]int, lastN)
+	starts[lastN-1] = last
+	want := lastN - 1
+	gap := 0
+	const maxOptionGap = 10
+	for i := last - 1; i >= 0 && last-i < 80 && want >= 1; i-- {
+		if o, ok := at(i); ok {
+			if o.n != want {
+				return TUIDialog{}, false
+			}
+			starts[want-1] = i
+			want--
+			gap = 0
+			continue
+		}
+		t := strings.TrimSpace(lines[i])
+		if t == "" || agyRuleRe.MatchString(t) {
+			break
+		}
+		gap++
+		if gap > maxOptionGap {
 			break
 		}
 	}
+	if want != 0 {
+		return TUIDialog{}, false
+	}
+	cursors := 0
+	for k, start := range starts {
+		o, _ := at(start)
+		if o.cursor {
+			cursors++
+			d.Cursor = k
+		}
+		opt := DialogOption{N: o.n, Label: o.label}
+		end := optEnd
+		if k+1 < len(starts) {
+			end = starts[k+1] - 1
+		}
+		for j := start + 1; j <= end; j++ {
+			more := strings.TrimSpace(lines[j])
+			if more == "" {
+				continue
+			}
+			// 缩进 5 格以上的是选项说明；顶格折行是选项文案本身被终端折下来的，接回 Label
+			if strings.HasPrefix(lines[j], "     ") || opt.Desc != "" {
+				opt.Desc = strings.TrimSpace(opt.Desc + " " + more)
+			} else {
+				opt.Label = strings.TrimSpace(opt.Label + " " + more)
+			}
+		}
+		d.Options = append(d.Options, opt)
+	}
+	if cursors != 1 || len(d.Options) < 2 {
+		return TUIDialog{}, false
+	}
+	first := starts[0]
 	// 选项上面：紧挨着的一行是问句，再往上到横线是正文，横线上面那行是标题（Command / File …）
 	q := first - 1
 	for q >= 0 && strings.TrimSpace(lines[q]) == "" {
@@ -543,6 +602,8 @@ func parseAgyDialog(text string) (TUIDialog, bool) {
 		if top > 0 {
 			d.Title = strings.TrimSpace(lines[top-1])
 		}
+	} else if idx := slices.IndexFunc(body, func(l string) bool { return strings.TrimSpace(l) == "Requesting permission for:" }); idx >= 0 {
+		body = body[idx:]
 	} else {
 		body = nil // 没找到横线：上面是对话内容，不当正文
 	}

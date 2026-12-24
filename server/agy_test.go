@@ -344,6 +344,129 @@ func TestAgyScreen(t *testing.T) {
 	}
 }
 
+// agy 1.6.3（Windows Orca 终端实测）：较长命令前缀导致选项 2、3 顶格折行到第 0 列，且状态栏带「⚑ 1 needs you · alt+[ agents」
+const agyPaneWrappedWin = `● Ran 2 commands (Get-ChildItem -Path ... · Get-Process | Where-...) (ctrl+o to expand)
+Command
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+Requesting permission for:
+   Get-Process | Where-Object { $_.ProcessName -match 'node|bun|deno|agy|code|cursor|claude|codex|opencode|rust|cargo|powershell|pwsh|cmd' } |
+Select-Object Id, ProcessName, StartTime, CPU | Format-Table -AutoSize; Write-Output "---NOW---"; Get-Date -Format "yyyy-MM-dd HH:mm:ss"
+Run this command?
+> 1. Yes, run command
+  2. Yes, and always allow in this conversation for commands that start with 'Get-Process | Where-Object { $_.ProcessName -match
+'node|bun|deno|agy|code|curso...'
+  3. Yes, and always allow for commands that start with 'Get-Process | Where-Object { $_.ProcessName -match 'node|bun|deno|agy|code|curso...' (Persist to
+settings.json)
+  4. No, cancel
+  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command
+esc to cancel                                                                                           Gemini Neon · xhigh · ⚑ 1 needs you · alt+[ agents
+`
+
+func TestAgyWrappedDialog(t *testing.T) {
+	ready, d := agyScreen(agyPaneWrappedWin)
+	if ready || d == nil {
+		t.Fatalf("顶格折行的 agy 权限框应当被识别：ready=%v d=%+v", ready, d)
+	}
+	if d.Title != "Command" || d.Question != "Run this command?" || d.Cursor != 0 || d.Approve != 1 || len(d.Options) != 4 {
+		t.Fatalf("框信息不对：%+v", d)
+	}
+	if !strings.Contains(d.Body, "Get-Process | Where-Object") || !strings.Contains(d.Body, "Select-Object Id") {
+		t.Fatalf("正文不对：%q", d.Body)
+	}
+	if !strings.HasSuffix(d.Options[1].Label, "'node|bun|deno|agy|code|curso...'") || d.Options[1].Desc != "" {
+		t.Fatalf("选项 2 折行应拼回 Label：%+v", d.Options[1])
+	}
+	if !strings.HasSuffix(d.Options[2].Label, "(Persist to settings.json)") || d.Options[2].Desc != "" {
+		t.Fatalf("选项 3 折行应拼回 Label：%+v", d.Options[2])
+	}
+	if d.Options[3].Label != "No, cancel" || !strings.Contains(d.Hint, "Navigate") {
+		t.Fatalf("选项 4 或提示不对：opt4=%+v hint=%q", d.Options[3], d.Hint)
+	}
+	if mode, model, effort, ok := agyFooter(agyPaneWrappedWin); !ok || mode != "default" || model != "Gemini Neon" || effort != "xhigh" {
+		t.Fatalf("1.6.3 状态栏：%q %q %q %v", mode, model, effort, ok)
+	}
+
+	// 第二组 Windows 实测：5 行折行命令正文 + 选项 2、3 顶格折行
+	winSelect := `Command
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+Requesting permission for:
+   Select-String -Path crates/tarkov-panels/src/settings.rs -Pattern "fn surface_panel|fn render_header_and_feedback|fn caption_note" -Context 0,18;
+Write-Output "---BIG_MAP_RENDER---"; Select-String -Path crates/tarkov-panels/src/big_map.rs -Pattern "pub fn show\(|fn render_toolbar|fn
+render_right" -Context 0,5; Write-Output "---LIBRARY_RENDER---"; Select-String -Path crates/tarkov-panels/src/library.rs -Pattern "pub fn show\(|fn
+render_items_subtab|fn render_quest" -Context 0,5; Write-Output "---WEB_STYLE_SECTIONS---"; Select-String -Path web/style.css -Pattern "^/\* ===="
+-Context 0,2
+Run this command?
+> 1. Yes, run command
+  2. Yes, and always allow in this conversation for commands that start with 'Select-String -Path crates/tarkov-panels/src/settings.rs -Pattern "fn
+surface_pa...'
+  3. Yes, and always allow for commands that start with 'Select-String -Path crates/tarkov-panels/src/settings.rs -Pattern "fn surface_pa...' (Persist to
+settings.json)
+  4. No, cancel
+  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command
+esc to cancel                                                                                           Gemini Neon · xhigh · ⚑ 1 needs you · alt+[ agents
+`
+	if r, dw := agyScreen(winSelect); r || dw == nil || dw.Title != "Command" || dw.Question != "Run this command?" || dw.Approve != 1 || len(dw.Options) != 4 ||
+		!strings.Contains(dw.Body, "-Context 0,2") || !strings.HasSuffix(dw.Options[1].Label, "surface_pa...'") || !strings.HasSuffix(dw.Options[2].Label, "(Persist to settings.json)") {
+		t.Fatalf("多行命令 + 折行选项识别不对：ready=%v d=%+v", r, dw)
+	}
+
+	// 光标挪到第 2 项：ID 不变、Cursor 变成 1
+	moved := strings.Replace(agyPaneWrappedWin, "> 1. Yes, run command\n  2. ", "  1. Yes, run command\n> 2. ", 1)
+	_, d2 := agyScreen(moved)
+	if d2 == nil || d2.ID != d.ID || d2.Cursor != 1 || len(d2.Options) != 4 {
+		t.Fatalf("挪动光标后识别不对：%+v (orig ID=%q)", d2, d.ID)
+	}
+
+	// 最后一项本身折行 + 按键提示折行 + 标题横线滚出视口（仅剩 Requesting permission for:）
+	wrappedLast := `Requesting permission for:
+   Select-String -Path a.rs -Pattern "foo"
+Run this command?
+  1. Yes, run command
+> 2. Yes, and always allow this very long option label that wraps
+onto a second line at col 0
+  3. No, cancel and tell Antigravity what to do instead on
+multiple wrapped lines
+
+  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand
+command
+esc to cancel                                     Gemini Neon · xhigh
+`
+	ready, d3 := agyScreen(wrappedLast)
+	if ready || d3 == nil || d3.Cursor != 1 || d3.Approve != 1 || len(d3.Options) != 3 {
+		t.Fatalf("最后一项折行应识别：ready=%v d=%+v", ready, d3)
+	}
+	if !strings.HasSuffix(d3.Options[2].Label, "multiple wrapped lines") {
+		t.Fatalf("最后一项折行应拼回 Label：%+v", d3.Options[2])
+	}
+	if !strings.Contains(d3.Body, "Select-String") || !strings.Contains(d3.Hint, "Navigate") {
+		t.Fatalf("正文或提示不对：body=%q hint=%q", d3.Body, d3.Hint)
+	}
+
+	// 缩进 5 格以上的说明行仍留在 Desc
+	withDesc := `Command
+────────────────────────────────────────
+Run this command?
+> 1. Yes, run command
+     Runs in current workspace
+  2. No, cancel
+  ↑/↓ Navigate
+esc to cancel                             Gemini Neon · xhigh
+`
+	if _, dd := agyScreen(withDesc); dd == nil || dd.Options[0].Desc != "Runs in current workspace" {
+		t.Fatalf("缩进说明行应留在 Desc：%+v", dd)
+	}
+
+	// 对话正文里零散的编号或两个光标不能误认成选择框
+	bogus := `Here is a list:
+> 1. First item
+> 2. Second item
+esc to cancel                             Gemini Neon · xhigh
+`
+	if _, db := agyScreen(bogus); db != nil {
+		t.Fatalf("两个光标不该误认：%+v", db)
+	}
+}
+
 func TestAgyPromptText(t *testing.T) {
 	rule := "\x1b[90m" + strings.Repeat("─", 120)
 	placeholder := rule + "\n\x1b[94m>\x1b[39m \x1b[90mAuto mode: edits & safe commands auto-approved (shift+tab to cycle)\x1b[39m\n" + rule +

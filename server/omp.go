@@ -223,7 +223,7 @@ func readOmpMeta(f *ompFile, mtimeNano, size int64) {
 		case "session":
 			f.id = strings.TrimSpace(h.ID)
 			if cwd := strings.TrimSpace(h.Cwd); cwd != "" {
-				f.cwd = filepath.Clean(cwd)
+				f.cwd = nativePath(filepath.Clean(cwd))
 			}
 			f.parent = strings.TrimSpace(h.ParentSession)
 			f.title = cmp.Or(slotTitle, strings.TrimSpace(h.Title))

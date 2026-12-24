@@ -198,6 +198,10 @@ func (s *Server) handleWorkflowsList(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleWorkflowCreate(w http.ResponseWriter, r *http.Request) {
+	if onWindows {
+		writeErr(w, http.StatusBadRequest, "Windows 机器上还不能跑编排任务，换一台机器")
+		return
+	}
 	var req CreateWorkflowReq
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "请求格式不对")

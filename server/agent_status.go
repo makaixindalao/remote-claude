@@ -154,7 +154,7 @@ func (st *statusStore) event(name, agent string, in hookInput) {
 		a.SessionID = in.SessionID
 	}
 	if in.Cwd != "" {
-		a.Cwd = in.Cwd
+		a.Cwd = nativePath(in.Cwd)
 	}
 	if in.Transcript != "" {
 		a.Transcript = in.Transcript

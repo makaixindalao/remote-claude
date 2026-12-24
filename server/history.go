@@ -52,7 +52,7 @@ func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		// 本项目和它的 worktree 里输入过的都算
-		if h.Project != path && !strings.HasPrefix(h.Project, path+"/") {
+		if !underPath(path, nativePath(h.Project)) {
 			continue
 		}
 		text := expandPasted(h)

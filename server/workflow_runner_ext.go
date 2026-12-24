@@ -11,7 +11,6 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 )
 
@@ -154,7 +153,7 @@ func startOmpRpcSession(ctx context.Context, s *Server, bin string, opts StreamS
 	cmd := exec.Command(bin, args...)
 	cmd.Dir = opts.WorkDir
 	cmd.Env = cleanAgentChildEnv(s, agentOmp)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	setProcGroup(cmd)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err
