@@ -870,6 +870,49 @@ export function unitMicroSteps(status: string): [number, number, number, number]
   }
 }
 
+export type WorkflowRolesPatch = {
+  pm?: RoleEndpoint
+  architect?: RoleEndpoint
+  developer?: RoleEndpoint
+  reviewers?: ReviewerSlot[]
+}
+
+const sameRole = (a: RoleEndpoint, b: RoleEndpoint) =>
+  a.agent === b.agent &&
+  (a.model || '') === (b.model || '') &&
+  (a.effort || '') === (b.effort || '') &&
+  (a.permissionMode || '') === (b.permissionMode || '')
+
+/** 草稿里相对任务当前配置改过的角色；没有改动返回 null */
+export function rolesPatch(cur: WorkflowRolesPatch, draft: WorkflowRolesPatch): WorkflowRolesPatch | null {
+  const patch: WorkflowRolesPatch = {}
+  for (const k of ['pm', 'architect', 'developer'] as const) {
+    const a = cur[k]
+    const b = draft[k]
+    if (a && b && !sameRole(a, b)) patch[k] = b
+  }
+  const before = cur.reviewers ?? []
+  const after = draft.reviewers ?? []
+  if (after.some((r, i) => !before[i] || r.enabled !== before[i].enabled || !sameRole(r.role, before[i].role))) patch.reviewers = after
+  return Object.keys(patch).length ? patch : null
+}
+
+/** 此刻正在执行的角色：换掉它们会停下当前这一轮 */
+export function busyRoles(task: Pick<WorkflowTask, 'status' | 'units' | 'channelActivity'>) {
+  const act = task.channelActivity ?? {}
+  const reviewers = new Set<string>()
+  for (const u of task.units) {
+    if (u.status !== 'reviewing') continue
+    for (const rv of u.rounds?.[u.rounds.length - 1]?.reviews ?? []) if (rv.status === 'running') reviewers.add(rv.slotId)
+  }
+  return {
+    pm: Boolean(act.pm),
+    architect: Boolean(act.architect),
+    developer: Boolean(act.merger) || task.units.some((u) => u.status === 'coding' || Boolean(act[u.id])),
+    reviewers,
+  }
+}
+
 export const workflowApi = {
   getPreset: (project = '') =>
     api<{
@@ -977,6 +1020,8 @@ export const workflowApi = {
       method: 'POST',
       body: { permId, allow, permanent, note },
     }),
+  updateRoles: (id: string, patch: WorkflowRolesPatch) =>
+    api<WorkflowTask>(`/api/workflows/${encodeURIComponent(id)}/roles`, { method: 'PUT', body: patch }),
   updateGuardian: (id: string, cfg: GuardianConfig, expectedVersion?: number) =>
     api<WorkflowTask>(`/api/workflows/${encodeURIComponent(id)}/guardian`, {
       method: 'PUT',

@@ -38,6 +38,7 @@ import {
   TestTube2Icon,
   Trash2Icon,
   WrenchIcon,
+  UsersRoundIcon,
   XIcon,
 } from 'lucide-react'
 import { toast } from 'sonner'
@@ -60,6 +61,7 @@ import { parseWorkflowTool, toolGroupLabel, toolIcon } from '@/components/tool-v
 import { ViewMenuItems, ViewToggles } from '@/components/view-toggles'
 import { WorkflowCommitDiff } from '@/components/workflow-commit-diff'
 import { WorkflowGuardianPanel } from '@/components/workflow-guardian-panel'
+import { WorkflowRolesDialog } from '@/components/workflow-roles-dialog'
 import { useData } from '@/hooks/use-data'
 import { archiveWorkflowTask, deleteWorkflowTask, useWorkflowTask } from '@/hooks/use-workflows'
 import { useIsMobile } from '@/hooks/use-mobile'
@@ -127,6 +129,7 @@ export function WorkflowView({ id, initialUnit }: { id: string; initialUnit?: st
   const [search, setSearch] = useState('')
   const [mobilePane, setMobilePane] = useState<MobilePane>('chat')
   const [wrappingUp, setWrappingUp] = useState(false)
+  const [rolesOpen, setRolesOpen] = useState(false)
   const initTaskIdRef = useRef<string>('')
   const prevInitialUnitRef = useRef<string | undefined>(initialUnit)
   const prevNavTickRef = useRef<number>(navTick)
@@ -463,6 +466,13 @@ export function WorkflowView({ id, initialUnit }: { id: string; initialUnit?: st
           </a>
         </Button>
 
+        {!archived && !isTerminal && (
+          <Button size="sm" variant="outline" className="hidden sm:inline-flex" onClick={() => setRolesOpen(true)} title="更换角色的 CLI 或模型，立刻生效">
+            <UsersRoundIcon className="size-3.5" />
+            <span className="hidden @2xl/header:inline">角色</span>
+          </Button>
+        )}
+
         {!archived && !isTerminal && !isMerging && (
           <Button
             size="sm"
@@ -540,6 +550,12 @@ export function WorkflowView({ id, initialUnit }: { id: string; initialUnit?: st
                 流程守护
               </DropdownMenuItem>
             )}
+            {!archived && !isTerminal && (
+              <DropdownMenuItem className="sm:hidden" onClick={() => setRolesOpen(true)}>
+                <UsersRoundIcon />
+                更换角色模型
+              </DropdownMenuItem>
+            )}
             <DropdownMenuSeparator className="sm:hidden" />
             {!archived && !isTerminal && !isMerging && (
               <DropdownMenuItem className="sm:hidden" onClick={() => void handleControl(isPaused ? 'resume' : 'pause')}>
@@ -570,6 +586,7 @@ export function WorkflowView({ id, initialUnit }: { id: string; initialUnit?: st
           </DropdownMenuContent>
         </DropdownMenu>
       </PageHeader>
+      <WorkflowRolesDialog task={task} open={rolesOpen && !archived && !isTerminal} onOpenChange={setRolesOpen} onTaskChange={setTask} />
 
       {/* 桌面端全局待审批权限提示条：任意标签/频道下均可即时审批，防止单元静默挂起 */}
       {desktopHiddenPerms.length > 0 && (
@@ -642,6 +659,7 @@ export function WorkflowView({ id, initialUnit }: { id: string; initialUnit?: st
               onTaskChange={setTask}
               onRefresh={refresh}
               onWrapUpPlan={handleWrapUpPlan}
+              onEditRoles={archived || isTerminal ? undefined : () => setRolesOpen(true)}
             />
           </section>
         )}
@@ -714,6 +732,7 @@ function LeftInspectorPane({
   onTaskChange,
   onRefresh,
   onWrapUpPlan,
+  onEditRoles,
 }: {
   task: WorkflowTask
   channel: string
@@ -726,6 +745,7 @@ function LeftInspectorPane({
   onTaskChange: (t: WorkflowTask) => void
   onRefresh: () => Promise<void>
   onWrapUpPlan: () => Promise<void>
+  onEditRoles?: () => void // 任务已结束或归档时不给
 }) {
   // 草稿按 task.id + channel 隔离，避免切频道/自动跟随导致跨频道误发或清空正在编辑的新内容
   const [drafts, setDrafts] = useState<Record<string, string>>({})
@@ -1111,10 +1131,16 @@ function LeftInspectorPane({
         </div>
 
         <div className="flex shrink-0 items-center gap-1.5">
-          {!selectedUnit && !isGuardianChannel && focusRoleModel && (
-            <span className="hidden max-w-36 truncate font-mono text-[11px] text-muted-foreground sm:inline" title={focusRoleModel}>
-              {focusRoleModel}
-            </span>
+          {!selectedUnit && !isGuardianChannel && (onEditRoles || focusRoleModel) && (
+            <button
+              type="button"
+              disabled={!onEditRoles}
+              onClick={onEditRoles}
+              className="hidden max-w-36 truncate rounded-md px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground transition-colors enabled:hover:bg-muted/60 enabled:hover:text-foreground sm:inline"
+              title={onEditRoles ? '更换角色的 CLI 或模型' : focusRoleModel}
+            >
+              {focusRoleModel || '默认模型'}
+            </button>
           )}
           {selectedUnit && (
             <div className="flex shrink-0 items-center gap-1">

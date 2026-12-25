@@ -1449,18 +1449,19 @@ func (h *workflowHub) invokeGuardianHeadless(gctx context.Context, taskID, trigg
 	var out HeadlessReviewOutput
 	var runErr error
 	for try := 1; try <= 2; try++ {
-		out, runErr = h.factory.RunHeadlessJSON(gctx, HeadlessReviewOpts{
+		var used RoleEndpoint
+		out, used, runErr = h.runRoleHeadless(gctx, task, pickRole(wfRoleGuardian, ""), HeadlessReviewOpts{
 			WorkDir:       workDir,
 			Endpoint:      cfg.Role,
 			Prompt:        prompt,
 			Schema:        wfGuardianSchemaJSON,
 			Timeout:       h.guardianTimeout(),
 			AgyExtraAllow: h.effectiveAgyExtraAllow(taskID, task),
-		})
+		}, nil)
 		if runErr == nil || gctx.Err() != nil {
 			break
 		}
-		if _, okRetry := workflowTransientRetryable(cfg.Role.Agent, runErr.Error()); !okRetry || try >= 2 {
+		if _, okRetry := workflowTransientRetryable(used.Agent, runErr.Error()); !okRetry || try >= 2 {
 			break
 		}
 		if serr := workflowSleepCtx(gctx, h.retryBackoff(try)); serr != nil {

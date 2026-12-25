@@ -1,7 +1,6 @@
 package main
 
 import (
-	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -50,6 +49,8 @@ type wfChannelTurn struct {
 type wfSessionMeta struct {
 	agent    string
 	permMode string
+	model    string
+	effort   string
 }
 
 type wfPermEntry struct {
@@ -92,9 +93,10 @@ type workflowHub struct {
 	taskRoots        map[string]*wfTaskRoot                 // taskID -> shared root ctx/cancel
 	unitActive       map[string]*wfUnitHandle               // taskID:unitID -> active runner or takeover-chat handle
 	sessions         map[string]StreamSession               // taskID:channel -> live pipe session
-	sessionMeta      map[string]wfSessionMeta               // taskID:channel -> 实际启动时的 CLI 与规范化权限模式（防跨模式误复用）
+	sessionMeta      map[string]wfSessionMeta               // taskID:channel -> 实际启动时的 CLI、模型、强度与规范化权限模式（配置变了就不复用）
 	sessLocks        map[string]*sync.Mutex                 // taskID:channel -> singleflight lock
 	channelTurnSems  map[string]chan struct{}               // taskID:channel -> 单频道串行 turn 闸门（保证排队追问在旧轮结束后再检查/重建会话）
+	roleCalls        map[*wfRoleCall]struct{}               // 正在执行的代理调用，角色换了 CLI / 模型时据此停下（见 workflow_role_switch.go）
 	perms            map[string]wfPermEntry                 // permID -> resolver & ownership
 	taskWgs          map[string]*sync.WaitGroup             // taskID -> active goroutines
 	taskOps          map[string]string                      // taskID -> task-level exclusive op (delete | merge | pause | resume | cancel)
@@ -1510,6 +1512,7 @@ func (h *workflowHub) getOrStartSession(ctx context.Context, task *WorkflowTask,
 	wantAgent := normAgent(ep.Agent)
 	wantPerm := normalizeSessionPermMode(wantAgent, ep.PermissionMode)
 	ep.PermissionMode = wantPerm
+	wantMeta := wfSessionMeta{agent: wantAgent, permMode: wantPerm, model: endpointModel(ep.Model), effort: ep.Effort}
 	isAgyPlan := wantAgent == agentAgy && wantPerm == "plan"
 	desiredAgyAllow := h.effectiveAgyExtraAllowForMode(task.ID, task, wantPerm)
 
@@ -1541,7 +1544,7 @@ func (h *workflowHub) getOrStartSession(ctx context.Context, task *WorkflowTask,
 		}
 	}
 	if existing != nil {
-		modeOK := !hasMeta || (meta.agent == wantAgent && meta.permMode == wantPerm)
+		modeOK := !hasMeta || meta == wantMeta
 		allowOK := true
 		if modeOK && isAgyPlan {
 			if ac, ok := existing.(agyAllowChecker); ok && !ac.ExtraAllowMatches(desiredAgyAllow) {
@@ -1561,11 +1564,11 @@ func (h *workflowHub) getOrStartSession(ctx context.Context, task *WorkflowTask,
 			}
 			return existing, run, nil
 		}
-		// 仅在同 CLI 重建（权限模式或白名单变更）时沿用原 sessionID 续接，避免跨 CLI 复用 sessionID
+		// 仅在同 CLI 重建（模型、强度、权限模式或白名单变更）时沿用原 sessionID 续接，避免跨 CLI 复用 sessionID
 		if (!modeOK || !allowOK) && (!hasMeta || meta.agent == wantAgent) && resumeID == "" && existing.SessionID() != "" {
 			resumeID = existing.SessionID()
 		}
-		// 已死亡、工作目录变化、权限模式切换或 AGY 白名单更新：驱逐旧会话再按最新配置重建
+		// 已死亡、工作目录变化、模型 / 强度 / 权限模式切换或 AGY 白名单更新：驱逐旧会话再按最新配置重建
 		h.closeSession(task.ID, channel)
 	}
 
@@ -1828,7 +1831,7 @@ func (h *workflowHub) getOrStartSession(ctx context.Context, task *WorkflowTask,
 		return nil, run, errors.New("任务或单元状态已变更，终止新会话注册")
 	}
 	h.sessions[key] = sess
-	h.sessionMeta[key] = wfSessionMeta{agent: wantAgent, permMode: wantPerm}
+	h.sessionMeta[key] = wantMeta
 	h.mu.Unlock()
 
 	_, _ = h.store.update(task.ID, 0, func(t *WorkflowTask) error {
@@ -2007,11 +2010,20 @@ func (h *workflowHub) sendTurnManagedWithPromptFn(ctx context.Context, task *Wor
 		return StreamTurnResult{IsError: true, Error: err.Error()}, err
 	}
 
-	tryOnce := func(rid string, continueOnResume string) (StreamTurnResult, bool, error) {
+	pick := pickRole(role, unitID)
+	switched := false // 本轮执行到一半换过 CLI 或模型
+	usedRID := ""     // 最近一次尝试续接的会话
+
+	// attempt 按 use 跑一次；stale=true 表示跑到一半角色配置变了、已停下，nextRID 是可供续接的会话
+	attempt := func(use, cfg RoleEndpoint, rid, continueOnResume string) (res StreamTurnResult, alive, stale bool, nextRID string, err error) {
+		usedRID = rid
 		h.setChannelActivityIfActive(task.ID, channel, "正在启动代理…")
-		sess, _, err := h.getOrStartSession(ctx, task, channel, role, unitID, workDir, rid, ep)
+		sess, _, err := h.getOrStartSession(ctx, task, channel, role, unitID, workDir, rid, use)
 		if err != nil {
-			return StreamTurnResult{IsError: true, Error: err.Error()}, false, err
+			// 启动期间恰好换了配置：旧 CLI 起不来也无所谓，直接用新的
+			_, now, _ := h.currentRole(task, pick, ep)
+			stale = ctx.Err() == nil && !sameEndpoint(now, cfg)
+			return StreamTurnResult{IsError: true, Error: err.Error()}, false, stale, rid, err
 		}
 		actualResumed := rid != "" && sess.SessionID() == rid
 		// 仅在底层会话确实恢复了原 session 时才发精简续接语；若回退到了空白新会话，始终走 promptForSession(false) 携带完整规格/Schema/完成令牌
@@ -2020,28 +2032,65 @@ func (h *workflowHub) sendTurnManagedWithPromptFn(ctx context.Context, task *Wor
 			prompt = continueOnResume
 		} else {
 			prompt = promptForSession(actualResumed)
+			if switched {
+				prompt = roleSwitchNote(role) + prompt
+			}
+			if !actualResumed {
+				prompt = h.roleHandover(task.ID, channel, role, use.Agent) + prompt
+			}
 		}
 		h.setChannelActivityIfActive(task.ID, channel, "正在思考与分析…")
 		h.beginChannelLive(task.ID, channel, role, unitID)
 		turnCtx, cancel, timedOut := h.withActiveTurnTimeout(ctx, task.ID, channel, h.turnTimeout(), h.turnHardCap())
 		defer cancel()
 		defer h.endChannelLive(task.ID, channel)
-		res, err := sess.SendTurn(turnCtx, prompt)
-		if timedOut.Load() && ctx.Err() == nil {
+		call, untrack := h.trackRoleCall(task.ID, pick, cfg, cancel)
+		defer untrack()
+		nextRID = rid
+		if call.stale.Load() {
+			err = context.Canceled
+		} else {
+			res, err = sess.SendTurn(turnCtx, prompt)
+			nextRID = firstNonEmpty(strings.TrimSpace(res.SessionID), sess.SessionID(), rid)
+		}
+		// 赶在停下之前已经完成的回复照常采用
+		stale = call.stale.Load() && ctx.Err() == nil && (err != nil || res.IsError)
+		if timedOut.Load() && ctx.Err() == nil && !stale {
 			err = fmt.Errorf("本轮执行超时（%s）", timedOut.Reason())
 			res.IsError = true
 			res.Error = err.Error()
 		}
-		alive := sess.Alive()
-		if err != nil || ctx.Err() != nil || !alive {
+		alive = sess.Alive()
+		if err != nil || ctx.Err() != nil || !alive || stale {
 			h.closeSessionIfSame(task.ID, channel, sess)
 		}
-		return res, alive, err
+		return res, alive, stale, nextRID, err
+	}
+
+	// tryOnce 每次都取角色当前的配置；跑到一半换了 CLI 或模型，就停下旧的，由新的接着做
+	tryOnce := func(rid string, continueOnResume string) (StreamTurnResult, bool, error) {
+		use, cfg, _ := h.currentRole(task, pick, ep)
+		for {
+			res, alive, stale, nextRID, err := attempt(use, cfg, rid, continueOnResume)
+			if !stale {
+				return res, alive, err
+			}
+			prevAgent := normAgent(use.Agent)
+			use, cfg, _ = h.currentRole(task, pick, ep)
+			rid, continueOnResume, switched = nextRID, "", true
+			if normAgent(use.Agent) != prevAgent {
+				rid = ""
+			}
+			h.appendMsg(task.ID, channel, WorkflowMsg{
+				ID: "sw-" + randHexStr(8), Role: "system", At: time.Now().UnixMilli(),
+				Text: fmt.Sprintf("%s已换成 %s：正在执行的这一轮已停下，由新配置接着做", roleDisplayName(role), endpointLabel(use)),
+			})
+		}
 	}
 
 	res, alive, err := tryOnce(resumeID, "")
 	// --resume 启动后因旧会话失效/工作目录变更而秒退时，清空旧 sessionID 并自动回退重开新会话重试一次
-	if err != nil && resumeID != "" && ctx.Err() == nil && !alive && strings.TrimSpace(res.Text) == "" {
+	if err != nil && usedRID != "" && ctx.Err() == nil && !alive && strings.TrimSpace(res.Text) == "" {
 		_, _ = h.store.update(task.ID, 0, func(t *WorkflowTask) error {
 			switch role {
 			case wfRolePM:
@@ -2068,7 +2117,8 @@ func (h *workflowHub) sendTurnManagedWithPromptFn(ctx context.Context, task *Wor
 		if err == nil && !res.IsError {
 			break
 		}
-		what, okRetry := workflowTransientRetryable(ep.Agent, errText)
+		use, _, _ := h.currentRole(task, pick, ep)
+		what, okRetry := workflowTransientRetryable(use.Agent, errText)
 		if !okRetry {
 			break
 		}
@@ -2334,10 +2384,6 @@ func (h *workflowHub) sendChannelMessageWithMode(taskID, channel, text, mode str
 		if u.WorktreePath == "" || !isDir(u.WorktreePath) {
 			return nil, errors.New("该单元尚未准备独立 worktree，拒绝在主工作区执行写操作")
 		}
-		ep := task.RoleConfig.Developer
-		if u.DevOverride != nil {
-			ep = *u.DevOverride
-		}
 		wd := u.WorktreePath
 		uid := u.ID
 		expectedGen := u.Generation
@@ -2373,7 +2419,7 @@ func (h *workflowHub) sendChannelMessageWithMode(taskID, channel, text, mode str
 				close(doneCh)
 			}()
 			<-ready
-			h.runAdHocUnitTurn(uctx, taskID, uid, expectedGen, wd, ep, text, actTok)
+			h.runAdHocUnitTurn(uctx, taskID, uid, expectedGen, wd, text, actTok)
 		}) {
 			h.clearChannelActivity(taskID, uid, actTok)
 			ucancel()
@@ -2581,7 +2627,7 @@ func (h *workflowHub) sendChannelMessageWithMode(taskID, channel, text, mode str
 			archCtx, archTurn, finishArch := h.registerChannelTurn(taskID, "architect", "architect-chat", actTok, rootCtx)
 			if !h.spawnTaskGoroutine(taskID, "", "arch-msg", func() {
 				defer finishArch()
-				h.runAdHocRoleTurnRegistered(archCtx, archTurn, taskID, "architect", wfRoleArchitect, "", task.ProjectPath, task.RoleConfig.Architect, text, actTok)
+				h.runAdHocRoleTurnRegistered(archCtx, archTurn, taskID, "architect", wfRoleArchitect, "", task.ProjectPath, text, actTok)
 			}) {
 				h.clearChannelActivity(taskID, "architect", actTok)
 				finishArch()
@@ -2592,7 +2638,7 @@ func (h *workflowHub) sendChannelMessageWithMode(taskID, channel, text, mode str
 	return updated, nil
 }
 
-func (h *workflowHub) runAdHocUnitTurn(ctx context.Context, taskID, unitID string, expectedGen int, workDir string, ep RoleEndpoint, text string, actTok uint64) {
+func (h *workflowHub) runAdHocUnitTurn(ctx context.Context, taskID, unitID string, expectedGen int, workDir string, text string, actTok uint64) {
 	if actTok == 0 {
 		actTok = h.beginChannelActivity(taskID, unitID, "正在处理你的消息…")
 	}
@@ -2608,7 +2654,7 @@ func (h *workflowHub) runAdHocUnitTurn(ctx context.Context, taskID, unitID strin
 	if u == nil || !u.HumanTakeover || strings.TrimSpace(u.TerminalChatID) != "" || (expectedGen > 0 && u.Generation != expectedGen) {
 		return
 	}
-	res, err := h.sendTurnManaged(ctx, task, unitID, wfRoleDeveloper, unitID, workDir, u.DevSessionID, ep, text)
+	res, err := h.sendTurnManaged(ctx, task, unitID, wfRoleDeveloper, unitID, workDir, u.DevSessionID, task.developerEndpoint(unitID), text)
 	if ctx.Err() != nil {
 		return
 	}
@@ -2634,17 +2680,17 @@ func (h *workflowHub) runAdHocUnitTurn(ctx context.Context, taskID, unitID strin
 	}
 }
 
-func (h *workflowHub) runAdHocRoleTurn(taskID, channel, role, unitID, workDir string, ep RoleEndpoint, text string, actTok uint64) {
+func (h *workflowHub) runAdHocRoleTurn(taskID, channel, role, unitID, workDir string, text string, actTok uint64) {
 	if actTok == 0 {
 		actTok = h.beginChannelActivity(taskID, channel, "正在处理你的消息…")
 	}
 	rootCtx := h.taskContext(taskID)
 	ctx, turn, finishTurn := h.registerChannelTurn(taskID, channel, role+"-chat", actTok, rootCtx)
 	defer finishTurn()
-	h.runAdHocRoleTurnRegistered(ctx, turn, taskID, channel, role, unitID, workDir, ep, text, actTok)
+	h.runAdHocRoleTurnRegistered(ctx, turn, taskID, channel, role, unitID, workDir, text, actTok)
 }
 
-func (h *workflowHub) runAdHocRoleTurnRegistered(ctx context.Context, turn *wfChannelTurn, taskID, channel, role, unitID, workDir string, ep RoleEndpoint, text string, actTok uint64) {
+func (h *workflowHub) runAdHocRoleTurnRegistered(ctx context.Context, turn *wfChannelTurn, taskID, channel, role, unitID, workDir string, text string, actTok uint64) {
 	if actTok == 0 {
 		actTok = h.beginChannelActivity(taskID, channel, "正在处理你的消息…")
 	}
@@ -2668,6 +2714,7 @@ func (h *workflowHub) runAdHocRoleTurnRegistered(ctx context.Context, turn *wfCh
 	if role == wfRoleArchitect && isPlanPendingApproval(task) {
 		prompt += buildPlanDiscussionNote(h.pendingPlanNonce(task))
 	}
+	ep, _ := pickRole(role, unitID)(task)
 	res, err := h.sendTurnManaged(ctx, task, channel, role, unitID, workDir, resumeID, ep, prompt)
 	if (turn != nil && turn.interrupted.Load()) || ctx.Err() != nil {
 		return
@@ -3602,14 +3649,10 @@ roundLoop:
 				return
 			}
 			if !submitReview {
-				devEP := t.RoleConfig.Developer
-				if u.DevOverride != nil {
-					devEP = *u.DevOverride
-				}
 				nonce := randHexStr(10)
 				devPrompt := buildDeveloperPrompt(t, u, archText, nonce, roundNum, feedback)
 
-				turnRes, sessErr := h.sendTurnManaged(ctx, t, unitID, wfRoleDeveloper, unitID, u.WorktreePath, u.DevSessionID, devEP, devPrompt)
+				turnRes, sessErr := h.sendTurnManaged(ctx, t, unitID, wfRoleDeveloper, unitID, u.WorktreePath, u.DevSessionID, t.developerEndpoint(unitID), devPrompt)
 				if ctx.Err() != nil {
 					return
 				}
@@ -3634,7 +3677,13 @@ roundLoop:
 						return
 					}
 					followPrompt := fmt.Sprintf("你上一条回复未附带本轮完成令牌 %s。如果你已完成编码与自检，请确认并原样回复 %s；如果尚未完成，请继续补全后附带该令牌。", doneToken, doneToken)
-					turnRes2, sessErr2 := h.sendTurnManaged(ctx, tNow, unitID, wfRoleDeveloper, unitID, uNow.WorktreePath, uNow.DevSessionID, devEP, followPrompt)
+					turnRes2, sessErr2 := h.sendTurnManagedWithPromptFn(ctx, tNow, unitID, wfRoleDeveloper, unitID, uNow.WorktreePath, uNow.DevSessionID, tNow.developerEndpoint(unitID), func(resumed bool) string {
+						if resumed {
+							return followPrompt
+						}
+						// 会话没接上（中途换了 CLI 等）：新会话不知道要做什么，得重发完整任务
+						return roleSwitchNote(wfRoleDeveloper) + devPrompt
+					})
 					if ctx.Err() != nil {
 						return
 					}
@@ -3823,7 +3872,6 @@ roundLoop:
 		if len(enabledRevs) == 0 {
 			approvedToMerge = true
 		} else {
-			reviewRestarted := false
 		reviewLoop:
 			for {
 				uCur := t.findUnit(unitID)
@@ -3837,21 +3885,17 @@ roundLoop:
 				}
 				switch outcome {
 				case "restart_review":
-					if !reviewRestarted {
-						reviewRestarted = true
-						fresh, okFresh := h.store.get(taskID)
-						if !okFresh {
-							return
-						}
-						t = fresh
-						if len(t.RoleConfig.enabledReviewers()) == 0 {
-							approvedToMerge = true
-							break reviewLoop
-						}
-						continue reviewLoop
+					// 只在本轮期间又改过审查员时才会走到这里，按最新配置重审
+					fresh, okFresh := h.store.get(taskID)
+					if !okFresh {
+						return
 					}
-					h.markUnitBlocked(taskID, unitID, gen, wfUnitRunnerError, "reviewing", cmp.Or(blockReason, "审查员配置已更新，请重试审查"))
-					return
+					t = fresh
+					if len(t.RoleConfig.enabledReviewers()) == 0 {
+						approvedToMerge = true
+						break reviewLoop
+					}
+					continue reviewLoop
 				case "approve":
 					approvedToMerge = true
 					break reviewLoop
@@ -4218,7 +4262,8 @@ func (h *workflowHub) runReviewAndConverge(ctx context.Context, task *WorkflowTa
 	if u == nil {
 		return "cancelled", "", "", "", ""
 	}
-	enabled := task.RoleConfig.enabledReviewers()
+	enabled := task.RoleConfig.enabledReviewers() // 实际参与本轮的配置，中途更换时随之更新
+	slots := slices.Clone(enabled)                // 本轮开始时的配置
 
 	// 准备只读审查快照（严格校验父目录边界，绝不还原软链）
 	snapParent := filepath.Join(h.store.taskDir(task.ID), "snapshots")
@@ -4316,18 +4361,28 @@ func (h *workflowHub) runReviewAndConverge(ctx context.Context, task *WorkflowTa
 		var out HeadlessReviewOutput
 		var runErr error
 		for revTry := 1; revTry <= 2; revTry++ {
-			out, runErr = h.factory.RunHeadlessJSON(ctx, HeadlessReviewOpts{
+			var used RoleEndpoint
+			out, used, runErr = h.runRoleHeadless(ctx, task, pickReviewer(sl.ID), HeadlessReviewOpts{
 				WorkDir:       snapDir,
 				Endpoint:      sl.Role,
 				Prompt:        prompt,
 				Schema:        wfReviewSchemaJSON,
 				Timeout:       15 * time.Minute,
 				AgyExtraAllow: h.effectiveAgyExtraAllow(task.ID, task),
+			}, func(use RoleEndpoint) {
+				// 中途换了 CLI 或模型：界面和收尾时的配置比对都跟着换
+				enabled[idx].Role = use
+				if rv.Agent == normAgent(use.Agent) && rv.Model == use.Model && rv.Effort == use.Effort {
+					return
+				}
+				rv.Agent, rv.Model, rv.Effort = normAgent(use.Agent), use.Model, use.Effort
+				rv.StartedAt = time.Now().UnixMilli()
+				h.updateSingleReview(task.ID, unitID, gen, codingRoundNum, &rv)
 			})
 			if runErr == nil || ctx.Err() != nil {
 				break
 			}
-			if _, okRetry := workflowTransientRetryable(sl.Role.Agent, runErr.Error()); !okRetry || revTry >= 2 {
+			if _, okRetry := workflowTransientRetryable(used.Agent, runErr.Error()); !okRetry || revTry >= 2 {
 				break
 			}
 			if serr := workflowSleepCtx(ctx, h.retryBackoff(revTry)); serr != nil {
@@ -4416,7 +4471,7 @@ func (h *workflowHub) runReviewAndConverge(ctx context.Context, task *WorkflowTa
 			wg.Add(1)
 			go func(idx int) {
 				defer wg.Done()
-				runSlot(idx, enabled[idx], initRevs[idx], rerun)
+				runSlot(idx, slots[idx], initRevs[idx], rerun)
 			}(i)
 		}
 		wg.Wait()
@@ -4872,14 +4927,14 @@ func (h *workflowHub) runArchGuidance(ctx context.Context, task *WorkflowTask, w
 			workDir = tmpDir
 		}
 	}
-	out, err := h.factory.RunHeadlessJSON(ctx, HeadlessReviewOpts{
+	out, _, err := h.runRoleHeadless(ctx, task, pickRole(wfRoleArchitect, ""), HeadlessReviewOpts{
 		WorkDir:       workDir,
 		Endpoint:      task.RoleConfig.Architect,
 		Prompt:        prompt,
 		Schema:        wfArchGuidanceSchemaJSON,
 		Timeout:       wfArchitectHeadlessTimeout,
 		AgyExtraAllow: h.effectiveAgyExtraAllow(task.ID, task),
-	})
+	}, nil)
 	if err != nil {
 		return doc, err
 	}
@@ -4977,14 +5032,14 @@ func (h *workflowHub) arbitrateRedesign(ctx context.Context, task *WorkflowTask,
 }
 
 func (h *workflowHub) runArbitration(ctx context.Context, task *WorkflowTask, workDir, prompt, fallbackPlan string) (string, string, error) {
-	out, err := h.factory.RunHeadlessJSON(ctx, HeadlessReviewOpts{
+	out, _, err := h.runRoleHeadless(ctx, task, pickRole(wfRoleArchitect, ""), HeadlessReviewOpts{
 		WorkDir:       workDir,
 		Endpoint:      task.RoleConfig.Architect,
 		Prompt:        prompt,
 		Schema:        wfArbitrationSchemaJSON,
 		Timeout:       wfArchitectHeadlessTimeout,
 		AgyExtraAllow: h.effectiveAgyExtraAllow(task.ID, task),
-	})
+	}, nil)
 	if err != nil {
 		return "", "", err
 	}
@@ -5936,6 +5991,7 @@ func (h *workflowHub) runIntegrationAndAcceptance(ctx context.Context, taskID st
 		wg      sync.WaitGroup
 	)
 	pmStartedAt := time.Now().UnixMilli()
+	archUsed, pmUsed := t.RoleConfig.Architect, t.RoleConfig.PM // 实际给出结论的配置，中途可能更换
 
 	wg.Add(1)
 	go func() {
@@ -5953,19 +6009,19 @@ func (h *workflowHub) runIntegrationAndAcceptance(ctx context.Context, taskID st
 		}
 		defer h.slots.release()
 		for accTry := 1; accTry <= 2; accTry++ {
-			archOut, archErr = h.factory.RunHeadlessJSON(ctx, HeadlessReviewOpts{
+			archOut, archUsed, archErr = h.runRoleHeadless(ctx, t, pickRole(wfRoleArchitect, ""), HeadlessReviewOpts{
 				WorkDir:       intDir,
 				Endpoint:      t.RoleConfig.Architect,
 				Prompt:        accPrompt,
 				Schema:        finalAcceptanceSchema,
 				Timeout:       wfArchitectHeadlessTimeout,
 				AgyExtraAllow: h.effectiveAgyExtraAllow(t.ID, t),
-			})
+			}, nil)
 			if archErr == nil || ctx.Err() != nil {
 				break
 			}
 			// 瞬时故障或单次超时（多为 agy 命令被拒反复续跑耗光时限）都自动再跑一次，免得终验直接暂停等人恢复
-			if _, okRetry := workflowTransientRetryable(t.RoleConfig.Architect.Agent, archErr.Error()); !(okRetry || isHeadlessTimeout(archErr)) || accTry >= 2 {
+			if _, okRetry := workflowTransientRetryable(archUsed.Agent, archErr.Error()); !(okRetry || isHeadlessTimeout(archErr)) || accTry >= 2 {
 				break
 			}
 			if serr := workflowSleepCtx(ctx, h.retryBackoff(accTry)); serr != nil {
@@ -5992,19 +6048,19 @@ func (h *workflowHub) runIntegrationAndAcceptance(ctx context.Context, taskID st
 			}
 			defer h.slots.release()
 			for pmTry := 1; pmTry <= 2; pmTry++ {
-				pmOut, pmErr = h.factory.RunHeadlessJSON(ctx, HeadlessReviewOpts{
+				pmOut, pmUsed, pmErr = h.runRoleHeadless(ctx, t, pickRole(wfRolePM, ""), HeadlessReviewOpts{
 					WorkDir:       intDir,
 					Endpoint:      t.RoleConfig.PM,
 					Prompt:        pmPrompt,
 					Schema:        wfPMReviewSchemaJSON,
 					Timeout:       wfArchitectHeadlessTimeout,
 					AgyExtraAllow: h.effectiveAgyExtraAllow(t.ID, t),
-				})
+				}, nil)
 				if pmErr == nil || ctx.Err() != nil {
 					break
 				}
 				// 瞬时故障或单次超时（多为 agy 命令被拒反复续跑耗光时限）都自动再跑一次，免得终验直接暂停等人恢复
-				if _, okRetry := workflowTransientRetryable(t.RoleConfig.PM.Agent, pmErr.Error()); !(okRetry || isHeadlessTimeout(pmErr)) || pmTry >= 2 {
+				if _, okRetry := workflowTransientRetryable(pmUsed.Agent, pmErr.Error()); !(okRetry || isHeadlessTimeout(pmErr)) || pmTry >= 2 {
 					break
 				}
 				if serr := workflowSleepCtx(ctx, h.retryBackoff(pmTry)); serr != nil {
@@ -6189,11 +6245,11 @@ func (h *workflowHub) runIntegrationAndAcceptance(ctx context.Context, taskID st
 
 	appendFinalMsgs := func() {
 		h.appendMsg(taskID, "architect", WorkflowMsg{
-			ID: "a-" + randHexStr(8), Role: "assistant", Author: roleDisplayName(wfRoleArchitect), Agent: normAgent(t.RoleConfig.Architect.Agent), Text: accMD.String(), At: time.Now().UnixMilli(),
+			ID: "a-" + randHexStr(8), Role: "assistant", Author: roleDisplayName(wfRoleArchitect), Agent: normAgent(archUsed.Agent), Text: accMD.String(), At: time.Now().UnixMilli(),
 		})
 		if pmReviewActive && pmValid && pmMD != "" {
 			h.appendMsg(taskID, "pm", WorkflowMsg{
-				ID: "pmr-" + randHexStr(8), Role: "assistant", Author: roleDisplayName(wfRolePM), Agent: normAgent(t.RoleConfig.PM.Agent), Text: pmMD, At: time.Now().UnixMilli(),
+				ID: "pmr-" + randHexStr(8), Role: "assistant", Author: roleDisplayName(wfRolePM), Agent: normAgent(pmUsed.Agent), Text: pmMD, At: time.Now().UnixMilli(),
 			})
 		} else if pmReviewActive && pmFailureMsg != "" {
 			h.appendMsg(taskID, "pm", WorkflowMsg{
@@ -6568,6 +6624,7 @@ func (h *workflowHub) runArchitectDeltaPlanning(ctx context.Context, taskID stri
 		}
 	}
 	round := max(task.PMReviewRound, task.ArchHoldRemediationsUsed, deltaSeq, 1)
+	archUsed := task.RoleConfig.Architect
 
 	archActivity := fmt.Sprintf("第 %d 轮终验阻断增量补差规划中", max(task.ArchHoldRemediationsUsed, 1))
 	if attachPM {
@@ -6658,18 +6715,18 @@ func (h *workflowHub) runArchitectDeltaPlanning(ctx context.Context, taskID stri
 		func() {
 			defer h.slots.release()
 			for try := 1; try <= 2; try++ {
-				out, runErr = h.factory.RunHeadlessJSON(ctx, HeadlessReviewOpts{
+				out, archUsed, runErr = h.runRoleHeadless(ctx, task, pickRole(wfRoleArchitect, ""), HeadlessReviewOpts{
 					WorkDir:       intDir,
 					Endpoint:      task.RoleConfig.Architect,
 					Prompt:        prompt,
 					Schema:        wfDeltaPlanSchemaJSON,
 					Timeout:       wfArchitectHeadlessTimeout,
 					AgyExtraAllow: h.effectiveAgyExtraAllow(task.ID, task),
-				})
+				}, nil)
 				if runErr == nil || ctx.Err() != nil {
 					break
 				}
-				if _, okRetry := workflowTransientRetryable(task.RoleConfig.Architect.Agent, runErr.Error()); !okRetry || try >= 2 {
+				if _, okRetry := workflowTransientRetryable(archUsed.Agent, runErr.Error()); !okRetry || try >= 2 {
 					break
 				}
 				if serr := workflowSleepCtx(ctx, h.retryBackoff(try)); serr != nil {
@@ -6854,7 +6911,7 @@ func (h *workflowHub) runArchitectDeltaPlanning(ctx context.Context, taskID stri
 		return false
 	}
 	h.appendMsg(taskID, "architect", WorkflowMsg{
-		ID: "dp-" + randHexStr(8), Role: "assistant", Author: roleDisplayName(wfRoleArchitect), Agent: normAgent(task.RoleConfig.Architect.Agent), Text: msgMD.String(), At: time.Now().UnixMilli(),
+		ID: "dp-" + randHexStr(8), Role: "assistant", Author: roleDisplayName(wfRoleArchitect), Agent: normAgent(archUsed.Agent), Text: msgMD.String(), At: time.Now().UnixMilli(),
 	})
 	h.broadcastLatestTask(taskID, updated)
 	return true
@@ -8202,10 +8259,7 @@ func (h *workflowHub) unitAction(ctx context.Context, taskID, unitID string, req
 			if u.WorktreePath == "" || !isDir(u.WorktreePath) {
 				return errors.New("该单元尚未准备独立 worktree，无法转入终端接管")
 			}
-			devEP = t.RoleConfig.Developer
-			if u.DevOverride != nil {
-				devEP = *u.DevOverride
-			}
+			devEP = t.developerEndpoint(unitID)
 			devSessionID = u.DevSessionID
 			wtDir = u.WorktreePath
 			project = t.Project
@@ -8389,106 +8443,6 @@ func sameReviewerSlots(a, b []ReviewerSlot) bool {
 		}
 	}
 	return true
-}
-
-// syncActiveWorkflowPresets 将刚保存的工作流角色与审查员配置同步到对应作用域下全部进行中（未归档且非终态）的编排任务：
-//   - 更新 Reviewers、Architect/PM/Developer、Guardian 与并发/收敛参数；
-//   - 若 PM/Architect/Developer 切换了底层 CLI，则清理旧会话 ID 并关闭空闲旧会话，避免跨 CLI 复用会话失败；
-//   - 若启用的审查员发生变化且任务正在执行中，将因审查器异常卡在 runner_error/reviewing 的单元自动重新入队复审。
-func (h *workflowHub) syncActiveWorkflowPresets(project string, cfg WorkflowPresetConfig) int {
-	if h == nil || h.store == nil {
-		return 0
-	}
-	synced := 0
-	for _, snap := range h.store.allTasks() {
-		if snap == nil || snap.ArchivedAt > 0 || isTerminalWorkflowStatus(snap.Status) {
-			continue
-		}
-		if project != "" {
-			if snap.Project != project {
-				continue
-			}
-		} else if h.s != nil && h.s.hasProjectWorkflowPreset(snap.Project) {
-			continue
-		}
-		var (
-			closePM   bool
-			closeArch bool
-			requeue   bool
-		)
-		updated, err := h.store.update(snap.ID, 0, func(t *WorkflowTask) error {
-			if t.ArchivedAt > 0 || isTerminalWorkflowStatus(t.Status) {
-				return errors.New("skip terminal or archived")
-			}
-			nextCfg := cfg.clone()
-			prevEnabled := t.RoleConfig.enabledReviewers()
-			nextEnabled := nextCfg.enabledReviewers()
-			revsChanged := !sameReviewerSlots(prevEnabled, nextEnabled)
-
-			if normAgent(t.RoleConfig.PM.Agent) != normAgent(nextCfg.PM.Agent) {
-				t.PMSessionID = ""
-				closePM = true
-			}
-			t.RoleConfig.PM = nextCfg.PM
-
-			if normAgent(t.RoleConfig.Architect.Agent) != normAgent(nextCfg.Architect.Agent) {
-				t.ArchitectSessionID = ""
-				closeArch = true
-			}
-			t.RoleConfig.Architect = nextCfg.Architect
-
-			if normAgent(t.RoleConfig.Developer.Agent) != normAgent(nextCfg.Developer.Agent) {
-				for _, u := range t.Units {
-					switch u.Status {
-					case wfUnitWaitingDeps, wfUnitQueued, wfUnitWaitingHuman, wfUnitRunnerError, wfUnitEnvironmentBlocked, wfUnitPaused:
-						u.DevSessionID = ""
-					}
-				}
-			}
-			t.RoleConfig.Developer = nextCfg.Developer
-
-			t.RoleConfig.Reviewers = nextCfg.Reviewers
-			t.RoleConfig.Guardian = nextCfg.Guardian
-			t.RoleConfig.MaxConcurrentAgents = nextCfg.MaxConcurrentAgents
-			t.RoleConfig.MaxFixRounds = nextCfg.MaxFixRounds
-			t.RoleConfig.MaxRollbacks = nextCfg.MaxRollbacks
-			t.RoleConfig.MaxArchInterventions = nextCfg.MaxArchInterventions
-			t.RoleConfig.MaxPMReviewRounds = nextCfg.MaxPMReviewRounds
-
-			if revsChanged && t.Status == wfTaskExecuting {
-				for _, u := range t.Units {
-					if u.Status == wfUnitRunnerError && u.FailedPhase == "reviewing" && !u.HumanTakeover && u.TerminalChatID == "" {
-						u.Generation++
-						u.Status = wfUnitQueued
-						u.WaitingReason = ""
-						u.LastError = ""
-						u.ActiveActor = "reviewer"
-						u.Activity = "审查员配置已更新，重新排队审查"
-						requeue = true
-					}
-				}
-				if requeue {
-					recomputeFeatureStatuses(t)
-				}
-			}
-			return nil
-		})
-		if err != nil || updated == nil {
-			continue
-		}
-		synced++
-		if closePM && h.currentChannelToken(updated.ID, wfRolePM) == 0 {
-			h.closeSession(updated.ID, wfRolePM)
-		}
-		if closeArch && h.currentChannelToken(updated.ID, wfRoleArchitect) == 0 {
-			h.closeSession(updated.ID, wfRoleArchitect)
-		}
-		h.broadcastTask(updated)
-		if requeue {
-			h.scheduleUnits(updated.ID)
-		}
-	}
-	return synced
 }
 
 func roleDisplayName(role string) string {
