@@ -76,8 +76,10 @@ func (s *Server) sleepChat(t TmuxSession, a agentState) error {
 	}
 	if ch, ok := s.native.get(t.Name); ok {
 		if !ch.tryBeginSleep() {
-			return nil // 刚收到新消息 / 有待决权限 / 正在接力：跳过本次休眠
+			return nil // 刚收到新消息 / 有待决权限 / 正在接力 / 后台任务仍在跑：跳过本次休眠
 		}
+	} else if s.chats != nil && s.chats.hasBackground(t.Name) {
+		return nil // ACP 或终端对话后台任务仍在跑：绝不休眠杀掉子进程
 	}
 	transcript := a.Transcript
 	if transcript == "" {

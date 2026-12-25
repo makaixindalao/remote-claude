@@ -840,7 +840,7 @@ func (s *Server) handoffACPToTerminal(q url.Values, name, agent, resume string, 
 	}
 	for _, ch := range toCloseNative {
 		ch.mu.Lock()
-		if ch.running || len(ch.queue) > 0 || len(ch.activePerms) > 0 {
+		if ch.isBusyLocked() || len(ch.queue) > 0 || len(ch.activePerms) > 0 {
 			ch.mu.Unlock()
 			releaseLocked()
 			return http.StatusConflict, "对话正在回复、等待审批或有排队消息，请等本轮完成或先中断后再切换到终端"

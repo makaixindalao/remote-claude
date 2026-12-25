@@ -2372,6 +2372,23 @@ func (s *Server) opencodeTasks(r *opencodeReader, sessionID string) []Subagent {
 	return out
 }
 
+// opencodeACPChildID 从 OpenCode ACP tool_call_update 提取子代理会话 ID，优先结构化字段并跳过父会话 ID；
+// structured=true 表示来自明确的结构化字段（childSessionID/sessionId），false 表示从纯文本正则推断。
+func opencodeACPChildID(rawOutput json.RawMessage, text, parentID string) (id string, structured bool) {
+	var m map[string]any
+	if len(rawOutput) > 0 && json.Unmarshal(rawOutput, &m) == nil && m != nil {
+		if id := opencodeToolChildID(m, nil, "", nil); id != "" && id != parentID {
+			return id, true
+		}
+	}
+	for _, id := range opencodeSesIDRe.FindAllString(string(rawOutput)+"\n"+text, -1) {
+		if id != "" && id != parentID && sessionIDRe.MatchString(id) {
+			return id, false
+		}
+	}
+	return "", false
+}
+
 // opencodeSubagentOf：从父会话的 task 工具调用里找对应子代理会话 ID
 func opencodeSubagentOf(dbOrPath, sessionID, call string) string {
 	if id, ok := strings.CutPrefix(call, "opencode:"); ok && sessionIDRe.MatchString(id) {
@@ -2393,9 +2410,47 @@ func opencodeSubagentOf(dbOrPath, sessionID, call string) string {
 func (s *Server) writeOpencodeAgent(w http.ResponseWriter, r *http.Request, sessionID, dbOrPath, cwd string) {
 	q := r.URL.Query()
 	id := subagentParam(q)
+	validChild := func(cand string) bool {
+		if !sessionIDRe.MatchString(cand) {
+			return false
+		}
+		if sessionID == "" {
+			return true
+		}
+		if cand == sessionID {
+			return false
+		}
+		if sess, ok := s.opencodeByID(cand); ok {
+			return sess.parentID == sessionID
+		}
+		return true
+	}
 	if id == "" {
 		tool := q.Get("tool")
-		id = opencodeSubagentOf(cmp.Or(dbOrPath, s.opencodeDBPath()), sessionID, tool)
+		fromRoom := false
+		if tool != "" && sessionID != "" && s.acp != nil && s.chats != nil {
+			if ch, ok := s.acp.bySessionID(agentOpencode, sessionID); ok {
+				rm := s.chats.room(ch.name)
+				rm.mu.Lock()
+				id = rm.opencode.subs[tool]
+				rm.mu.Unlock()
+				fromRoom = id != ""
+			}
+		}
+		if id != "" && fromRoom {
+			if !validChild(id) {
+				id = ""
+			} else if _, ok := s.opencodeByID(id); !ok {
+				if dbID := opencodeSubagentOf(cmp.Or(dbOrPath, s.opencodeDBPath()), sessionID, tool); dbID != "" && validChild(dbID) {
+					id = dbID
+				}
+			}
+		}
+		if id == "" {
+			if dbID := opencodeSubagentOf(cmp.Or(dbOrPath, s.opencodeDBPath()), sessionID, tool); validChild(dbID) {
+				id = dbID
+			}
+		}
 		if id == "" && sessionID != "" {
 			if kids := s.opencodeChildren(sessionID); len(kids) == 1 && tool != "" {
 				id = kids[0].id
@@ -2408,6 +2463,11 @@ func (s *Server) writeOpencodeAgent(w http.ResponseWriter, r *http.Request, sess
 	}
 	var childInfo SessionInfo
 	if sess, ok := s.opencodeByID(id); ok {
+		// 统一校验最终目标会话的父会话归属，彻底阻止 room 映射或 DB 文本回退导致的跨会话串号
+		if sessionID != "" && sess.parentID != sessionID {
+			writeErr(w, http.StatusNotFound, "找不到这个子代理的记录")
+			return
+		}
 		childInfo = s.opencodeInfo(sess)
 	} else {
 		path := cmp.Or(dbOrPath, s.opencodeDBPath())

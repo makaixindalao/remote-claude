@@ -704,6 +704,29 @@ func (rm *room) syncAgyLocked(path string, running bool) (added []Entry, reset b
 	return added, reset, nil
 }
 
+// syncAgyTasksLocked 专供原生 ACP 模式增量同步主会话库里的后台命令（rm.agy.bg）与子代理调用映射（rm.agy.subs），
+// 不修改由 ACP 实时流维护的 rm.entries / rm.usage / rm.turnOpen。
+func (rm *room) syncAgyTasksLocked(path string) {
+	if path == "" {
+		return
+	}
+	if rm.path != path {
+		rm.path, rm.agy, rm.agyStamp = path, agyReader{}, ""
+	}
+	stamp := agyStamp(path)
+	if stamp == "" || stamp == rm.agyStamp {
+		return
+	}
+	steps, err := agySteps(path, rm.agy.next)
+	if err != nil {
+		return
+	}
+	rm.agyStamp = stamp
+	rm.agy.uTexts = nil
+	rm.agy.steps(steps)
+	rm.agy.uTexts = nil
+}
+
 // lookAtAgyPane：agy 的 lookAtPane —— 输入框在不在、弹着的选择列表是什么
 func (h *chatHub) lookAtAgyPane(rm *room) {
 	pane, err := h.s.capturePane(rm.name)

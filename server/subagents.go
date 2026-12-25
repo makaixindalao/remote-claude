@@ -44,17 +44,62 @@ type Subagent struct {
 	UpdatedAt   int64  `json:"updatedAt,omitempty"` // 它的文件最后一次写入
 
 	done      bool
-	stoppedBy string // 被哪个 TaskStop tool_use 停掉的：若那次 TaskStop 返回 is_error，恢复成还在跑
+	finalized bool            // 已收到明确终态（完成/失败/停止通知）：阻止迟到的 tool_result 或失败的 TaskStop 复活该任务
+	stoppedBy string          // 被哪个 TaskStop tool_use 停掉的：若那次 TaskStop 返回 is_error 且未 finalized，恢复成还在跑
+	resumedBy map[string]bool // 已消费过的 SendMessage tool_use id 集合：防止跨代重复/迟到回执复活已终结子代理
 }
 
 const agentStale = 15 * time.Minute
 
 var (
-	notifBlockRe  = regexp.MustCompile(`(?s)<task-notification>(.*?)</task-notification>`)
-	notifTaskRe   = regexp.MustCompile(`<task-id>([^<]+)</task-id>`)
-	notifToolRe   = regexp.MustCompile(`<tool-use-id>([^<]+)</tool-use-id>`)
-	notifStatusRe = regexp.MustCompile(`<status>([^<]+)</status>`)
+	notifBlockRe     = regexp.MustCompile(`(?s)<task-notification>(.*?)</task-notification>`)
+	notifTaskRe      = regexp.MustCompile(`<task-id>([^<]+)</task-id>`)
+	notifToolRe      = regexp.MustCompile(`<tool-use-id>([^<]+)</tool-use-id>`)
+	notifStatusRe    = regexp.MustCompile(`<status>([^<]+)</status>`)
+	claudeBgLaunchRe = regexp.MustCompile(`^(?i)command running in background with ID:\s*([A-Za-z0-9_-]{3,})(?:[\s.,;]|$)`)
+	claudeAgentIDRe  = regexp.MustCompile(`(?i)\bagentId\s*:\s*([A-Za-z0-9_-]{3,})`)
 )
+
+// extractClaudeBgTaskID 仅从 Claude 明确的后台启动回执或显式后台 JSON 字段提取任务 ID，
+// 绝不对普通前台命令的任意 stdout（如 grep 输出的历史日志）匹配子串或泛化 task_id。
+func extractClaudeBgTaskID(text string, explicitBg bool) string {
+	trimmed := strings.TrimSpace(text)
+	var m map[string]any
+	if json.Unmarshal([]byte(trimmed), &m) == nil {
+		keys := []string{"backgroundTaskId", "background_task_id"}
+		if explicitBg {
+			keys = append(keys, "taskId", "task_id")
+		}
+		for _, k := range keys {
+			if v, ok := m[k].(string); ok && strings.TrimSpace(v) != "" {
+				return strings.TrimSpace(v)
+			}
+		}
+	}
+	if explicitBg {
+		if sub := claudeBgLaunchRe.FindStringSubmatch(trimmed); sub != nil {
+			return strings.TrimSpace(sub[1])
+		}
+	}
+	return ""
+}
+
+func extractClaudeAgentID(text string, explicitBg bool) string {
+	var m map[string]any
+	if json.Unmarshal([]byte(strings.TrimSpace(text)), &m) == nil {
+		for _, k := range []string{"agentId", "agent_id"} {
+			if v, ok := m[k].(string); ok && strings.TrimSpace(v) != "" {
+				return strings.TrimSpace(v)
+			}
+		}
+	}
+	if explicitBg {
+		if sub := claudeAgentIDRe.FindStringSubmatch(text); sub != nil {
+			return strings.TrimSpace(sub[1])
+		}
+	}
+	return ""
+}
 
 // agentRecord：主会话文件一行里和子代理有关的
 type agentRecord struct {
@@ -110,6 +155,7 @@ func noteRecord(agents map[string]*Subagent, r *agentRecord, shellsOnly bool) {
 		Name      string          `json:"name"`
 		Input     json.RawMessage `json:"input"`
 		ToolUseID string          `json:"tool_use_id"`
+		Content   json.RawMessage `json:"content"`
 		IsError   bool            `json:"is_error"`
 		Text      string          `json:"text"`
 	}
@@ -124,6 +170,9 @@ func noteRecord(agents map[string]*Subagent, r *agentRecord, shellsOnly bool) {
 			}
 			switch b.Name {
 			case "Bash":
+				if existing := agents[b.ID]; existing != nil && existing.finalized {
+					continue
+				}
 				var in struct {
 					Command     string `json:"command"`
 					Description string `json:"description"`
@@ -136,6 +185,9 @@ func noteRecord(agents map[string]*Subagent, r *agentRecord, shellsOnly bool) {
 				agents[b.ID] = &Subagent{Kind: "shell", ToolUseID: b.ID, Description: in.Description, Step: oneLine(in.Command, 120),
 					Background: bg, StartedAt: stampedAt("", r.Timestamp).t, done: !bg}
 			case "Monitor":
+				if existing := agents[b.ID]; existing != nil && existing.finalized {
+					continue
+				}
 				var in struct {
 					Command     string `json:"command"`
 					Description string `json:"description"`
@@ -145,6 +197,9 @@ func noteRecord(agents map[string]*Subagent, r *agentRecord, shellsOnly bool) {
 					Background: true, StartedAt: stampedAt("", r.Timestamp).t}
 			case "Agent", "Task":
 				if shellsOnly {
+					continue
+				}
+				if existing := agents[b.ID]; existing != nil && existing.finalized {
 					continue
 				}
 				var in struct {
@@ -176,52 +231,106 @@ func noteRecord(agents map[string]*Subagent, r *agentRecord, shellsOnly bool) {
 				continue
 			}
 			var res struct {
-				IsAsync bool   `json:"isAsync"`
-				AgentID string `json:"agentId"`
-				Resumed string `json:"resumedAgentId"`
-				TaskID  string `json:"backgroundTaskId"` // 后台命令
-				Monitor string `json:"taskId"`           // 监视
+				IsAsync      bool   `json:"isAsync"`
+				AgentID      string `json:"agentId"`
+				Resumed      string `json:"resumedAgentId"`
+				TaskID       string `json:"backgroundTaskId"` // 后台命令
+				Monitor      string `json:"taskId"`           // 监视
+				IsAsyncSnake bool   `json:"is_async"`
+				AgentIDSnake string `json:"agent_id"`
+				ResumedSnake string `json:"resumed_agent_id"`
+				TaskIDSnake  string `json:"background_task_id"`
+				MonitorSnake string `json:"task_id"`
 			}
-			_ = json.Unmarshal(r.ToolUseResult, &res)
-			if res.Resumed != "" {
+			trimmedRes := bytes.TrimSpace(r.ToolUseResult)
+			hasObjRes := len(trimmedRes) > 0 && trimmedRes[0] == '{'
+			if hasObjRes {
+				_ = json.Unmarshal(trimmedRes, &res)
+			}
+			resumed := cmp.Or(res.Resumed, res.ResumedSnake)
+			if resumed != "" {
 				if !shellsOnly {
-					resumeAgent(agents, res.Resumed, stampedAt("", r.Timestamp).t)
+					resumeAgent(agents, resumed, b.ToolUseID, stampedAt("", r.Timestamp).t)
 				}
 				continue
 			}
-			// TaskStop 被拒绝或执行出错：把刚才标成结束的那个任务恢复成还在跑
+			// TaskStop 被拒绝或执行出错：把刚才标成结束、且尚未收到真实终态通知的任务恢复成还在跑
 			if b.ToolUseID != "" {
 				for _, sa := range agents {
 					if sa.stoppedBy == b.ToolUseID {
 						sa.stoppedBy = ""
 						if b.IsError {
-							sa.done = false
+							if !sa.finalized {
+								sa.done = false
+							}
+						} else {
+							sa.done, sa.finalized = true, true
 						}
 					}
 				}
 			}
 			a := agents[b.ToolUseID]
-			if a == nil {
+			if a == nil || a.finalized {
 				continue
 			}
 			if a.Kind == "shell" {
-				// 真在后台跑起来了才有 task id；被拦下、出错的就没有
-				if a.AgentID = cmp.Or(res.TaskID, res.Monitor); a.AgentID == "" {
-					a.done = true
-				} else if a.done {
-					// 前台跑的，claude 等到超时就把它挪到后台（结果里带 backgroundTaskId）：从现在起是一条后台命令。
-					// StartedAt 不动 —— 它从发出那一刻就在跑，页面上要显示的是这个
+				if b.IsError {
+					a.done, a.finalized = true, true
+					continue
+				}
+				resTxt := resultText(b.Content)
+				tid := cmp.Or(res.TaskID, res.TaskIDSnake, res.Monitor, res.MonitorSnake)
+				if tid == "" && !hasObjRes {
+					tid = extractClaudeBgTaskID(resTxt, a.Background)
+				}
+				if tid != "" {
+					a.AgentID = tid
+					if ph, ok := agents["task:"+tid]; ok && ph != a {
+						if ph.finalized {
+							a.done, a.finalized = true, true
+						}
+						delete(agents, "task:"+tid)
+					}
+					if !a.finalized && a.done {
+						// 前台跑的，claude 等到超时就把它挪到后台（结果里带 backgroundTaskId）：从现在起是一条后台命令。
+						// StartedAt 不动 —— 它从发出那一刻就在跑，页面上要显示的是这个
+						a.done, a.Background = false, true
+					}
+				} else if a.AgentID != "" {
+					// stream-json 的 system/task_started 可能先于 tool_result 填好了 task_id：保留在跑态
 					a.done, a.Background = false, true
+				} else if a.Background && !hasObjRes && strings.Contains(strings.ToLower(resTxt), "background") {
+					// 显式后台启动且纯文本回报已在后台运行、无结构化 tool_use_result 时保留在跑
+					a.done = false
+				} else {
+					// 真在后台跑起来了才有 task id；被拦下、出错或同步跑完的就没有
+					a.done, a.finalized = true, true
 				}
 				continue
 			}
-			if res.AgentID != "" {
-				a.AgentID = res.AgentID
+			resTxt := resultText(b.Content)
+			aid := cmp.Or(res.AgentID, res.AgentIDSnake)
+			if aid == "" && !b.IsError {
+				aid = extractClaudeAgentID(resTxt, a.Background)
 			}
-			if res.IsAsync {
+			if aid != "" {
+				a.AgentID = aid
+				if ph, ok := agents["task:"+aid]; ok && ph != a {
+					if ph.finalized {
+						a.done, a.finalized = true, true
+					}
+					delete(agents, "task:"+aid)
+				}
+			}
+			if a.finalized {
+				continue
+			}
+			isAsync := res.IsAsync || res.IsAsyncSnake ||
+				(!hasObjRes && a.Background && !b.IsError && (a.AgentID != "" || strings.Contains(strings.ToLower(resTxt), "async")))
+			if isAsync && !b.IsError {
 				a.Background = true // 后台的：这只是「已启动」
 			} else {
-				a.done = true
+				a.done, a.finalized = true, true
 			}
 		}
 		noteTaskDone(agents, text)
@@ -242,7 +351,8 @@ func noteTaskDone(agents map[string]*Subagent, text string) {
 		// 没闭合的退化成整段处理
 		blocks = []string{text}
 	}
-	ids := map[string]bool{}
+	taskIDs := map[string]bool{}
+	toolIDs := map[string]bool{}
 	for _, blk := range blocks {
 		// 监视中途报事件的通知没有 status，那不算完；到点了的那句 [Monitor expired …] 才算
 		st := notifStatusRe.FindStringSubmatch(blk)
@@ -250,31 +360,74 @@ func noteTaskDone(agents map[string]*Subagent, text string) {
 			continue
 		}
 		for _, m := range notifTaskRe.FindAllStringSubmatch(blk, -1) {
-			ids[m[1]] = true
+			taskIDs[m[1]] = true
 		}
 		for _, m := range notifToolRe.FindAllStringSubmatch(blk, -1) {
-			ids[m[1]] = true
+			toolIDs[m[1]] = true
 		}
 	}
-	if len(ids) == 0 {
+	if len(taskIDs) == 0 && len(toolIDs) == 0 {
 		return
 	}
+	matchedTask := map[string]bool{}
+	matchedTool := map[string]bool{}
 	for _, a := range agents {
-		if ids[a.ToolUseID] || (a.AgentID != "" && ids[a.AgentID]) {
-			a.done, a.stoppedBy = true, ""
+		if toolIDs[a.ToolUseID] || taskIDs[a.ToolUseID] || (a.AgentID != "" && (taskIDs[a.AgentID] || toolIDs[a.AgentID])) {
+			a.done, a.finalized, a.stoppedBy = true, true, ""
+			if a.AgentID != "" {
+				matchedTask[a.AgentID] = true
+			}
+			if a.ToolUseID != "" {
+				matchedTool[a.ToolUseID] = true
+			}
+		}
+	}
+	// 终态通知早于 tool_result 关联 AgentID 时，留存墓碑记录供后续关联时立即合并销账
+	for tid := range taskIDs {
+		if !matchedTask[tid] {
+			if existing := agents["task:"+tid]; existing != nil {
+				existing.done, existing.finalized, existing.stoppedBy = true, true, ""
+			} else {
+				agents["task:"+tid] = &Subagent{ToolUseID: "task:" + tid, AgentID: tid, done: true, finalized: true}
+			}
+		}
+	}
+	for tuid := range toolIDs {
+		if !matchedTool[tuid] {
+			if existing := agents[tuid]; existing != nil {
+				existing.done, existing.finalized, existing.stoppedBy = true, true, ""
+			} else {
+				agents[tuid] = &Subagent{ToolUseID: tuid, done: true, finalized: true}
+			}
 		}
 	}
 }
 
-// resumeAgent：SendMessage 把一个子代理叫回来了。之前没见过它（派它的那次在更早的会话里）就按 agentId 记一条
-func resumeAgent(agents map[string]*Subagent, id string, at int64) {
+// resumeAgent：SendMessage 把一个子代理叫回来了。之前没见过它（派它的那次在更早的会话里）就按 agentId 记一条；
+// 按 callID（SendMessage 的 tool_use_id）集合做跨代幂等保护，避免任何历史迟到/重复回执复活已经重新结束的子代理。
+func resumeAgent(agents map[string]*Subagent, id, callID string, at int64) {
 	for _, a := range agents {
-		if a.AgentID == id {
-			a.done, a.StartedAt, a.Background = false, at, true
+		if a.AgentID == id && a.ToolUseID != "task:"+id {
+			if callID != "" && a.resumedBy[callID] {
+				return
+			}
+			delete(agents, "task:"+id)
+			if callID != "" {
+				if a.resumedBy == nil {
+					a.resumedBy = map[string]bool{}
+				}
+				a.resumedBy[callID] = true
+			}
+			a.done, a.finalized, a.stoppedBy, a.StartedAt, a.UpdatedAt, a.Background = false, false, "", at, at, true
 			return
 		}
 	}
-	agents["agent:"+id] = &Subagent{AgentID: id, Background: true, StartedAt: at}
+	delete(agents, "task:"+id)
+	sa := &Subagent{AgentID: id, Background: true, StartedAt: at, UpdatedAt: at}
+	if callID != "" {
+		sa.resumedBy = map[string]bool{callID: true}
+	}
+	agents["agent:"+id] = sa
 }
 
 // syncAgentFilesLocked：子代理自己那些文件（subagents/agent-*.jsonl）里起的后台命令也收进同一张表。
@@ -487,16 +640,24 @@ func inputHint(raw json.RawMessage) string {
 	return ""
 }
 
-// runningAgents：还在跑的子代理，补上文件、最近一步；按开始时间排
+// runningAgents：还在跑的子代理，补上文件、最近一步；按开始时间排（历史文件回放路径启用 15 分钟陈旧淘汰）
 func runningAgents(sessionFile string, agents map[string]*Subagent) []Subagent {
+	return runningAgentsWithOpts(sessionFile, agents, true)
+}
+
+// runningAgentsWithOpts：pruneStale=false 供当前存活的原生流驱动使用，
+// 明确启动且未收到终态通知的活跃子代理绝不因静默 15 分钟被误判结束或触发休眠杀进程。
+func runningAgentsWithOpts(sessionFile string, agents map[string]*Subagent, pruneStale bool) []Subagent {
 	out := []Subagent{}
 	now := time.Now()
 	for _, a := range agents {
-		if a.done {
+		if a.done || a.finalized {
 			continue
 		}
 		if a.Kind == "shell" {
-			out = append(out, *a)
+			c := *a
+			c.resumedBy = nil
+			out = append(out, c)
 			continue
 		}
 		if a.AgentID == "" {
@@ -508,11 +669,20 @@ func runningAgents(sessionFile string, agents map[string]*Subagent) []Subagent {
 			}
 		}
 		c := *a
-		c.Step, c.UpdatedAt = agentStep(agentFile(sessionFile, a.AgentID))
-		last := max(c.UpdatedAt, c.StartedAt)
-		if last > 0 && now.Sub(time.UnixMilli(last)) > agentStale {
-			a.done = true // 早就不动了：多半是 rcweb 起来之前就结束了，又没留下通知
-			continue
+		c.resumedBy = nil
+		step, updated := agentStep(agentFile(sessionFile, a.AgentID))
+		if step != "" && (c.Step == "" || updated >= c.UpdatedAt) {
+			c.Step = step
+		}
+		if updated > c.UpdatedAt {
+			c.UpdatedAt = updated
+		}
+		if pruneStale {
+			last := max(c.UpdatedAt, c.StartedAt)
+			if last > 0 && now.Sub(time.UnixMilli(last)) > agentStale {
+				a.done = true // 早就不动了：多半是 rcweb 起来之前就结束了，又没留下通知
+				continue
+			}
 		}
 		out = append(out, c)
 	}
@@ -545,28 +715,43 @@ func readAgentEntries(path string) ([]Entry, error) {
 }
 
 // writeCodexAgent：Codex 子代理的过程（rollout JSONL），按 tool=<派它的调用 id> 或 agent=<子线程 id>
-func (s *Server) writeCodexAgent(w http.ResponseWriter, r *http.Request, sessionFile, cwd string) {
+func (s *Server) writeCodexAgent(w http.ResponseWriter, r *http.Request, sessionID, sessionFile, cwd string) {
 	q := r.URL.Query()
 	id := subagentParam(q)
 	if id == "" {
 		if tool := q.Get("tool"); tool != "" {
 			if strings.HasPrefix(tool, "codex:") {
 				id = strings.TrimPrefix(tool, "codex:")
-			} else if f, err := os.Open(sessionFile); err == nil {
-				var cr codexReader
-				_ = eachLine(f, 32<<20, func(line []byte) bool {
-					cr.line(line)
-					return true
-				})
-				_ = f.Close()
-				if sub := cr.subs[tool]; sub != nil && len(sub.agents) > 0 {
-					id = sub.agents[0]
+			} else {
+				id = s.codexNativeSubagentID(sessionID, tool)
+				if id == "" && sessionFile != "" {
+					if f, err := os.Open(sessionFile); err == nil {
+						var cr codexReader
+						_ = eachLine(f, 32<<20, func(line []byte) bool {
+							cr.line(line)
+							return true
+						})
+						_ = f.Close()
+						if sub := cr.subs[tool]; sub != nil && len(sub.agents) > 0 {
+							id = sub.agents[0]
+						}
+					}
 				}
 			}
 		}
 	}
 	cf, ok := s.codexByID(id)
+	if !ok && id != "" {
+		s.codex.mu.Lock()
+		s.codex.at = time.Time{}
+		s.codex.mu.Unlock()
+		cf, ok = s.codexByID(id)
+	}
 	if !ok {
+		if id != "" && s.codexNativeSubagentLive(sessionID, id) {
+			writeJSON(w, map[string]any{"agentId": id, "page": pageOf(nil, 0, 0, 1)})
+			return
+		}
 		writeErr(w, http.StatusNotFound, "找不到这个子代理的记录")
 		return
 	}
@@ -592,7 +777,7 @@ func (s *Server) writeAgent(w http.ResponseWriter, r *http.Request, agent, sessi
 		s.writeAgyAgent(w, r, sessionFile, cwd) // agy 的子代理各是一个会话库
 		return
 	case agentCodex:
-		s.writeCodexAgent(w, r, sessionFile, cwd) // codex 的子代理各是一份 rollout
+		s.writeCodexAgent(w, r, sessionID, sessionFile, cwd) // codex 的子代理各是一份 rollout
 		return
 	case agentOmp:
 		s.writeOmpAgent(w, r, sessionFile, cwd)

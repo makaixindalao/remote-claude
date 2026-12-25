@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1252,5 +1253,244 @@ for line in sys.stdin:
 		Endpoint: RoleEndpoint{Agent: agentDsh, Effort: "medium"},
 	}); err == nil {
 		t.Fatalf("expected unsupported DSH effort 'medium' to fail-fast")
+	}
+}
+
+// TestACPBackgroundCommandsAndSubagents 验证原生 ACP（AGY / OpenCode / DSH）在未打开对话页时也能准确识别后台命令与子代理、
+// 保持 background 状态不被休眠，以及后台结束后自动退场。
+func TestACPBackgroundCommandsAndSubagents(t *testing.T) {
+	// 1. AGY ACP：即使跳过 syncAgyLocked（保留 ACP 实时 entries），仍能同步主会话库里的后台命令与子代理调用映射
+	g := newAgySubRig(t)
+	s := newServer(&Config{Root: g.root, AgyDir: g.s.cfg.AgyDir, TmuxBin: noTmux(t), Password: "x"})
+	defer s.workflows.shutdown()
+
+	name := "ag-demo-bg"
+	now := time.Now().UnixMilli()
+	ch := &acpChat{
+		s:      s,
+		driver: agyACPDriver{},
+		agent:  agentAgy,
+		name:   name,
+		sessionID: agyParentID,
+		cwd:    g.root,
+		client: &acpClient{exited: make(chan struct{})},
+	}
+	s.acp.mu.Lock()
+	s.acp.chats[name] = ch
+	s.acp.mu.Unlock()
+	s.status.update(name, true, func(a *agentState) {
+		*a = agentState{Agent: agentAgy, SessionID: agyParentID, Cwd: g.root, Status: "done", Since: now}
+	})
+
+	// 预先写入 1 条 ACP 实时 entry，验证 syncAgyTasksLocked 不会污染或清空 rm.entries
+	rm := s.chats.room(name)
+	rm.mu.Lock()
+	rm.entries = []Entry{{Role: "assistant", Blocks: []Block{{T: "text", Text: "live-acp-entry"}}}}
+	rm.mu.Unlock()
+
+	// 无人订阅（未开对话页）时，hasBackground 直接刷新并同时识别出后台命令 + 子代理
+	if !s.chats.hasBackground(name) {
+		t.Fatal("AGY ACP 有后台命令和子代理时 hasBackground 必须为 true")
+	}
+	rm.mu.Lock()
+	gotTasks := append([]Subagent(nil), rm.running...)
+	entriesLen := len(rm.entries)
+	entryText := rm.entries[0].Blocks[0].Text
+	rm.mu.Unlock()
+	if entriesLen != 1 || entryText != "live-acp-entry" {
+		t.Fatalf("syncAgyTasksLocked 不得改动 ACP 实时 entries: len=%d text=%q", entriesLen, entryText)
+	}
+	if len(gotTasks) != 2 {
+		t.Fatalf("AGY ACP 应同时识别出 1 个后台命令与 1 个子代理，got %+v", gotTasks)
+	}
+	var gotShell, gotSub Subagent
+	for _, a := range gotTasks {
+		if a.Kind == "shell" {
+			gotShell = a
+		} else {
+			gotSub = a
+		}
+	}
+	if gotShell.ToolUseID != "call_bg" || gotShell.Description != "Sleep" || gotShell.Step != "sleep 40 && echo bg-done" || !gotShell.Background {
+		t.Fatalf("AGY ACP 后台命令字段不正确: %+v", gotShell)
+	}
+	if gotSub.ToolUseID != "call_a" || gotSub.AgentID != agyChildA || gotSub.Description != "Writer A" || gotSub.Step != "这就写" {
+		t.Fatalf("AGY ACP 子代理应保留原始 call_a 映射与实时步骤: %+v", gotSub)
+	}
+
+	// statusStore.sync 结合 backgroundOf 应切到 background，且即使状态滞后为 done 时 sleepChat 仍拒绝休眠
+	var agyNotices []Notice
+	s.status.onNotice = func(n Notice) { agyNotices = append(agyNotices, n) }
+	stDone, _ := s.status.get(name)
+	if err := s.sleepChat(TmuxSession{Name: name, Used: now}, stDone); err != nil {
+		t.Fatalf("sleepChat with stale done status: %v", err)
+	}
+	if s.asleep(name) || !s.acp.has(name) {
+		t.Fatal("AGY ACP 状态滞后为 done 但有后台任务时绝不能休眠")
+	}
+	list := s.acpSessions()
+	s.status.sync(list, nil, s.backgroundOf(list))
+	if st, _ := s.status.get(name); st.Status != "background" {
+		t.Fatalf("AGY ACP 后台运行中状态应为 background，got %+v", st)
+	}
+	st, _ := s.status.get(name)
+	if err := s.sleepChat(TmuxSession{Name: name, Used: now}, st); err != nil {
+		t.Fatalf("sleepChat: %v", err)
+	}
+	if s.asleep(name) || !s.acp.has(name) {
+		t.Fatal("AGY ACP 存在后台任务时绝不能休眠")
+	}
+
+	// 后台命令完成且子代理停下后，hasBackground 变 false，sync 切回 done 并发 1 条「做完了」通知
+	putStep(t, g.parent, 1, toolStep(agyStDone, "call_bg", "run_command", `{"CommandLine":"sleep 40 && echo bg-done"}`, "ok"))
+	putSummary(t, g.sum, agyChildA, g.root, "CASCADE_RUN_STATUS_IDLE", "self", agyParentID)
+	s.agy.mu.Lock()
+	s.agy.stamp = ""
+	s.agy.mu.Unlock()
+	if s.chats.hasBackground(name) {
+		t.Fatal("AGY ACP 后台命令和子代理都完成后 hasBackground 应为 false")
+	}
+	s.status.sync(list, nil, s.backgroundOf(list))
+	if st, _ := s.status.get(name); st.Status != "done" {
+		t.Fatalf("后台任务全完成后应从 background 切回 done，got %+v", st)
+	}
+	if len(agyNotices) != 1 || agyNotices[0].Kind != "done" {
+		t.Fatalf("AGY 后台任务全完成后（未查看）应发 1 条 done 通知，got %+v", agyNotices)
+	}
+	// 若当前正在被查看（watched），background 结束切回 idle 且不发通知
+	agyNotices = nil
+	s.status.update(name, false, func(a *agentState) { a.Status = "background" })
+	s.status.watch(name, true)
+	s.status.sync(list, nil, s.backgroundOf(list))
+	s.status.watch(name, false)
+	if st, _ := s.status.get(name); st.Status != "idle" || len(agyNotices) != 0 {
+		t.Fatalf("watched 状态下 background 结束应切回 idle 且不发通知: st=%+v notices=%+v", st, agyNotices)
+	}
+
+	// 2. OpenCode ACP：tool_call_update(task) 中返回 ses_ 子会话 ID 时跳过父 ID 并记录 callID → childID 映射
+	ocName := "oc-demo-sub"
+	ocCh := &acpChat{
+		s:            s,
+		driver:       opencodeACPDriver{},
+		agent:        agentOpencode,
+		name:         ocName,
+		sessionID:    "ses_parent_oc",
+		cwd:          g.root,
+		client:       &acpClient{exited: make(chan struct{})},
+		toolMeta:     map[string]acpToolCallMeta{},
+		pendingTools: map[string]acpToolCallMeta{},
+		seenTools:    map[string]bool{},
+		seenResults:  map[string]bool{},
+		activePerms:  map[string]func(){},
+	}
+	s.status.update(ocName, true, func(a *agentState) {
+		*a = agentState{Agent: agentOpencode, SessionID: "ses_parent_oc", Cwd: g.root, Status: "running", Since: now}
+	})
+	ocCh.handleUpdate("ses_parent_oc", []byte(`{"sessionUpdate":"tool_call","toolCallId":"call_oc_task","name":"task","status":"in_progress","rawInput":{"description":"扫描"}}`))
+	ocCh.handleUpdate("ses_parent_oc", []byte(`{"sessionUpdate":"tool_call_update","toolCallId":"call_oc_task","name":"task","status":"in_progress","rawOutput":{"childSessionID":"ses_child_123"}}`))
+	// 后续 completed 文本提及另一条历史会话 ses_other_456，绝不能覆盖已有结构化子会话映射
+	ocCh.handleUpdate("ses_parent_oc", []byte(`{"sessionUpdate":"tool_call_update","toolCallId":"call_oc_task","name":"task","status":"completed","rawOutput":{"output":"parent ses_parent_oc ref ses_other_456"}}`))
+	ocRm := s.chats.room(ocName)
+	ocRm.mu.Lock()
+	mappedChild := ocRm.opencode.subs["call_oc_task"]
+	ocRm.mu.Unlock()
+	if mappedChild != "ses_child_123" {
+		t.Fatalf("OpenCode ACP 应保留高可信结构化子会话映射，不被后续纯文本覆盖，got %q", mappedChild)
+	}
+	// 无结构化映射时纯文本仍可跳过父会话 ID 兜底提取
+	ocCh.handleUpdate("ses_parent_oc", []byte(`{"sessionUpdate":"tool_call","toolCallId":"call_oc_fallback","name":"task","status":"in_progress","rawInput":{"description":"兜底"}}`))
+	ocCh.handleUpdate("ses_parent_oc", []byte(`{"sessionUpdate":"tool_call_update","toolCallId":"call_oc_fallback","name":"task","status":"completed","rawOutput":{"output":"parent ses_parent_oc spawned ses_child_999"}}`))
+	ocRm.mu.Lock()
+	mappedFallback := ocRm.opencode.subs["call_oc_fallback"]
+	ocRm.mu.Unlock()
+	if mappedFallback != "ses_child_999" {
+		t.Fatalf("OpenCode ACP 兜底文本提取应跳过父 ID，got %q", mappedFallback)
+	}
+	// writeOpencodeAgent 校验 room 映射子会话的实际父 ID：若指向非本父会话的其他会话，必须拒绝而非串号泄露
+	s.acp.mu.Lock()
+	s.acp.chats[ocName] = ocCh
+	s.acp.mu.Unlock()
+	s.opencode.mu.Lock()
+	s.opencode.all = map[string]opencodeSession{
+		"ses_other_456": {id: "ses_other_456", parentID: "ses_unrelated_parent", cwd: g.root},
+	}
+	s.opencode.at = time.Now()
+	s.opencode.mu.Unlock()
+	ocRm.mu.Lock()
+	ocRm.opencode.subs["call_oc_poison"] = "ses_other_456"
+	ocRm.mu.Unlock()
+	recOc := httptest.NewRecorder()
+	s.writeOpencodeAgent(recOc, httptest.NewRequest(http.MethodGet, "/api/chats/"+ocName+"/agent?tool=call_oc_poison", nil), "ses_parent_oc", "", g.root)
+	if recOc.Code != http.StatusNotFound {
+		t.Fatalf("writeOpencodeAgent 不得通过未校验 parentID 的 room 映射泄露无关会话: code=%d body=%s", recOc.Code, recOc.Body.String())
+	}
+	// 直接传 agent=ses_other_456（不属于 ses_parent_oc）同样必须被统一父归属校验拒绝
+	recOcDirect := httptest.NewRecorder()
+	s.writeOpencodeAgent(recOcDirect, httptest.NewRequest(http.MethodGet, "/api/chats/"+ocName+"/agent?agent=ses_other_456", nil), "ses_parent_oc", "", g.root)
+	if recOcDirect.Code != http.StatusNotFound {
+		t.Fatalf("writeOpencodeAgent 不得通过直接参数或 DB 回退泄露非本父会话的其他会话: code=%d body=%s", recOcDirect.Code, recOcDirect.Body.String())
+	}
+
+	// 3. DSH ACP：dshTasksFor 返回子代理最新步骤与 UpdatedAt、按 turn/start 重置跨轮旧步骤、
+	//    在进程启动之后且 turnOpen=true 时即使静默超过 15 分钟也不被误淘汰，turn/end 后即时退场
+	dshDir := t.TempDir()
+	dshProj := filepath.Join(dshDir, "proj")
+	if err := os.MkdirAll(dshProj, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const dshParent = "11111111-1111-4111-8111-111111111111"
+	const dshChild = "22222222-2222-4222-8222-222222222222"
+	dshSubDir := filepath.Join(dshDir, ".dsh", "sessions", "p1", dshChild)
+	if err := os.MkdirAll(dshSubDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	subLog := filepath.Join(dshSubDir, "session.v4.jsonl.zstd")
+	subLines := strings.Join([]string{
+		`{"type":"session","version":4,"id":"` + dshChild + `","createdAt":` + fmt.Sprintf("%d", now) + `,"cwd":` + dshJSONStr(dshProj) + `,"parentSession":"` + dshParent + `","origin":"subagent"}`,
+		`{"type":"turn/start","seq":0,"time":` + fmt.Sprintf("%d", now+1) + `,"data":{"turn":1}}`,
+		`{"type":"tool/call","seq":1,"time":` + fmt.Sprintf("%d", now+2) + `,"data":{"callId":"c1","name":"bash","arguments":"{\"command\":\"go test ./...\"}"}}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(subLog, compressZstdFrames(t, subLines), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ds := newTestDshServer(t, dshDir, filepath.Join(dshDir, ".dsh"), "/nonexistent-dsh")
+	defer ds.acp.shutdownAll()
+	dtasks := ds.dshTasksFor(dshParent, os.Getpid())
+	if len(dtasks) != 1 || dtasks[0].AgentID != dshChild || dtasks[0].UpdatedAt == 0 || !strings.Contains(dtasks[0].Step, "Bash · go test") {
+		t.Fatalf("DSH 子代理应携带真实 Step 与 UpdatedAt: %+v", dtasks)
+	}
+	// 新轮次 turn/start 必须清空上一轮旧步骤，避免显示过时工具名
+	subLinesTurn2 := subLines +
+		`{"type":"turn/end","seq":2,"time":` + fmt.Sprintf("%d", now+5) + `,"data":{"turn":1}}` + "\n" +
+		`{"type":"turn/start","seq":3,"time":` + fmt.Sprintf("%d", now+6) + `,"data":{"turn":2}}` + "\n"
+	if err := os.WriteFile(subLog, compressZstdFrames(t, subLinesTurn2), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if dtasks := ds.dshTasksFor(dshParent, os.Getpid()); len(dtasks) != 1 || dtasks[0].Step != "运行中" {
+		t.Fatalf("DSH 子代理新轮次 turn/start 应清空上一轮旧 Step 并回落为「运行中」: %+v", dtasks)
+	}
+	// 早于当前存活进程启动秒（即使仅早 1 秒的快速重启场景）的僵尸 turnOpen，以及 pid=0 且超过 15 分钟静默的僵尸都应被过滤
+	if startMS := procStartMs(os.Getpid()); startMS > 0 {
+		justBeforeStart := time.UnixMilli(startMS - 1000)
+		_ = os.Chtimes(subLog, justBeforeStart, justBeforeStart)
+		if dtasks := ds.dshTasksFor(dshParent, os.Getpid()); len(dtasks) != 0 {
+			t.Fatalf("早于当前进程启动秒 1s 的快速重启 DSH 历史僵尸应被过滤: %+v", dtasks)
+		}
+	}
+	oldSub := time.Now().Add(-20 * time.Minute)
+	_ = os.Chtimes(subLog, oldSub, oldSub)
+	if dtasks := ds.dshTasksFor(dshParent, os.Getpid()); len(dtasks) != 0 {
+		t.Fatalf("早于当前进程启动时间的 DSH 历史僵尸子代理应被 procStartMs 过滤: %+v", dtasks)
+	}
+	if dtasks := ds.dshTasksFor(dshParent, 0); len(dtasks) != 0 {
+		t.Fatalf("无存活进程且超过 15 分钟静默的 DSH 僵尸子代理应被过滤: %+v", dtasks)
+	}
+	// 子代理写入 turn/end 后（即使尚未触发 scanTTL 全量重扫）应立刻从活跃列表退场
+	subLinesDone := subLines + `{"type":"turn/end","seq":2,"time":` + fmt.Sprintf("%d", now+5) + `,"data":{"turn":1}}` + "\n"
+	if err := os.WriteFile(subLog, compressZstdFrames(t, subLinesDone), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if dtasks := ds.dshTasksFor(dshParent, os.Getpid()); len(dtasks) != 0 {
+		t.Fatalf("DSH 子代理 turn/end 后应立即从活跃列表移除: %+v", dtasks)
 	}
 }

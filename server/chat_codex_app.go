@@ -73,9 +73,32 @@ type codexNativeDriver struct {
 	mode           string
 	pending        map[string]chan codexNativeRPCEnv
 	turnDoneCh     chan nativeTurnOutcome
-	subs           map[string]*Subagent
+	collabSubs     map[string]*codexSub      // 派子代理的调用映射（callID → 子线程 ID）
+	collabDone     map[string]bool           // 已明确终结 / 关闭的子代理线程 ID
+	knownSubs      map[string]*codexKnownSub // 刚通过协议派出/唤醒、等待 rollout 落盘或未终结的子代理（agentID →）
+	liveCalls      map[string]*Subagent      // item/started 到 item/completed 之间的瞬态 spawnAgent 调用占位
+	wakeStarts     map[string]codexWakeStart // sendInput/resumeAgent 在 item/started 预采样的唤醒前终态基线（callID →）
+	subGen         uint64
 	suppressUpdate atomic.Bool
 	seq            atomic.Int64
+}
+
+type codexWakeBase struct {
+	turnAt int64
+	sig    string
+}
+
+type codexWakeStart struct {
+	at    int64
+	bases map[string]codexWakeBase
+}
+
+type codexKnownSub struct {
+	sub        Subagent
+	gen        uint64
+	woken      bool
+	baseTurnAt int64
+	baseEndSig string
 }
 
 type codexPolicySpec struct {
@@ -168,9 +191,13 @@ func startCodexNativeDriver(
 		threadID: resume,
 		model:    resolvedModel,
 		effort:   effort,
-		mode:     cmp.Or(mode, codexDefaultMode),
-		pending:  map[string]chan codexNativeRPCEnv{},
-		subs:     map[string]*Subagent{},
+		mode:       cmp.Or(mode, codexDefaultMode),
+		pending:    map[string]chan codexNativeRPCEnv{},
+		collabSubs: map[string]*codexSub{},
+		collabDone: map[string]bool{},
+		knownSubs:  map[string]*codexKnownSub{},
+		liveCalls:  map[string]*Subagent{},
+		wakeStarts: map[string]codexWakeStart{},
 	}
 	d.suppressUpdate.Store(true)
 	cmd.Stderr = d.stderr
@@ -511,7 +538,15 @@ func (d *codexNativeDriver) handleNotification(method string, params json.RawMes
 		d.turnID = ""
 		ch := d.turnDoneCh
 		d.turnDoneCh = nil
+		hadLive := len(d.liveCalls) > 0
+		if hadLive {
+			clear(d.liveCalls)
+		}
+		clear(d.wakeStarts)
 		d.mu.Unlock()
+		if hadLive {
+			d.emitSubagents()
+		}
 		if ch != nil {
 			select {
 			case ch <- out:
@@ -569,7 +604,7 @@ func (d *codexNativeDriver) handleNotification(method string, params json.RawMes
 					d.cb.OnToolStart(b.ID, b.Name, b.Input, b.Files, ts)
 				}
 				if it.Type == "collabAgentToolCall" {
-					d.noteCodexSubagentStart(b.ID, it.Text, it.Tool)
+					d.noteCodexSubagentStart(b.ID, it)
 				}
 			}
 		}
@@ -619,7 +654,7 @@ func (d *codexNativeDriver) handleNotification(method string, params json.RawMes
 					d.cb.OnToolResult(rb.ID, rb.Text, rb.IsError, ub.Files, ts)
 				}
 				if it.Type == "collabAgentToolCall" {
-					d.noteCodexSubagentDone(ub.ID)
+					d.noteCodexSubagentCompleted(it, ts)
 				}
 			}
 		}
@@ -725,50 +760,445 @@ func (d *codexNativeDriver) currentModel() string {
 	return d.model
 }
 
-func (d *codexNativeDriver) noteCodexSubagentStart(callID, prompt, tool string) {
-	if callID == "" {
+func isCodexHardTerminalSubState(st string) bool {
+	switch strings.ToLower(strings.TrimSpace(st)) {
+	case "errored", "failed", "shutdown", "closed", "cancelled", "canceled", "notfound", "not_found":
+		return true
+	}
+	return false
+}
+
+func isCodexTerminalSubState(st string) bool {
+	return strings.EqualFold(strings.TrimSpace(st), "completed") || isCodexHardTerminalSubState(st)
+}
+
+func isCodexActiveSubState(st string) bool {
+	switch strings.ToLower(strings.TrimSpace(st)) {
+	case "running", "pendinginit", "pending_init":
+		return true
+	}
+	return false
+}
+
+func (d *codexNativeDriver) callIDForAgentLocked(aid string) (callID, prompt string) {
+	for cid, sub := range d.collabSubs {
+		if slices.Contains(sub.agents, aid) {
+			return cid, sub.prompt
+		}
+	}
+	return "codex:" + aid, ""
+}
+
+func (d *codexNativeDriver) noteCodexSubagentStart(callID string, it *codexItem) {
+	if callID == "" || it == nil {
 		return
 	}
+	tool := strings.ToLower(strings.TrimSpace(it.Tool))
 	now := time.Now().UnixMilli()
-	d.mu.Lock()
-	d.subs[callID] = &Subagent{
-		ToolUseID:   callID,
-		Type:        cmp.Or(tool, "subagent"),
-		Description: oneLine(prompt, 80),
-		StartedAt:   now,
-		UpdatedAt:   now,
-	}
-	snap := d.codexSubagentSliceLocked()
-	d.mu.Unlock()
-	if d.cb.OnSubagents != nil {
-		d.cb.OnSubagents(snap)
-	}
-}
-
-func (d *codexNativeDriver) noteCodexSubagentDone(callID string) {
-	if callID == "" {
-		return
-	}
-	d.mu.Lock()
-	if _, ok := d.subs[callID]; !ok {
+	switch tool {
+	case "spawnagent", "spawn_agent":
+		// 仅对真正的 spawnAgent 创建瞬态占位；wait / closeAgent / sendInput / resumeAgent 不制造重复或幽灵代理条目
+		d.mu.Lock()
+		d.liveCalls[callID] = &Subagent{
+			ToolUseID:   callID,
+			Type:        "subagent",
+			Description: oneLine(it.Text, 80),
+			Background:  true,
+			StartedAt:   now,
+			UpdatedAt:   now,
+		}
 		d.mu.Unlock()
-		return
-	}
-	delete(d.subs, callID)
-	snap := d.codexSubagentSliceLocked()
-	d.mu.Unlock()
-	if d.cb.OnSubagents != nil {
-		d.cb.OnSubagents(snap)
+		d.emitSubagents()
+	case "sendinput", "send_input", "resumeagent", "resume_agent":
+		// 在子线程新轮次尚未执行前预采样终态基线与唤醒起始时刻，避免快轮次在 item/completed 前落盘被误当作旧基线吞掉
+		seen := map[string]bool{}
+		var cands []string
+		for _, aid := range it.AgentIDs {
+			if aid != "" && !seen[aid] {
+				seen[aid] = true
+				cands = append(cands, aid)
+			}
+		}
+		d.mu.Lock()
+		for _, sub := range d.collabSubs {
+			for _, aid := range sub.agents {
+				if aid != "" && !seen[aid] {
+					seen[aid] = true
+					cands = append(cands, aid)
+				}
+			}
+		}
+		d.mu.Unlock()
+		bases := map[string]codexWakeBase{}
+		if d.s != nil {
+			for _, aid := range cands {
+				if f, ok := d.s.codexByID(aid); ok {
+					live := readCodexLive(f.path)
+					// 预采样读盘瞬间若本代新终态已并发落盘（turnAt >= now），绝不将其记作上代旧基线
+					if live.turnAt >= now {
+						continue
+					}
+					bases[aid] = codexWakeBase{
+						turnAt: live.turnAt,
+						sig:    live.lastMsg + "\x00" + live.abort + "\x00" + live.errMsg,
+					}
+				}
+			}
+		}
+		d.mu.Lock()
+		if d.wakeStarts == nil {
+			d.wakeStarts = map[string]codexWakeStart{}
+		}
+		d.wakeStarts[callID] = codexWakeStart{at: now, bases: bases}
+		d.mu.Unlock()
 	}
 }
 
-func (d *codexNativeDriver) codexSubagentSliceLocked() []Subagent {
-	out := make([]Subagent, 0, len(d.subs))
-	for _, s := range d.subs {
-		out = append(out, *s)
+// noteCodexSubagentCompleted 处理 collabAgentToolCall 的 item/completed：
+// spawnAgent / sendInput / resumeAgent 返回子线程 ID 仅表示「已派出/已唤醒」，必须以新代次持续跟踪直到子线程结束或关闭。
+func (d *codexNativeDriver) noteCodexSubagentCompleted(it *codexItem, ts string) {
+	if it == nil {
+		return
+	}
+	now := stampedAt("", ts).t
+	if now <= 0 {
+		now = time.Now().UnixMilli()
+	}
+	tool := strings.ToLower(strings.TrimSpace(it.Tool))
+	callFailed := it.Status == "failed" || it.Status == "declined"
+	isSpawn := tool == "spawnagent" || tool == "spawn_agent"
+	isWake := tool == "sendinput" || tool == "send_input" || tool == "resumeagent" || tool == "resume_agent"
+	isClose := tool == "closeagent" || tool == "close_agent"
+
+	var ws codexWakeStart
+	var hasWS bool
+	if it.ID != "" {
+		d.mu.Lock()
+		ws, hasWS = d.wakeStarts[it.ID]
+		delete(d.wakeStarts, it.ID)
+		d.mu.Unlock()
+	}
+	wakeStartAt := now
+	if hasWS && ws.at > 0 && ws.at <= now {
+		wakeStartAt = ws.at
+	}
+
+	var wakeBases map[string]codexWakeBase
+	if isWake && !callFailed && len(it.AgentIDs) > 0 {
+		wakeBases = make(map[string]codexWakeBase, len(it.AgentIDs))
+		for _, aid := range it.AgentIDs {
+			if hasWS {
+				if wb, ok := ws.bases[aid]; ok && wb.turnAt < wakeStartAt {
+					wakeBases[aid] = wb
+					continue
+				}
+			}
+			if d.s != nil {
+				if f, ok := d.s.codexByID(aid); ok {
+					live := readCodexLive(f.path)
+					// 若已记录 item/started 起始时刻且磁盘上的终态已晚于该时刻，说明本代在 item/completed 前即已极速完成，绝不将其吞作上代基线
+					if hasWS && live.turnAt >= wakeStartAt {
+						continue
+					}
+					wakeBases[aid] = codexWakeBase{
+						turnAt: live.turnAt,
+						sig:    live.lastMsg + "\x00" + live.abort + "\x00" + live.errMsg,
+					}
+				}
+			}
+		}
+	}
+
+	d.mu.Lock()
+	delete(d.liveCalls, it.ID)
+	if callFailed {
+		d.mu.Unlock()
+		d.emitSubagents()
+		return
+	}
+	if isSpawn && len(it.AgentIDs) > 0 && it.ID != "" {
+		agentsCopy := append([]string(nil), it.AgentIDs...)
+		d.collabSubs[it.ID] = &codexSub{call: it.ID, prompt: it.Text, at: now, agents: agentsCopy}
+		for _, aid := range agentsCopy {
+			if isCodexTerminalSubState(it.AgentStates[aid]) {
+				d.collabDone[aid] = true
+				delete(d.knownSubs, aid)
+				continue
+			}
+			delete(d.collabDone, aid)
+			d.subGen++
+			d.knownSubs[aid] = &codexKnownSub{
+				gen: d.subGen,
+				sub: Subagent{
+					ToolUseID:   it.ID,
+					AgentID:     aid,
+					Type:        "subagent",
+					Description: oneLine(it.Text, 80),
+					Background:  true,
+					StartedAt:   now,
+					UpdatedAt:   now,
+				},
+			}
+		}
+	}
+	if isWake && len(it.AgentIDs) > 0 {
+		for _, aid := range it.AgentIDs {
+			if isCodexHardTerminalSubState(it.AgentStates[aid]) {
+				d.collabDone[aid] = true
+				delete(d.knownSubs, aid)
+				continue
+			}
+			delete(d.collabDone, aid)
+			callID, origPrompt := d.callIDForAgentLocked(aid)
+			desc := oneLine(cmp.Or(origPrompt, it.Text), 80)
+			wb := wakeBases[aid]
+			d.subGen++
+			d.knownSubs[aid] = &codexKnownSub{
+				gen:        d.subGen,
+				woken:      true,
+				baseTurnAt: wb.turnAt,
+				baseEndSig: wb.sig,
+				sub: Subagent{
+					ToolUseID:   callID,
+					AgentID:     aid,
+					Type:        "subagent",
+					Description: desc,
+					Background:  true,
+					StartedAt:   wakeStartAt,
+					UpdatedAt:   now,
+				},
+			}
+		}
+	}
+	if isClose {
+		for _, aid := range it.AgentIDs {
+			d.collabDone[aid] = true
+			delete(d.knownSubs, aid)
+		}
+	}
+	for aid, st := range it.AgentStates {
+		switch {
+		case isCodexHardTerminalSubState(st) || (!isWake && isCodexTerminalSubState(st)):
+			d.collabDone[aid] = true
+			delete(d.knownSubs, aid)
+		case !isClose && isCodexActiveSubState(st):
+			delete(d.collabDone, aid)
+			if _, ok := d.knownSubs[aid]; !ok {
+				callID, origPrompt := d.callIDForAgentLocked(aid)
+				desc := oneLine(cmp.Or(origPrompt, it.Text), 80)
+				d.subGen++
+				d.knownSubs[aid] = &codexKnownSub{
+					gen: d.subGen,
+					sub: Subagent{
+						ToolUseID:   callID,
+						AgentID:     aid,
+						Type:        "subagent",
+						Description: desc,
+						Background:  true,
+						StartedAt:   now,
+						UpdatedAt:   now,
+					},
+				}
+			}
+		}
+	}
+	d.mu.Unlock()
+	d.invalidateCache(d.s)
+	d.emitSubagents()
+}
+
+func (d *codexNativeDriver) subagentIDByTool(tool string) string {
+	if d == nil || tool == "" {
+		return ""
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if sub := d.collabSubs[tool]; sub != nil && len(sub.agents) > 0 {
+		return sub.agents[0]
+	}
+	return ""
+}
+
+func (d *codexNativeDriver) hasKnownSubagent(agentID string) bool {
+	if d == nil {
+		return false
+	}
+	want := strings.ToLower(strings.TrimSpace(agentID))
+	if want == "" {
+		return false
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for k := range d.knownSubs {
+		if strings.ToLower(strings.TrimSpace(k)) == want {
+			return true
+		}
+	}
+	for _, sub := range d.collabSubs {
+		for _, a := range sub.agents {
+			if strings.ToLower(strings.TrimSpace(a)) == want {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// codexNativeSubagentID 供 writeCodexAgent 在磁盘 rollout 尚未刷新时从活跃 app-server 驱动按父 sessionID 反查子线程 ID。
+func (s *Server) codexNativeSubagentID(sessionID, tool string) string {
+	if s == nil || s.native == nil || tool == "" {
+		return ""
+	}
+	if sessionID != "" {
+		if ch, ok := s.native.bySessionID(agentCodex, sessionID); ok {
+			if cd, ok := ch.drv.(*codexNativeDriver); ok {
+				return cd.subagentIDByTool(tool)
+			}
+		}
+		return ""
+	}
+	s.native.mu.Lock()
+	drivers := make([]*codexNativeDriver, 0, len(s.native.chats))
+	for _, ch := range s.native.chats {
+		if cd, ok := ch.drv.(*codexNativeDriver); ok {
+			drivers = append(drivers, cd)
+		}
+	}
+	s.native.mu.Unlock()
+	for _, cd := range drivers {
+		if id := cd.subagentIDByTool(tool); id != "" {
+			return id
+		}
+	}
+	return ""
+}
+
+// codexNativeSubagentLive 检查某子线程是否已在活跃 Codex 原生驱动中登记（但 rollout 尚未落盘）。
+func (s *Server) codexNativeSubagentLive(sessionID, agentID string) bool {
+	if s == nil || s.native == nil || agentID == "" {
+		return false
+	}
+	if sessionID != "" {
+		if ch, ok := s.native.bySessionID(agentCodex, sessionID); ok {
+			if cd, ok := ch.drv.(*codexNativeDriver); ok {
+				return cd.hasKnownSubagent(agentID)
+			}
+		}
+		return false
+	}
+	return false
+}
+
+// refreshSubagents 联合磁盘子代理 rollout（codexTasks，带实时 Step / Role / Name）与协议事件态，
+// 保持子代理完整生命周期可见且及时收尾。
+func (d *codexNativeDriver) refreshSubagents() []Subagent {
+	d.mu.Lock()
+	sid := d.threadID
+	subsCopy := make(map[string]*codexSub, len(d.collabSubs))
+	for k, v := range d.collabSubs {
+		cp := *v
+		cp.agents = append([]string(nil), v.agents...)
+		subsCopy[k] = &cp
+	}
+	doneCopy := make(map[string]bool, len(d.collabDone))
+	for k, v := range d.collabDone {
+		doneCopy[k] = v
+	}
+	knownCopy := make(map[string]codexKnownSub, len(d.knownSubs))
+	for k, v := range d.knownSubs {
+		knownCopy[k] = *v
+	}
+	liveCopy := make([]Subagent, 0, len(d.liveCalls))
+	for _, v := range d.liveCalls {
+		liveCopy = append(liveCopy, *v)
+	}
+	d.mu.Unlock()
+
+	out := []Subagent{}
+	seenAgents := map[string]bool{}
+	seenTools := map[string]bool{}
+	if d.s != nil && sid != "" {
+		cr := codexReader{subs: subsCopy, subDone: doneCopy}
+		for _, sa := range d.s.codexTasks(&cr, sid) {
+			out = append(out, sa)
+			if sa.AgentID != "" {
+				seenAgents[sa.AgentID] = true
+			}
+			if sa.ToolUseID != "" {
+				seenTools[sa.ToolUseID] = true
+			}
+		}
+	}
+
+	type finishedEntry struct {
+		aid string
+		gen uint64
+	}
+	var finishedKnown []finishedEntry
+	for aid, ks := range knownCopy {
+		if doneCopy[aid] || seenAgents[aid] {
+			continue
+		}
+		if d.s != nil {
+			if f, ok := d.s.codexByID(aid); ok {
+				live := readCodexLive(f.path)
+				// 仅当磁盘 rollout 明确存在属于本代次的终结证据时才淘汰：
+				//   - 绝不用 max(live.turnAt, f.mtime)，避免新轮 turn_context 推高 f.mtime 冒充终态；
+				//   - 对 sendInput/resumeAgent 唤醒的代次，严格要求终结事件晚于唤醒前基线且无 -2000ms 回溯容差，防止被第 1 轮旧 task_complete 秒杀。
+				hasEndEvidence := !live.open && (live.turnAt > 0 || live.lastMsg != "" || live.abort != "" || live.errMsg != "")
+				if hasEndEvidence {
+					ended := false
+					if ks.woken {
+						if live.turnAt > 0 {
+							ended = live.turnAt > ks.baseTurnAt && (ks.sub.StartedAt <= 0 || live.turnAt >= ks.sub.StartedAt)
+						} else {
+							endSig := live.lastMsg + "\x00" + live.abort + "\x00" + live.errMsg
+							ended = endSig != ks.baseEndSig && (ks.sub.StartedAt <= 0 || f.mtime >= ks.sub.StartedAt)
+						}
+					} else {
+						endAt := live.turnAt
+						if endAt == 0 {
+							endAt = f.mtime
+						}
+						ended = ks.sub.StartedAt <= 0 || endAt >= ks.sub.StartedAt-2000
+					}
+					if ended {
+						finishedKnown = append(finishedKnown, finishedEntry{aid: aid, gen: ks.gen})
+						continue
+					}
+				}
+			}
+		}
+		out = append(out, ks.sub)
+		seenAgents[aid] = true
+		if ks.sub.ToolUseID != "" {
+			seenTools[ks.sub.ToolUseID] = true
+		}
+	}
+	if len(finishedKnown) > 0 {
+		d.mu.Lock()
+		for _, fe := range finishedKnown {
+			if cur, ok := d.knownSubs[fe.aid]; ok && cur.gen == fe.gen {
+				delete(d.knownSubs, fe.aid)
+			}
+		}
+		d.mu.Unlock()
+	}
+
+	for _, lc := range liveCopy {
+		if lc.ToolUseID != "" && seenTools[lc.ToolUseID] {
+			continue
+		}
+		out = append(out, lc)
 	}
 	slices.SortFunc(out, func(a, b Subagent) int { return cmp.Compare(a.StartedAt, b.StartedAt) })
 	return out
+}
+
+func (d *codexNativeDriver) emitSubagents() {
+	if d.cb.OnSubagents != nil {
+		d.cb.OnSubagents(d.refreshSubagents())
+	}
 }
 
 func mcpSchemaHasRequiredFields(raw json.RawMessage) bool {
@@ -1301,6 +1731,20 @@ func (d *codexNativeDriver) preloadHistory(s *Server, rm *room, sessionID string
 		return ""
 	}
 	rm.syncCodexLocked(f.path)
+	if len(rm.codex.subs) > 0 || len(rm.codex.subDone) > 0 {
+		d.mu.Lock()
+		for k, v := range rm.codex.subs {
+			cp := *v
+			cp.agents = append([]string(nil), v.agents...)
+			d.collabSubs[k] = &cp
+		}
+		for k, v := range rm.codex.subDone {
+			if v {
+				d.collabDone[k] = true
+			}
+		}
+		d.mu.Unlock()
+	}
 	return s.codexTitle(f.path)
 }
 

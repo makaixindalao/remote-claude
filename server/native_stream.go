@@ -112,7 +112,8 @@ type nativeTurnOutcome struct {
 	ActualModel string
 	ErrorMsg    string
 	ErrorKind   string
-	TimedOut    bool // 中断宽限期超时未收到终帧：调用方必须隔离旧子进程，绝不复用继续发下一轮
+	TimedOut    bool   // 中断宽限期超时未收到终帧：调用方必须隔离旧子进程，绝不复用继续发下一轮
+	Ack         func() // 驱动可选回调：托管层完成本轮状态落定并释放 running 后调用，解除读协程阻塞防止跨轮抢跑
 }
 
 type nativePermRequest struct {
@@ -142,6 +143,7 @@ type nativeCallbacks struct {
 	OnTitle            func(title string)
 	OnActivity         func(act string)
 	OnSubagents        func(subs []Subagent)
+	OnBgTurnDone       func(outcome nativeTurnOutcome)
 	OnWorked           func()
 }
 
@@ -157,6 +159,7 @@ type nativeDriver interface {
 
 	// setSuppressUpdates 控制启动初始化期间是否静默事件派发（防竞态与重放污染）
 	setSuppressUpdates(suppress bool)
+	refreshSubagents() []Subagent
 
 	runTurn(ctx context.Context, in nativeTurnInput) (nativeTurnOutcome, error)
 	steer(ctx context.Context, in nativeTurnInput) (bool, error)
@@ -202,6 +205,7 @@ type nativeChat struct {
 	lastActive          int64
 	lastActivity        string // 上一次写入 statusStore 的 Activity，避免每个 token delta 重写 agent-status.json
 	running             bool
+	bgTurn              bool // Claude 后台任务完成后自启的后续轮次正在运行
 	closing             bool
 	handoff             bool // 正在执行终端接力：阻断并发发送/休眠
 	turnGen             uint64
@@ -265,7 +269,7 @@ func (h *nativeHub) isRunning(name string) bool {
 	}
 	ch.mu.Lock()
 	defer ch.mu.Unlock()
-	return ch.running
+	return ch.running || ch.bgTurn
 }
 
 func (h *nativeHub) liveText(name string) string {
@@ -480,8 +484,17 @@ func (ch *nativeChat) tryBeginSleep() bool {
 		return true
 	}
 	ch.mu.Lock()
+	if ch.closing || ch.handoff || ch.running || ch.bgTurn || len(ch.queue) > 0 || len(ch.activePerms) > 0 {
+		ch.mu.Unlock()
+		return false
+	}
+	ch.mu.Unlock()
+	if ch.s != nil && ch.s.chats != nil && ch.s.chats.hasBackground(ch.name) {
+		return false
+	}
+	ch.mu.Lock()
 	defer ch.mu.Unlock()
-	if ch.closing || ch.handoff || ch.running || len(ch.queue) > 0 || len(ch.activePerms) > 0 {
+	if ch.closing || ch.handoff || ch.running || ch.bgTurn || len(ch.queue) > 0 || len(ch.activePerms) > 0 {
 		return false
 	}
 	ch.closing = true
@@ -783,6 +796,7 @@ func (ch *nativeChat) callbacks() nativeCallbacks {
 		OnTitle:            ch.onTitle,
 		OnActivity:         ch.onActivity,
 		OnSubagents:        ch.onSubagents,
+		OnBgTurnDone:       ch.onBgTurnDone,
 		OnWorked:           ch.onWorked,
 	}
 }
@@ -981,6 +995,9 @@ func (ch *nativeChat) onCompleteThought(txt, model, ts string) {
 	ch.mu.Unlock()
 	ch.emitEntries(out, false)
 	ch.streamMu.Unlock()
+	if len(out) > 0 {
+		ch.onActivity("thinking")
+	}
 }
 
 func (ch *nativeChat) onCompleteText(txt, model, ts string) {
@@ -1021,6 +1038,9 @@ func (ch *nativeChat) onCompleteText(txt, model, ts string) {
 	ch.mu.Unlock()
 	ch.emitEntries(out, false)
 	ch.streamMu.Unlock()
+	if len(out) > 0 && model != "<synthetic>" {
+		ch.onActivity("text")
+	}
 }
 
 func (ch *nativeChat) onToolStart(callID, name string, input json.RawMessage, files []FileChange, ts string) {
@@ -1059,7 +1079,9 @@ func (ch *nativeChat) onToolStart(callID, name string, input json.RawMessage, fi
 	ch.mu.Unlock()
 	ch.emitEntries(out, false)
 	ch.streamMu.Unlock()
-	ch.onActivity("tool:" + name)
+	if len(out) > 0 {
+		ch.setActivity("tool:"+name, true)
+	}
 }
 
 func (ch *nativeChat) onToolResult(callID, text string, isErr bool, files []FileChange, ts string) {
@@ -1095,7 +1117,10 @@ func (ch *nativeChat) onToolResult(callID, text string, isErr bool, files []File
 	ch.mu.Unlock()
 	ch.emitEntries(out, false)
 	ch.streamMu.Unlock()
-	ch.onActivity("thinking")
+	// tool_result 属于工具回报而非模型新生成：仅在已有活跃轮次时更新活动提示，绝不因迟到/重复结果凭空建立 bgTurn
+	if len(out) > 0 {
+		ch.setActivity("thinking", false)
+	}
 }
 
 func (ch *nativeChat) onEntry(e Entry) {
@@ -1206,18 +1231,49 @@ func (ch *nativeChat) onTitle(title string) {
 	})
 }
 
+func (ch *nativeChat) isBusyLocked() bool {
+	return ch.running || ch.bgTurn
+}
+
 func (ch *nativeChat) onActivity(act string) {
+	ch.setActivity(act, true)
+}
+
+func (ch *nativeChat) setActivity(act string, allowBgStart bool) {
 	if act == "" {
 		return
 	}
 	ch.mu.Lock()
-	if ch.lastActivity == act {
+	enterBg := allowBgStart && !ch.running && !ch.closing && ch.agent == agentClaude
+	wasBg := ch.bgTurn
+	if enterBg {
+		ch.bgTurn = true
+	}
+	if !ch.isBusyLocked() {
+		ch.mu.Unlock()
+		return
+	}
+	if ch.lastActivity == act && (!enterBg || wasBg) {
 		ch.mu.Unlock()
 		return
 	}
 	ch.lastActivity = act
 	ch.mu.Unlock()
+	if enterBg && !wasBg {
+		rm := ch.s.chats.room(ch.name)
+		rm.mu.Lock()
+		rm.turnOpen = true
+		rm.mu.Unlock()
+	}
 	ch.s.status.update(ch.name, false, func(a *agentState) {
+		if enterBg {
+			if a.Status != "waiting" {
+				a.Status = "running"
+				a.Detail = ""
+			}
+			a.Activity = act
+			return
+		}
 		if a.Status == "running" {
 			a.Activity = act
 		}
@@ -1229,14 +1285,234 @@ func (ch *nativeChat) onSubagents(subs []Subagent) {
 		subs = []Subagent{}
 	}
 	rm := ch.s.chats.room(ch.name)
+	a, ok := ch.s.status.chat(ch.name)
 	rm.mu.Lock()
 	rm.agyRun = subs
 	rm.running = subs
+	rm.agyRunAt = time.Now()
 	if j := mustString(subs); j != rm.lastAgents {
 		rm.lastAgents = j
 		rm.broadcastLocked(map[string]any{"type": "agents", "agents": subs})
 	}
+	if ok {
+		info := ch.s.chats.infoLocked(rm, a)
+		if st := mustString(info); st != rm.lastState {
+			rm.lastState = st
+			rm.broadcastLocked(map[string]any{"type": "state", "chat": info})
+		}
+	}
 	rm.mu.Unlock()
+	ch.syncIdleBackgroundStatus()
+}
+
+func (ch *nativeChat) syncIdleBackgroundStatus() {
+	ch.mu.Lock()
+	busy := ch.isBusyLocked() || ch.closing || len(ch.activePerms) > 0
+	ch.mu.Unlock()
+	if busy || ch.s == nil || ch.s.status == nil {
+		return
+	}
+	rm := ch.s.chats.room(ch.name)
+	rm.mu.Lock()
+	hasBg := slices.ContainsFunc(rm.running, func(ag Subagent) bool { return ag.Background })
+	rm.mu.Unlock()
+	cur, ok := ch.s.status.get(ch.name)
+	if !ok {
+		return
+	}
+	watched := ch.s.status.watched(ch.name)
+	// Claude 收到最后一个 <task-notification> 后紧接着会自启后续处理轮次并由 onBgTurnDone 收尾，
+	// 此处不提前把 background 翻成 done，避免 background → done → running → done 闪变；
+	// 非 Claude（Codex）不会自启后续轮次，在此原子切出 background 并对未查看会话补发 1 条「做完了」通知。
+	needEnterBg := hasBg && (cur.Status == "idle" || cur.Status == "done")
+	needLeaveBg := !hasBg && cur.Status == "background" && ch.agent != agentClaude
+	if !needEnterBg && !needLeaveBg {
+		return
+	}
+	notifyDone := false
+	ch.s.status.update(ch.name, false, func(a *agentState) {
+		switch {
+		case hasBg && (a.Status == "idle" || a.Status == "done"):
+			a.Status = "background"
+		case !hasBg && a.Status == "background" && ch.agent != agentClaude:
+			if watched {
+				a.Status = "idle"
+			} else {
+				a.Status = "done"
+				notifyDone = true
+			}
+		}
+	})
+	if notifyDone {
+		ch.s.status.note(ch.name, Notice{
+			Kind:  "done",
+			Title: agentName(ch.agent) + " 做完了",
+			Tmux:  ch.name,
+		})
+	}
+}
+
+// finalizeTurnOutcome 统一收口用户轮次与后台自启轮次的取消裁决、状态提交、通知与 result 广播。
+func (ch *nativeChat) finalizeTurnOutcome(outcome nativeTurnOutcome, err error, durMS, endMS int64, isBgTurn, worked, wasCancelled bool, sid string) {
+	rm := ch.s.chats.room(ch.name)
+	// 统一取消裁决：只要本轮由用户主动中断且子进程存活，无论 CLI 回传何种 subtype（如 Claude 的 error_during_execution），一律归为 cancelled
+	if wasCancelled && ch.drv != nil && ch.drv.alive() {
+		err = nil
+		outcome.StopReason = "cancelled"
+	}
+
+	switch {
+	case err != nil || outcome.StopReason == "error":
+		msg := outcome.ErrorMsg
+		if msg == "" && err != nil {
+			msg = err.Error()
+		}
+		msg = oneLine(cmp.Or(msg, "执行出错"), 240)
+		retrying := false
+		if !isBgTurn {
+			retrying = ch.s.chats.nativeRetry(ch.name, ch.agent, sid, outcome.ErrorKind, msg, worked)
+		}
+		ch.s.status.update(ch.name, false, func(a *agentState) {
+			a.Status = "error"
+			a.Activity = ""
+			a.Detail = msg
+			a.Since = endMS
+		})
+		rm.mu.Lock()
+		rm.broadcastLocked(map[string]any{"type": "result", "ok": false, "subtype": "error", "cost": outcome.CostUSD, "durationMs": durMS})
+		rm.mu.Unlock()
+		if !retrying && ch.s.status != nil {
+			ch.s.status.note(ch.name, Notice{
+				Kind:  "error",
+				Title: agentName(ch.agent) + " 出错了",
+				Body:  msg,
+				Tmux:  ch.name,
+			})
+		}
+	case outcome.StopReason == "cancelled":
+		ch.s.chats.retries.mu.Lock()
+		ch.s.chats.retries.dropLocked(ch.name)
+		ch.s.chats.retries.mu.Unlock()
+		ch.mu.Lock()
+		hasQueued := len(ch.queue) > 0
+		ch.mu.Unlock()
+		if !hasQueued {
+			hasBg := ch.s.chats != nil && ch.s.chats.hasBackground(ch.name)
+			nextStatus := "idle"
+			if hasBg {
+				nextStatus = "background"
+			}
+			ch.s.status.update(ch.name, false, func(a *agentState) {
+				a.Status = nextStatus
+				a.Activity = ""
+				a.Detail = ""
+				a.Since = endMS
+			})
+		}
+		rm.mu.Lock()
+		rm.broadcastLocked(map[string]any{"type": "result", "ok": false, "subtype": "cancelled", "cost": outcome.CostUSD, "durationMs": durMS})
+		rm.mu.Unlock()
+	default:
+		ch.s.chats.retries.mu.Lock()
+		ch.s.chats.retries.dropLocked(ch.name)
+		ch.s.chats.retries.mu.Unlock()
+		ch.mu.Lock()
+		hasQueued := len(ch.queue) > 0
+		ch.mu.Unlock()
+		if !hasQueued {
+			hasBg := ch.s.chats != nil && ch.s.chats.hasBackground(ch.name)
+			watched := ch.s.status != nil && ch.s.status.watched(ch.name)
+			nextStatus := "done"
+			if hasBg {
+				nextStatus = "background"
+			} else if watched {
+				nextStatus = "idle"
+			}
+			ch.s.status.update(ch.name, false, func(a *agentState) {
+				a.Status = nextStatus
+				a.Activity = ""
+				a.Detail = ""
+				a.Since = endMS
+			})
+			if !hasBg && !watched && ch.s.status != nil {
+				ch.s.status.note(ch.name, Notice{
+					Kind:  "done",
+					Title: agentName(ch.agent) + " 做完了",
+					Tmux:  ch.name,
+				})
+			}
+		}
+		rm.mu.Lock()
+		rm.broadcastLocked(map[string]any{
+			"type":       "result",
+			"ok":         true,
+			"subtype":    "success",
+			"cost":       outcome.CostUSD,
+			"durationMs": durMS,
+		})
+		rm.mu.Unlock()
+	}
+}
+
+func (ch *nativeChat) onBgTurnDone(outcome nativeTurnOutcome) {
+	ch.flushStreams()
+
+	endMS := time.Now().UnixMilli()
+	ch.mu.Lock()
+	if ch.running || ch.closing {
+		ch.mu.Unlock()
+		return
+	}
+	wasCancelled := ch.turnCancelled
+	ch.bgTurn = true // 收尾期间保持忙态，阻止并发发送抢跑覆写状态
+	ch.lastActive = endMS
+	ch.lastActivity = ""
+	sid := ch.sessionID
+	leftoverPerms := make([]func(), 0, len(ch.activePerms))
+	for _, fn := range ch.activePerms {
+		leftoverPerms = append(leftoverPerms, fn)
+	}
+	clear(ch.activePerms)
+	clear(ch.dismissPerms)
+	clear(ch.serverPermKeys)
+	ch.mu.Unlock()
+
+	for _, fn := range leftoverPerms {
+		fn()
+	}
+
+	rm := ch.s.chats.room(ch.name)
+	rm.mu.Lock()
+	rm.turnOpen = false
+	rm.liveText = ""
+	if outcome.ActualModel != "" {
+		rm.actual, rm.actualT = outcome.ActualModel, time.Now().UTC().Format(time.RFC3339Nano)
+	}
+	rm.mu.Unlock()
+
+	// 凡到达此处的均是 Claude 在无活跃用户轮次时发出的真实 result 帧（含零 token 自启轮次），统一走终态收尾
+	ch.finalizeTurnOutcome(outcome, nil, outcome.DurationMS, endMS, true, false, wasCancelled, sid)
+
+	// 原子释放 bgTurn；若后台自启轮次收尾期间有新消息排队，直接无缝接续启动用户轮次
+	var next *nativeQueuedPrompt
+	ch.mu.Lock()
+	ch.bgTurn = false
+	ch.turnCancelled = false
+	if !ch.closing && len(ch.queue) > 0 && ch.drv != nil && ch.drv.alive() {
+		q := ch.queue[0]
+		ch.queue = ch.queue[1:]
+		next = &q
+		ch.running = true
+		ch.turnGen++
+		ch.turnWorked = false
+		ch.turnCancelled = false
+		ch.activeTurnMode = ch.mode
+	}
+	ch.mu.Unlock()
+	if next != nil {
+		ch.s.chats.pushNativeQueue(ch.name)
+		go ch.runTurnLoop(*next, false)
+	}
 }
 
 func (ch *nativeChat) onWorked() {
@@ -1280,8 +1556,8 @@ func (ch *nativeChat) onPermission(p nativePermRequest) {
 		return // 服务端已提前撤回：既不挂卡片，也不回多余响应帧
 	}
 	permGen := ch.turnGen
-	// 允许活跃用户轮次以及 Claude 后台任务自启轮次（!ch.running && ch.agent == agentClaude）弹出审批卡片
-	turnActive := !ch.closing && !ch.handoff && ((ch.running && !ch.turnCancelled) || (!ch.running && ch.agent == agentClaude))
+	// 允许活跃用户轮次以及未被取消的 Claude 后台任务自启轮次弹出审批卡片
+	turnActive := !ch.closing && !ch.handoff && !ch.turnCancelled && (ch.running || ch.agent == agentClaude)
 	wasUserTurn := ch.running
 	ch.mu.Unlock()
 	if !turnActive {
@@ -1337,7 +1613,7 @@ func (ch *nativeChat) onPermission(p nativePermRequest) {
 		}
 		return
 	}
-	invalid := ch.closing || ch.handoff || (wasUserTurn && (!ch.running || ch.turnCancel == nil || ch.turnCancelled || ch.turnGen != permGen))
+	invalid := ch.closing || ch.handoff || ch.turnCancelled || (wasUserTurn && (!ch.running || ch.turnCancel == nil || ch.turnGen != permGen))
 	if invalid {
 		ch.mu.Unlock()
 		if timer != nil {
@@ -1371,7 +1647,7 @@ func (ch *nativeChat) onPermission(p nativePermRequest) {
 	rm.broadcastLocked(map[string]any{"type": "permission", "req": req, "now": time.Now().UnixMilli()})
 	rm.mu.Unlock()
 
-	before, answered := "", false
+	before := ""
 	ch.s.status.update(ch.name, false, func(a *agentState) {
 		if a.Status != "waiting" {
 			before = a.Status
@@ -1401,14 +1677,14 @@ func (ch *nativeChat) onPermission(p nativePermRequest) {
 			delete(ch.serverPermKeys, p.ServerKey)
 		}
 		ch.lastActivity = ""
-		turnLive := ch.turnCancel != nil
+		turnLive := ch.turnCancel != nil || ch.bgTurn
 		ch.mu.Unlock()
 
-		// 卡片可能到这一轮收尾之后才收走（CLI 撤回卡片紧接着就结束）：那时不能再标回运行中，之后没有人会改回来
+		// 无在途主轮次（例如 background 态下后台子代理审批，或主轮次已收尾后卡片才撤回）时一律恢复原态（background/idle），绝不误写 running 卡死主会话
 		next := "running"
-		if !turnLive && (wasUserTurn || !answered) {
+		if !turnLive {
 			next = cmp.Or(before, "idle")
-			if wasUserTurn && next == "running" {
+			if next == "running" {
 				next = "idle"
 			}
 		}
@@ -1447,7 +1723,6 @@ func (ch *nativeChat) onPermission(p nativePermRequest) {
 	for {
 		select {
 		case ans := <-req.answer:
-			answered = true
 			// 严格校验枚举，未知或空 choice 默认拒绝
 			if ans.Choice != "allow" && ans.Choice != "always" {
 				ans.Choice = "deny"
@@ -1466,7 +1741,6 @@ func (ch *nativeChat) onPermission(p nativePermRequest) {
 			rm.broadcastLocked(map[string]any{"type": "permission", "req": req, "now": time.Now().UnixMilli()})
 			rm.mu.Unlock()
 		case <-fire:
-			answered = true
 			if p.Respond != nil {
 				_ = p.Respond(PermissionAnswer{ID: permID, Choice: "allow"})
 			}
@@ -1545,14 +1819,14 @@ func (h *chatHub) sendNativeStreamInternal(name, text string, attachments []stri
 		return errors.New("对话正在切换、休眠或关闭，请稍候重试")
 	}
 	if isAutoRetry {
-		if ch.running || (current != nil && !current()) || (expectedSID != "" && ch.sessionID != expectedSID) {
+		if ch.isBusyLocked() || (current != nil && !current()) || (expectedSID != "" && ch.sessionID != expectedSID) {
 			ch.mu.Unlock()
 			return errRetryMoot
 		}
 	}
-	if ch.running {
-		// 仅当权限模式未在运行中变更且本轮未被取消时，才允许 Codex 原生 turn/steer，严防降权后跨权限注入高权轮次
-		canSteer := ch.drv.capabilities().SupportsSteer && !ch.turnCancelled && ch.mode == ch.activeTurnMode
+	if ch.isBusyLocked() {
+		// 仅当用户轮次运行中且权限模式未变更、未被取消时，才允许 Codex 原生 turn/steer，严防降权后跨权限注入高权轮次
+		canSteer := ch.running && ch.drv.capabilities().SupportsSteer && !ch.turnCancelled && ch.mode == ch.activeTurnMode
 		in := nativeTurnInput{
 			Text:        text,
 			Attachments: ups,
@@ -1578,7 +1852,7 @@ func (h *chatHub) sendNativeStreamInternal(name, text string, attachments []stri
 			ch.mu.Unlock()
 			return errors.New("对话正在切换、休眠或关闭，请稍候重试")
 		}
-		if ch.running {
+		if ch.isBusyLocked() {
 			ch.queue = append(ch.queue, item)
 			ch.mu.Unlock()
 			h.pushNativeQueue(name)
@@ -1691,9 +1965,12 @@ func (ch *nativeChat) runTurnLoop(first nativeQueuedPrompt, alreadyAppended bool
 	cur := first
 	appended := alreadyAppended
 	for {
-		timedOut := ch.runOneTurn(cur, appended)
+		timedOut, ack := ch.runOneTurn(cur, appended)
 		appended = false
 		if timedOut {
+			if ack != nil {
+				ack()
+			}
 			// 中断宽限期超时未收到终帧：绝不向可能残留旧轮次的子进程续发队列，隔离重启后重放剩余排队消息
 			ch.isolateAndReplayAfterCancelTimeout()
 			return
@@ -1708,7 +1985,11 @@ func (ch *nativeChat) runTurnLoop(first nativeQueuedPrompt, alreadyAppended bool
 			}
 			ch.running = false
 			ch.turnCancel = nil
+			ch.turnCancelled = false
 			ch.mu.Unlock()
+			if ack != nil {
+				ack()
+			}
 			ch.s.chats.pushNativeQueue(ch.name)
 			if dropped > 0 && !alive {
 				rm := ch.s.chats.room(ch.name)
@@ -1725,6 +2006,9 @@ func (ch *nativeChat) runTurnLoop(first nativeQueuedPrompt, alreadyAppended bool
 		ch.turnCancelled = false
 		ch.activeTurnMode = ch.mode
 		ch.mu.Unlock()
+		if ack != nil {
+			ack()
+		}
 		ch.s.chats.pushNativeQueue(ch.name)
 	}
 }
@@ -1759,14 +2043,14 @@ func (ch *nativeChat) isolateAndReplayAfterCancelTimeout() {
 	}
 }
 
-func (ch *nativeChat) runOneTurn(item nativeQueuedPrompt, alreadyAppended bool) (timedOut bool) {
+func (ch *nativeChat) runOneTurn(item nativeQueuedPrompt, alreadyAppended bool) (timedOut bool, ack func()) {
 	ups, _ := loadUploads(item.attachments)
 	displayText := item.text
 	if len(ups) > 0 {
 		displayText = withAttachments(item.text, ups)
 	}
 	if strings.TrimSpace(item.text) == "" && len(ups) == 0 {
-		return false
+		return false, nil
 	}
 	if !alreadyAppended {
 		ch.appendUserEntry(displayText, item.text, false)
@@ -1775,6 +2059,7 @@ func (ch *nativeChat) runOneTurn(item nativeQueuedPrompt, alreadyAppended bool) 
 	turnCtx, turnCancel := context.WithCancel(context.Background())
 	ch.mu.Lock()
 	ch.turnCancel = turnCancel
+	ch.bgTurn = false
 	ch.activeTurnMode = ch.mode
 	ch.lastActivity = ""
 	alreadyCancelled := ch.turnCancelled || ch.closing
@@ -1802,6 +2087,8 @@ func (ch *nativeChat) runOneTurn(item nativeQueuedPrompt, alreadyAppended bool) 
 	} else {
 		outcome, err = ch.drv.runTurn(turnCtx, in)
 	}
+	// 必须在清理 turnCancel() 之前采集真实 ctx 取消态，否则正常轮次也会被误判为 cancelled
+	ctxCancelled := turnCtx.Err() != nil
 	turnCancel()
 	durMS := outcome.DurationMS
 	if durMS <= 0 {
@@ -1816,7 +2103,7 @@ func (ch *nativeChat) runOneTurn(item nativeQueuedPrompt, alreadyAppended bool) 
 	ch.lastActivity = ""
 	ch.turnCancel = nil
 	wasClosing := ch.closing
-	wasCancelled := ch.turnCancelled || turnCtx.Err() != nil
+	wasCancelled := ch.turnCancelled || ctxCancelled
 	worked := ch.turnWorked
 	sid := ch.sessionID
 	leftoverPerms := make([]func(), 0, len(ch.activePerms))
@@ -1844,90 +2131,10 @@ func (ch *nativeChat) runOneTurn(item nativeQueuedPrompt, alreadyAppended bool) 
 
 	ch.drv.invalidateCache(ch.s)
 	if wasClosing {
-		return false
+		return false, outcome.Ack
 	}
-	// 统一取消裁决：只要本轮由用户主动中断且子进程存活，无论 CLI 回传何种 subtype（如 Claude 的 error_during_execution），一律归为 cancelled
-	if wasCancelled && ch.drv != nil && ch.drv.alive() {
-		err = nil
-		outcome.StopReason = "cancelled"
-	}
-
-	switch {
-	case err != nil || outcome.StopReason == "error":
-		msg := outcome.ErrorMsg
-		if msg == "" && err != nil {
-			msg = err.Error()
-		}
-		msg = oneLine(cmp.Or(msg, "执行出错"), 240)
-		retrying := ch.s.chats.nativeRetry(ch.name, ch.agent, sid, outcome.ErrorKind, msg, worked)
-		ch.s.status.update(ch.name, false, func(a *agentState) {
-			a.Status = "error"
-			a.Activity = ""
-			a.Detail = msg
-			a.Since = endMS
-		})
-		rm.mu.Lock()
-		rm.broadcastLocked(map[string]any{"type": "result", "ok": false, "subtype": "error", "cost": outcome.CostUSD, "durationMs": durMS})
-		rm.mu.Unlock()
-		if !retrying && ch.s.status != nil {
-			ch.s.status.note(ch.name, Notice{
-				Kind:  "error",
-				Title: agentName(ch.agent) + " 出错了",
-				Body:  msg,
-				Tmux:  ch.name,
-			})
-		}
-	case outcome.StopReason == "cancelled":
-		ch.s.chats.retries.mu.Lock()
-		ch.s.chats.retries.dropLocked(ch.name)
-		ch.s.chats.retries.mu.Unlock()
-		ch.s.status.update(ch.name, false, func(a *agentState) {
-			a.Status = "idle"
-			a.Activity = ""
-			a.Detail = ""
-			a.Since = endMS
-		})
-		rm.mu.Lock()
-		rm.broadcastLocked(map[string]any{"type": "result", "ok": false, "subtype": "cancelled", "cost": outcome.CostUSD, "durationMs": durMS})
-		rm.mu.Unlock()
-	default:
-		ch.s.chats.retries.mu.Lock()
-		ch.s.chats.retries.dropLocked(ch.name)
-		ch.s.chats.retries.mu.Unlock()
-		ch.mu.Lock()
-		hasQueued := len(ch.queue) > 0
-		ch.mu.Unlock()
-		if !hasQueued {
-			watched := ch.s.status != nil && ch.s.status.watched(ch.name)
-			nextStatus := "done"
-			if watched {
-				nextStatus = "idle"
-			}
-			ch.s.status.update(ch.name, false, func(a *agentState) {
-				a.Status = nextStatus
-				a.Activity = ""
-				a.Detail = ""
-				a.Since = endMS
-			})
-			if !watched && ch.s.status != nil {
-				ch.s.status.note(ch.name, Notice{
-					Kind:  "done",
-					Title: agentName(ch.agent) + " 做完了",
-					Tmux:  ch.name,
-				})
-			}
-		}
-		rm.mu.Lock()
-		rm.broadcastLocked(map[string]any{
-			"type":       "result",
-			"ok":         true,
-			"subtype":    "success",
-			"cost":       outcome.CostUSD,
-			"durationMs": durMS,
-		})
-		rm.mu.Unlock()
-	}
-	return outcome.TimedOut
+	ch.finalizeTurnOutcome(outcome, err, durMS, endMS, false, worked, wasCancelled, sid)
+	return outcome.TimedOut, outcome.Ack
 }
 
 func (h *chatHub) interruptNativeStream(name string) error {
@@ -1942,7 +2149,9 @@ func (h *chatHub) interruptNativeStream(name string) error {
 	//   - 若有在途用户轮次（turnCancel != nil），仅取消 turnCancel 与待决权限，由 runTurn 的 <-ctx.Done() 精确发一次 interrupt，避免双重 interrupt 误杀下一条排队轮次；
 	//   - 若无在途用户轮次（如 Claude 后台任务自启轮次），直接向驱动发一次 interrupt。
 	ch.mu.Lock()
-	ch.turnCancelled = true
+	if ch.isBusyLocked() {
+		ch.turnCancelled = true
+	}
 	turnCancel := ch.turnCancel
 	cancels := make([]func(), 0, len(ch.activePerms))
 	for _, fn := range ch.activePerms {

@@ -43,6 +43,7 @@ type claudeCtrlResp struct {
 type claudeTurnDone struct {
 	outcome nativeTurnOutcome
 	err     error
+	ack     chan struct{}
 }
 
 type claudeNativeDriver struct {
@@ -326,6 +327,7 @@ func (d *claudeNativeDriver) handleLine(line []byte) {
 		IsMeta          bool            `json:"isMeta"`
 		IsSynthetic     bool            `json:"isSynthetic"`
 		IsCompact       bool            `json:"isCompactSummary"`
+		Attachment      json.RawMessage `json:"attachment"`
 		ToolUseResult   json.RawMessage `json:"tool_use_result"`
 		ToolUseResult2  json.RawMessage `json:"toolUseResult"`
 		Timestamp       string          `json:"timestamp"`
@@ -397,6 +399,20 @@ func (d *claudeNativeDriver) handleLine(line []byte) {
 	switch ev.Type {
 	case "system":
 		switch ev.Subtype {
+		case "task_started":
+			d.noteSystemTaskStarted(line, ts)
+			return
+		case "task_progress":
+			d.noteSystemTaskProgress(line)
+			return
+		case "task_notification":
+			d.noteSystemTaskNotification(line)
+			return
+		}
+		if isSub {
+			return // 子代理的 thinking_tokens / api_retry / status 不得把空闲主对话误拉入 bgTurn
+		}
+		switch ev.Subtype {
 		case "init":
 			if ev.Model != "" || ev.PermissionMode != "" {
 				if d.cb.OnMeta != nil {
@@ -418,19 +434,17 @@ func (d *claudeNativeDriver) handleLine(line []byte) {
 			if d.cb.OnActivity != nil {
 				d.cb.OnActivity("thinking")
 			}
-		case "task_notification":
-			// 后台命令或后台子代理完成通知：清理对应的后台任务跟踪条目
-			var tn struct {
-				TaskID string `json:"task_id"`
-				ToolID string `json:"tool_use_id"`
-			}
-			_ = json.Unmarshal(line, &tn)
-			d.noteBackgroundTaskDone(tn.ToolID, tn.TaskID)
 		case "thinking_tokens":
 			if d.cb.OnActivity != nil {
 				d.cb.OnActivity("thinking")
 			}
 		}
+
+	case "attachment":
+		if isSub {
+			return
+		}
+		d.noteAttachmentRecord(ev.Attachment, ts)
 
 	case "stream_event":
 		if isSub {
@@ -439,13 +453,27 @@ func (d *claudeNativeDriver) handleLine(line []byte) {
 		d.handleStreamEvent(ev.Event)
 
 	case "assistant":
-		if isSub || ev.IsMeta || ev.IsSynthetic {
+		if isSub {
+			if ev.ParentToolUseID != nil && *ev.ParentToolUseID != "" {
+				d.noteSideRecord(*ev.ParentToolUseID, "assistant", ev.Message, nil, ts)
+			}
 			return
 		}
+		if ev.IsMeta || ev.IsSynthetic {
+			return
+		}
+		d.noteMainRecord("assistant", ev.Message, nil, ts)
 		d.handleAssistant(ev.Message, ts)
 
 	case "user":
+		resRaw := ev.ToolUseResult
+		if len(resRaw) == 0 {
+			resRaw = ev.ToolUseResult2
+		}
 		if isSub {
+			if ev.ParentToolUseID != nil && *ev.ParentToolUseID != "" {
+				d.noteSideRecord(*ev.ParentToolUseID, "user", ev.Message, resRaw, ts)
+			}
 			return
 		}
 		if ev.IsCompact {
@@ -454,14 +482,12 @@ func (d *claudeNativeDriver) handleLine(line []byte) {
 			}
 			return
 		}
-		// 后台任务完成时会以 <task-notification> 形式的 user 事件回送：同步销账后台任务列表
-		if uText := userText(ev.Message); strings.Contains(uText, "<task-notification>") {
-			d.clearBackgroundTasksFromNotification(uText)
+		// 主会话收到 Claude 注入的 <task-notification> user 消息即意味着后台自启轮次已开始，
+		// 必须先于 noteMainRecord 销账/广播立即占住 bgTurn 与 running，消除销账后至首 token 间的并发抢跑与休眠空窗。
+		if claudeMsgHasTaskNotification(ev.Message) && d.cb.OnActivity != nil {
+			d.cb.OnActivity("thinking")
 		}
-		resRaw := ev.ToolUseResult
-		if len(resRaw) == 0 {
-			resRaw = ev.ToolUseResult2
-		}
+		d.noteMainRecord("user", ev.Message, resRaw, ts)
 		d.handleToolResults(ev.Message, resRaw, ts)
 
 	case "result":
@@ -482,22 +508,35 @@ func (d *claudeNativeDriver) handleLine(line []byte) {
 		d.turnCh = nil
 		d.turnMsgUUID = ""
 		d.mu.Unlock()
+		out := nativeTurnOutcome{
+			StopReason:  "end_turn",
+			CostUSD:     ev.TotalCostUSD,
+			DurationMS:  ev.DurationMS,
+			ActualModel: m,
+		}
+		if ev.IsError || ev.Subtype == "error_during_execution" || ev.Subtype == "error_max_turns" {
+			out.StopReason = "error"
+			errMsg := ev.Result
+			if errMsg == "" && len(ev.Errors) > 0 {
+				errMsg = strings.Join(ev.Errors, "; ")
+			}
+			out.ErrorMsg = cmp.Or(errMsg, ev.Subtype, "claude 执行出错")
+		}
 		if ch != nil {
-			out := nativeTurnOutcome{
-				StopReason:  "end_turn",
-				CostUSD:     ev.TotalCostUSD,
-				DurationMS:  ev.DurationMS,
-				ActualModel: m,
+			ack := make(chan struct{})
+			var ackOnce sync.Once
+			out.Ack = func() { ackOnce.Do(func() { close(ack) }) }
+			ch <- claudeTurnDone{outcome: out, ack: ack}
+			// 等 runOneTurn / runTurnLoop 完成本轮收尾（flushStreams + hasBackground + 释放 running）再继续读后续流，
+			// 防止紧随其后的 <task-notification> 与后台自启轮次跨轮次抢跑。
+			t := time.NewTimer(2 * time.Second)
+			select {
+			case <-ack:
+				t.Stop()
+			case <-t.C:
 			}
-			if ev.IsError || ev.Subtype == "error_during_execution" || ev.Subtype == "error_max_turns" {
-				out.StopReason = "error"
-				errMsg := ev.Result
-				if errMsg == "" && len(ev.Errors) > 0 {
-					errMsg = strings.Join(ev.Errors, "; ")
-				}
-				out.ErrorMsg = cmp.Or(errMsg, ev.Subtype, "claude 执行出错")
-			}
-			ch <- claudeTurnDone{outcome: out}
+		} else if d.cb.OnBgTurnDone != nil {
+			d.cb.OnBgTurnDone(out)
 		}
 	}
 }
@@ -561,6 +600,7 @@ func (d *claudeNativeDriver) handleAssistant(raw json.RawMessage, ts string) {
 		return
 	}
 	model := ""
+	var curModel string
 	if msg.Model == "<synthetic>" {
 		// 保留 <synthetic> 标记透传给 OnCompleteText，禁止将错误合成回复计为有效进展（turnWorked）
 		model = "<synthetic>"
@@ -569,15 +609,20 @@ func (d *claudeNativeDriver) handleAssistant(raw json.RawMessage, ts string) {
 		d.mu.Lock()
 		d.model = model
 		d.mu.Unlock()
+		curModel = model
+	}
+	if curModel == "" {
+		d.mu.Lock()
+		curModel = d.model
+		d.mu.Unlock()
 	}
 	if msg.Usage != nil && d.cb.OnUsage != nil {
 		total := msg.Usage.Input + msg.Usage.CacheCreation + msg.Usage.CacheRead
 		if total > 0 {
-			d.cb.OnUsage(&ContextUsage{TotalTokens: total, Model: cmp.Or(model, d.model)})
+			d.cb.OnUsage(&ContextUsage{TotalTokens: total, Model: cmp.Or(model, curModel)})
 		}
 	}
 
-	now := time.Now().UnixMilli()
 	for _, b := range msg.Content {
 		switch b.Type {
 		case "thinking":
@@ -593,7 +638,6 @@ func (d *claudeNativeDriver) handleAssistant(raw json.RawMessage, ts string) {
 			if d.cb.OnToolStart != nil {
 				d.cb.OnToolStart(b.ID, b.Name, b.Input, files, ts)
 			}
-			d.noteSubagentStart(b.ID, b.Name, b.Input, now)
 		}
 	}
 }
@@ -627,167 +671,389 @@ func (d *claudeNativeDriver) handleToolResults(raw, toolUseResult json.RawMessag
 		if d.cb.OnToolResult != nil {
 			d.cb.OnToolResult(b.ToolUseID, resText, b.IsError, files, ts)
 		}
-		d.noteSubagentToolResult(b.ToolUseID, resText, b.IsError)
 	}
 }
 
-func (d *claudeNativeDriver) noteSubagentStart(callID, name string, input json.RawMessage, now int64) {
-	if callID == "" {
+func extractClaudeMsgContent(rawMsg json.RawMessage) json.RawMessage {
+	var m struct {
+		Content json.RawMessage `json:"content"`
+	}
+	if json.Unmarshal(rawMsg, &m) == nil && len(m.Content) > 0 {
+		return m.Content
+	}
+	return nil
+}
+
+// claudeMsgHasTaskNotification 判断主会话 user 消息是否包含协议注入的 <task-notification>（忽略 tool_result 内容）。
+func claudeMsgHasTaskNotification(rawMsg json.RawMessage) bool {
+	content := extractClaudeMsgContent(rawMsg)
+	if len(content) == 0 {
+		return false
+	}
+	var s string
+	if json.Unmarshal(content, &s) == nil {
+		return notifBlockRe.MatchString(s)
+	}
+	var blocks []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}
+	if json.Unmarshal(content, &blocks) == nil {
+		for _, b := range blocks {
+			if b.Type == "text" && notifBlockRe.MatchString(b.Text) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (d *claudeNativeDriver) activeSubsSigLocked() string {
+	var items []Subagent
+	for _, a := range d.subs {
+		if a.done || a.finalized {
+			continue
+		}
+		items = append(items, Subagent{
+			Kind:        a.Kind,
+			ToolUseID:   a.ToolUseID,
+			AgentID:     a.AgentID,
+			Type:        a.Type,
+			Description: a.Description,
+			Background:  a.Background,
+			Step:        a.Step,
+		})
+	}
+	if len(items) == 0 {
+		return ""
+	}
+	slices.SortFunc(items, func(a, b Subagent) int { return cmp.Compare(a.ToolUseID, b.ToolUseID) })
+	return mustString(items)
+}
+
+// noteMainRecord 复用 subagents.go 的 noteRecord 作为单一真值源，统一处理 Agent/Task、Bash 后台与超时转后台、
+// Monitor、TaskStop、SendMessage(resumedAgentId) 以及 <task-notification> 多段销账。
+func (d *claudeNativeDriver) noteMainRecord(typ string, rawMsg, toolUseResult json.RawMessage, ts string) {
+	content := extractClaudeMsgContent(rawMsg)
+	if len(content) == 0 {
 		return
 	}
-	switch name {
-	case "Agent", "Task":
-		var in struct {
-			Description     string `json:"description"`
-			SubagentType    string `json:"subagent_type"`
-			RunInBackground bool   `json:"run_in_background"`
+	rec := agentRecord{
+		Type:          typ,
+		Timestamp:     ts,
+		ToolUseResult: toolUseResult,
+		Message: &struct {
+			Content json.RawMessage `json:"content"`
+		}{Content: content},
+	}
+	now := time.Now().UnixMilli()
+	d.mu.Lock()
+	before := d.activeSubsSigLocked()
+	noteRecord(d.subs, &rec, false)
+	for _, a := range d.subs {
+		if !a.done && a.UpdatedAt == 0 {
+			a.UpdatedAt = now
 		}
-		_ = json.Unmarshal(input, &in)
-		d.mu.Lock()
-		d.subs[callID] = &Subagent{
-			ToolUseID:   callID,
-			Type:        cmp.Or(in.SubagentType, "subagent"),
-			Description: oneLine(in.Description, 80),
-			Background:  in.RunInBackground,
+	}
+	changed := d.activeSubsSigLocked() != before
+	d.mu.Unlock()
+	if changed {
+		d.emitSubagents()
+	}
+}
+
+// noteAttachmentRecord 处理 Claude 在忙时插队的 queued_command（如 task-notification），同步销账并补齐时间线提示。
+func (d *claudeNativeDriver) noteAttachmentRecord(rawAttach json.RawMessage, ts string) {
+	if len(rawAttach) == 0 {
+		return
+	}
+	var att struct {
+		Type        string          `json:"type"`
+		Prompt      json.RawMessage `json:"prompt"`
+		CommandMode string          `json:"commandMode"`
+	}
+	if json.Unmarshal(rawAttach, &att) != nil || att.Type != "queued_command" {
+		return
+	}
+	rec := agentRecord{
+		Type:      "attachment",
+		Timestamp: ts,
+		Attachment: &struct {
+			Type   string          `json:"type"`
+			Prompt json.RawMessage `json:"prompt"`
+		}{Type: att.Type, Prompt: att.Prompt},
+	}
+	d.mu.Lock()
+	before := d.activeSubsSigLocked()
+	noteRecord(d.subs, &rec, false)
+	changed := d.activeSubsSigLocked() != before
+	d.mu.Unlock()
+	if att.CommandMode == "task-notification" && d.cb.OnEntry != nil {
+		var s string
+		if json.Unmarshal(att.Prompt, &s) == nil {
+			if note := formatTaskNotificationNote(s); note != "" {
+				d.cb.OnEntry(noteEntry(note, ts))
+			}
+		}
+	}
+	if changed {
+		d.emitSubagents()
+	}
+}
+
+// noteSideRecord 处理子代理侧链事件（parent_tool_use_id 非空）：
+//  1. 复用 noteRecord(shellsOnly=true) 实时捕获子代理内部启动的后台命令 / 监视；
+//  2. 从最新工具调用或回复实时更新父子代理的 Step 与 UpdatedAt。
+func (d *claudeNativeDriver) noteSideRecord(parentCallID, typ string, rawMsg, toolUseResult json.RawMessage, ts string) {
+	content := extractClaudeMsgContent(rawMsg)
+	if len(content) == 0 {
+		return
+	}
+	rec := agentRecord{
+		Type:          typ,
+		Timestamp:     ts,
+		ToolUseResult: toolUseResult,
+		Message: &struct {
+			Content json.RawMessage `json:"content"`
+		}{Content: content},
+	}
+	var step string
+	if typ == "assistant" {
+		var blocks []rawBlock
+		if json.Unmarshal(content, &blocks) == nil {
+			for i := len(blocks) - 1; i >= 0; i-- {
+				b := blocks[i]
+				switch {
+				case b.Type == "tool_use":
+					if hint := inputHint(b.Input); hint != "" {
+						step = b.Name + " · " + hint
+					} else {
+						step = b.Name
+					}
+				case b.Type == "text" && strings.TrimSpace(b.Text) != "":
+					step = oneLine(b.Text, 120)
+				}
+				if step != "" {
+					break
+				}
+			}
+		}
+	}
+	now := time.Now().UnixMilli()
+	d.mu.Lock()
+	before := d.activeSubsSigLocked()
+	noteRecord(d.subs, &rec, true)
+	if sub := d.subs[parentCallID]; sub != nil && !sub.done {
+		if step != "" {
+			sub.Step = step
+		}
+		sub.UpdatedAt = now
+	}
+	for _, a := range d.subs {
+		if !a.done && a.UpdatedAt == 0 {
+			a.UpdatedAt = now
+		}
+	}
+	changed := d.activeSubsSigLocked() != before
+	d.mu.Unlock()
+	if changed {
+		d.emitSubagents()
+	}
+}
+
+func (d *claudeNativeDriver) noteSystemTaskStarted(line []byte, ts string) {
+	var ev struct {
+		TaskID      string `json:"task_id"`
+		ToolUseID   string `json:"tool_use_id"`
+		Description string `json:"description"`
+		TaskType    string `json:"task_type"`
+	}
+	if json.Unmarshal(line, &ev) != nil || (ev.TaskID == "" && ev.ToolUseID == "") {
+		return
+	}
+	now := stampedAt("", ts).t
+	if now <= 0 {
+		now = time.Now().UnixMilli()
+	}
+	d.mu.Lock()
+	var target *Subagent
+	if ev.ToolUseID != "" {
+		target = d.subs[ev.ToolUseID]
+	}
+	if target == nil && ev.TaskID != "" {
+		for _, a := range d.subs {
+			if a.AgentID == ev.TaskID {
+				target = a
+				break
+			}
+		}
+	}
+	if target != nil {
+		if target.finalized {
+			d.mu.Unlock()
+			return
+		}
+		if ev.TaskID != "" && target.AgentID == "" {
+			target.AgentID = ev.TaskID
+		}
+		if ev.TaskID != "" {
+			if ph, ok := d.subs["task:"+ev.TaskID]; ok && ph != target {
+				if ph.finalized {
+					target.done, target.finalized = true, true
+				}
+				delete(d.subs, "task:"+ev.TaskID)
+			}
+		}
+		if ev.Description != "" && target.Description == "" {
+			target.Description = oneLine(ev.Description, 120)
+		}
+		if target.StartedAt <= 0 {
+			target.StartedAt = now
+		}
+		if !target.finalized && target.Kind == "shell" {
+			target.done = false
+			target.Background = true
+		}
+		target.UpdatedAt = now
+	} else {
+		key := cmp.Or(ev.ToolUseID, "task:"+ev.TaskID)
+		lowType := strings.ToLower(strings.TrimSpace(ev.TaskType))
+		sa := &Subagent{
+			ToolUseID:   key,
+			AgentID:     ev.TaskID,
+			Description: oneLine(ev.Description, 120),
+			Background:  true,
 			StartedAt:   now,
 			UpdatedAt:   now,
 		}
-		snap := d.subagentSliceLocked()
-		d.mu.Unlock()
-		if d.cb.OnSubagents != nil {
-			d.cb.OnSubagents(snap)
+		switch {
+		case strings.Contains(lowType, "monitor"):
+			sa.Kind, sa.Type = "shell", "monitor"
+		case strings.Contains(lowType, "bash") || strings.Contains(lowType, "shell"):
+			sa.Kind = "shell"
+		default:
+			sa.Type = cmp.Or(ev.TaskType, "subagent")
 		}
-	case "Bash":
-		var in struct {
-			Command         string `json:"command"`
-			Description     string `json:"description"`
-			RunInBackground bool   `json:"run_in_background"`
-		}
-		if json.Unmarshal(input, &in) == nil && in.RunInBackground {
-			d.mu.Lock()
-			d.subs[callID] = &Subagent{
-				ToolUseID:   callID,
-				Type:        "shell",
-				Description: oneLine(cmp.Or(in.Description, in.Command), 80),
-				Background:  true,
-				StartedAt:   now,
-				UpdatedAt:   now,
-			}
-			snap := d.subagentSliceLocked()
-			d.mu.Unlock()
-			if d.cb.OnSubagents != nil {
-				d.cb.OnSubagents(snap)
-			}
-		}
+		d.subs[key] = sa
 	}
-}
-
-// noteSubagentToolResult 处理工具返回：前台子代理此时已完成直接移除；
-// 后台任务（run_in_background）的首次非报错 tool_result 仅代表「已启动」，保留直到收到 task-notification 或报错。
-func (d *claudeNativeDriver) noteSubagentToolResult(callID, resText string, isErr bool) {
-	if callID == "" {
-		return
-	}
-	d.mu.Lock()
-	sub, ok := d.subs[callID]
-	if !ok {
-		d.mu.Unlock()
-		return
-	}
-	if sub.Background && !isErr {
-		// 提取返回的 agentId / task_id（若有），供后续 task-notification 精确销账
-		if id := extractTagOrField(resText, "agentId", "task_id"); id != "" {
-			sub.AgentID = id
-		}
-		d.mu.Unlock()
-		return
-	}
-	delete(d.subs, callID)
-	snap := d.subagentSliceLocked()
 	d.mu.Unlock()
-	if d.cb.OnSubagents != nil {
-		d.cb.OnSubagents(snap)
-	}
+	d.emitSubagents()
 }
 
-func (d *claudeNativeDriver) noteBackgroundTaskDone(toolID, taskID string) {
-	d.mu.Lock()
-	changed := false
-	for k, sub := range d.subs {
-		if (toolID != "" && k == toolID) || (taskID != "" && sub.AgentID == taskID) {
-			delete(d.subs, k)
-			changed = true
-		}
+func (d *claudeNativeDriver) noteSystemTaskProgress(line []byte) {
+	var ev struct {
+		TaskID       string `json:"task_id"`
+		ToolUseID    string `json:"tool_use_id"`
+		Description  string `json:"description"`
+		LastToolName string `json:"last_tool_name"`
 	}
-	if !changed {
-		d.mu.Unlock()
+	if json.Unmarshal(line, &ev) != nil || (ev.TaskID == "" && ev.ToolUseID == "") {
 		return
 	}
-	snap := d.subagentSliceLocked()
-	d.mu.Unlock()
-	if d.cb.OnSubagents != nil {
-		d.cb.OnSubagents(snap)
-	}
-}
-
-func (d *claudeNativeDriver) clearBackgroundTasksFromNotification(text string) {
-	taskID := extractXMLTag(text, "task-id")
-	d.mu.Lock()
+	now := time.Now().UnixMilli()
 	changed := false
-	for k, sub := range d.subs {
-		if !sub.Background {
+	d.mu.Lock()
+	for _, a := range d.subs {
+		if a.done || a.finalized {
 			continue
 		}
-		if taskID == "" || sub.AgentID == "" || sub.AgentID == taskID || k == taskID {
-			delete(d.subs, k)
-			changed = true
-		}
-	}
-	if !changed {
-		d.mu.Unlock()
-		return
-	}
-	snap := d.subagentSliceLocked()
-	d.mu.Unlock()
-	if d.cb.OnSubagents != nil {
-		d.cb.OnSubagents(snap)
-	}
-}
-
-func extractXMLTag(s, tag string) string {
-	open := "<" + tag + ">"
-	closeTag := "</" + tag + ">"
-	i := strings.Index(s, open)
-	if i < 0 {
-		return ""
-	}
-	rest := s[i+len(open):]
-	j := strings.Index(rest, closeTag)
-	if j < 0 {
-		return ""
-	}
-	return strings.TrimSpace(rest[:j])
-}
-
-func extractTagOrField(s string, keys ...string) string {
-	var m map[string]any
-	if json.Unmarshal([]byte(strings.TrimSpace(s)), &m) == nil {
-		for _, k := range keys {
-			if v, ok := m[k].(string); ok && v != "" {
-				return v
+		if (ev.ToolUseID != "" && a.ToolUseID == ev.ToolUseID) || (ev.TaskID != "" && a.AgentID == ev.TaskID) {
+			a.UpdatedAt = now
+			if a.Kind != "shell" {
+				if step := oneLine(cmp.Or(ev.LastToolName, ev.Description), 120); step != "" && step != a.Step {
+					a.Step = step
+					changed = true
+				}
 			}
 		}
 	}
-	return ""
+	d.mu.Unlock()
+	if changed {
+		d.emitSubagents()
+	}
 }
 
-func (d *claudeNativeDriver) subagentSliceLocked() []Subagent {
-	out := make([]Subagent, 0, len(d.subs))
-	for _, s := range d.subs {
-		out = append(out, *s)
+func (d *claudeNativeDriver) noteSystemTaskNotification(line []byte) {
+	var tn struct {
+		TaskID  string `json:"task_id"`
+		ToolID  string `json:"tool_use_id"`
+		Status  string `json:"status"`
+		Summary string `json:"summary"`
+		Event   string `json:"event"`
+		Message string `json:"message"`
+		Output  string `json:"output"`
 	}
-	slices.SortFunc(out, func(a, b Subagent) int { return cmp.Compare(a.StartedAt, b.StartedAt) })
-	return out
+	if json.Unmarshal(line, &tn) != nil || (tn.TaskID == "" && tn.ToolID == "") {
+		return
+	}
+	status := strings.ToLower(strings.TrimSpace(tn.Status))
+	if status == "running" {
+		return
+	}
+	joined := tn.Summary + "\n" + tn.Event + "\n" + tn.Message + "\n" + tn.Output
+	now := time.Now().UnixMilli()
+	d.mu.Lock()
+	changed := false
+	matched := false
+	for _, a := range d.subs {
+		if (tn.ToolID != "" && a.ToolUseID == tn.ToolID) || (tn.TaskID != "" && (a.AgentID == tn.TaskID || a.ToolUseID == tn.TaskID || a.ToolUseID == "task:"+tn.TaskID)) {
+			matched = true
+			if a.finalized {
+				continue
+			}
+			// 监视中途事件无 status 且不含 Monitor expired 时不算结束
+			if a.Kind == "shell" && a.Type == "monitor" && status == "" && !strings.Contains(joined, "Monitor expired") {
+				a.UpdatedAt = now
+				continue
+			}
+			wasDone := a.done
+			a.done, a.finalized, a.stoppedBy = true, true, ""
+			if !wasDone {
+				changed = true
+			}
+		}
+	}
+	// 若终态通知早于 tool_result/task_started 关联 AgentID（例如仅携带 task_id），留存墓碑记录防止迟到 tool_result 复活任务
+	if !matched && (status != "" || strings.Contains(joined, "Monitor expired")) {
+		if tn.TaskID != "" {
+			d.subs["task:"+tn.TaskID] = &Subagent{ToolUseID: "task:" + tn.TaskID, AgentID: tn.TaskID, done: true, finalized: true}
+		}
+		if tn.ToolID != "" && d.subs[tn.ToolID] == nil {
+			d.subs[tn.ToolID] = &Subagent{ToolUseID: tn.ToolID, AgentID: tn.TaskID, done: true, finalized: true}
+		}
+	}
+	d.mu.Unlock()
+	if changed {
+		d.emitSubagents()
+	}
+}
+
+func (d *claudeNativeDriver) transcriptPath() string {
+	if d.s == nil {
+		return ""
+	}
+	d.mu.Lock()
+	sid, cwd := d.sid, d.cwd
+	d.mu.Unlock()
+	if sid == "" || cwd == "" {
+		return ""
+	}
+	return d.s.transcriptPath(agentState{Agent: agentClaude, SessionID: sid, Cwd: cwd})
+}
+
+// refreshSubagents 以当前存活进程的原生流事件表（d.subs）作为生命周期单一真值源，
+// 仅只读参考磁盘子代理文件补齐 AgentID / Step，不从磁盘重放历史后台命令，且不对当前存活进程套用 15 分钟静默淘汰。
+func (d *claudeNativeDriver) refreshSubagents() []Subagent {
+	sessionFile := d.transcriptPath()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return runningAgentsWithOpts(sessionFile, d.subs, false)
+}
+
+func (d *claudeNativeDriver) emitSubagents() {
+	if d.cb.OnSubagents != nil {
+		d.cb.OnSubagents(d.refreshSubagents())
+	}
 }
 
 func (d *claudeNativeDriver) handleReverseControl(reqID string, rawReq json.RawMessage) {

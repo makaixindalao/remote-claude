@@ -498,33 +498,79 @@ func (rm *room) syncLocked(path string) (added []Entry, reset bool, turns []int6
 	return added, reset, turns
 }
 
+// refreshNativeTasksLocked 统一刷新原生协议（stream / app-server / ACP）对话的活跃子代理与后台命令列表。
+// 调用方须持有 rm.mu。
+func (h *chatHub) refreshNativeTasksLocked(rm *room, a agentState) bool {
+	if h.s.native.has(rm.name) {
+		if ch, ok := h.s.native.get(rm.name); ok && ch.drv != nil {
+			rm.agyRun = ch.drv.refreshSubagents()
+			rm.agyRunAt = time.Now()
+			rm.running = rm.agyRun
+			return true
+		}
+		return false
+	}
+	if h.s.acp.has(rm.name) {
+		switch normAgent(a.Agent) {
+		case agentAgy:
+			if a.SessionID == "" {
+				rm.agyRun = []Subagent{}
+			} else {
+				rm.syncAgyTasksLocked(h.s.transcriptPath(a))
+				rm.agyRun = h.s.agyTasks(&rm.agy, a.SessionID, a.Pid)
+			}
+		case agentOpencode:
+			if a.SessionID == "" {
+				rm.agyRun = []Subagent{}
+			} else {
+				rm.agyRun = h.s.opencodeTasks(&rm.opencode, a.SessionID)
+			}
+		case agentDsh:
+			if a.SessionID == "" {
+				rm.agyRun = []Subagent{}
+			} else {
+				rm.agyRun = h.s.dshTasksFor(a.SessionID, a.Pid)
+			}
+		default:
+			return false
+		}
+		rm.agyRunAt = time.Now()
+		rm.running = rm.agyRun
+		return true
+	}
+	return false
+}
+
 // syncRoomLocked：跟一遍这个对话的会话文件。各 CLI 的会话文件格式不一样，读出来的 Entry 是同一种
 func (h *chatHub) syncRoomLocked(rm *room, a agentState) (added []Entry, reset bool, turns []int64) {
+	// 活跃原生协议（stream / app-server / ACP）对话的消息由协议实时写入 rm.entries，此处统一收口到任务状态刷新
+	if h.s.native.has(rm.name) || h.s.acp.has(rm.name) {
+		if rm.agyRun == nil || time.Since(rm.agyRunAt) > 2*time.Second {
+			h.refreshNativeTasksLocked(rm, a)
+		}
+		return nil, false, nil
+	}
 	if normAgent(a.Agent) == agentCodex {
-		if !h.s.native.has(rm.name) {
-			added, reset, turns = rm.syncCodexLocked(h.s.transcriptPath(a))
-			switch {
-			case rm.path == "":
-				rm.agyRun = []Subagent{}
-			case reset || len(added) > 0 || rm.agyRun == nil || time.Since(rm.agyRunAt) > 2*time.Second:
-				rm.agyRun, rm.agyRunAt = h.s.codexTasks(&rm.codex, a.SessionID), time.Now()
-			}
+		added, reset, turns = rm.syncCodexLocked(h.s.transcriptPath(a))
+		switch {
+		case rm.path == "":
+			rm.agyRun = []Subagent{}
+		case reset || len(added) > 0 || rm.agyRun == nil || time.Since(rm.agyRunAt) > 2*time.Second:
+			rm.agyRun, rm.agyRunAt = h.s.codexTasks(&rm.codex, a.SessionID), time.Now()
 		}
 		return added, reset, turns
 	}
 	if normAgent(a.Agent) == agentAgy {
-		if !h.s.acp.has(rm.name) {
-			// 运行状态以扫出来的综合结果（Orca / TUI / 未完成步骤）或会话目录为准，避免 summaries 滞后时误推一轮完成
-			running := a.Status == "running"
-			if !running {
-				if o, ok := h.s.orca.chat(rm.name); !ok || o.Lead != "done" {
-					sum, _ := h.s.agyLookup(a.SessionID)
-					running = agyRunning(sum.status)
-				}
+		// 运行状态以扫出来的综合结果（Orca / TUI / 未完成步骤）或会话目录为准，避免 summaries 滞后时误推一轮完成
+		running := a.Status == "running"
+		if !running {
+			if o, ok := h.s.orca.chat(rm.name); !ok || o.Lead != "done" {
+				sum, _ := h.s.agyLookup(a.SessionID)
+				running = agyRunning(sum.status)
 			}
-			added, reset, turns = rm.syncAgyLocked(h.s.transcriptPath(a), running)
-			rm.agyQueue = h.s.agyQueued(a.SessionID, &rm.agy)
 		}
+		added, reset, turns = rm.syncAgyLocked(h.s.transcriptPath(a), running)
+		rm.agyQueue = h.s.agyQueued(a.SessionID, &rm.agy)
 		// 子代理、后台命令：会话库变了马上重算，没变也隔两秒看一眼（子代理写的是它自己的库）
 		switch {
 		case a.SessionID == "":
@@ -545,10 +591,8 @@ func (h *chatHub) syncRoomLocked(rm *room, a agentState) (added []Entry, reset b
 		return added, reset, turns
 	}
 	if normAgent(a.Agent) == agentOpencode {
-		if !h.s.acp.has(rm.name) {
-			running := a.Status == "running"
-			added, reset, turns = rm.syncOpencodeLocked(h.s, a.SessionID, running)
-		}
+		running := a.Status == "running"
+		added, reset, turns = rm.syncOpencodeLocked(h.s, a.SessionID, running)
 		switch {
 		case a.SessionID == "":
 			rm.agyRun = []Subagent{}
@@ -558,18 +602,14 @@ func (h *chatHub) syncRoomLocked(rm *room, a agentState) (added []Entry, reset b
 		return added, reset, turns
 	}
 	if normAgent(a.Agent) == agentDsh {
-		liveACP := h.s.acp.has(rm.name)
-		added, reset, turns = rm.syncDshLocked(h.s, h.s.transcriptPath(a), liveACP)
+		added, reset, turns = rm.syncDshLocked(h.s, h.s.transcriptPath(a), false)
 		switch {
 		case a.SessionID == "":
 			rm.agyRun = []Subagent{}
 		case reset || len(added) > 0 || rm.agyRun == nil || time.Since(rm.agyRunAt) > 2*time.Second:
-			rm.agyRun, rm.agyRunAt = h.s.dshTasks(a.SessionID), time.Now()
+			rm.agyRun, rm.agyRunAt = h.s.dshTasksFor(a.SessionID, a.Pid), time.Now()
 		}
 		return added, reset, turns
-	}
-	if h.s.native.has(rm.name) {
-		return nil, false, nil
 	}
 	rm.agyRun = nil
 	return rm.syncLocked(h.s.transcriptPath(a))
@@ -1158,7 +1198,9 @@ func (h *chatHub) subscribe(name string) (*room, *subscriber, []byte, bool) {
 	}
 	rm.mu.Lock()
 	defer rm.mu.Unlock()
-	h.syncRoomLocked(rm, a)
+	if !h.refreshNativeTasksLocked(rm, a) {
+		h.syncRoomLocked(rm, a)
+	}
 	rm.running = rm.runningTasksLocked()
 	sub := &subscriber{ch: make(chan []byte, 1024)}
 	rm.subs[sub] = struct{}{}
@@ -1524,6 +1566,11 @@ func (h *chatHub) hasBackground(name string) bool {
 		rm := h.room(name)
 		rm.mu.Lock()
 		defer rm.mu.Unlock()
+		h.refreshNativeTasksLocked(rm, a)
+		if j := mustString(rm.running); j != rm.lastAgents {
+			rm.lastAgents = j
+			rm.broadcastLocked(map[string]any{"type": "agents", "agents": rm.running})
+		}
 		for _, ag := range rm.running {
 			if ag.Background {
 				return true

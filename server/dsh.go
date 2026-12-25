@@ -982,16 +982,150 @@ func dshTool(name string, raw json.RawMessage) (string, json.RawMessage) {
 
 // ---- 子代理追踪与详情接口 ----
 
+type dshStepCacheEntry struct {
+	mtimeNano   int64
+	size        int64
+	step        string
+	turnOpen    bool
+	turnStartAt int64
+	at          time.Time
+}
+
+var dshStepCache = struct {
+	mu sync.Mutex
+	m  map[string]dshStepCacheEntry
+}{m: map[string]dshStepCacheEntry{}}
+
+// dshSubagentStepCached 按 (path, mtimeNano, size) 缓存子代理日志的当前轮次步骤、开闭状态与最近 turn/start 时间，
+// 避免在持 rm.mu 期间反复全量解压 zstd 日志，并按 turn/start 重置步骤避免跨轮残留。
+func dshSubagentStepCached(path string) (step string, turnOpen bool, turnStartAt int64, mtimeMS int64, ok bool) {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return "", false, 0, 0, false
+	}
+	mtimeNano, size := fi.ModTime().UnixNano(), fi.Size()
+	mtimeMS = fi.ModTime().UnixMilli()
+
+	dshStepCache.mu.Lock()
+	if e, hit := dshStepCache.m[path]; hit && e.mtimeNano == mtimeNano && e.size == size {
+		dshStepCache.mu.Unlock()
+		return e.step, e.turnOpen, e.turnStartAt, mtimeMS, true
+	}
+	dshStepCache.mu.Unlock()
+
+	raw, err := readDshLogBytes(path)
+	if err != nil {
+		return "", false, 0, mtimeMS, false
+	}
+	var curStep string
+	var open bool
+	var startAt int64
+	for _, line := range bytes.Split(raw, []byte("\n")) {
+		line = bytes.TrimSpace(line)
+		if len(line) == 0 {
+			continue
+		}
+		var ev dshRawLine
+		if json.Unmarshal(line, &ev) != nil {
+			continue
+		}
+		switch ev.Type {
+		case "turn/start":
+			open = true
+			curStep = "" // 新轮次清空上轮步骤，不把上一轮工具误显示为本轮进度
+			if ev.Time > 0 {
+				startAt = ev.Time
+			}
+		case "turn/end":
+			open = false
+		case "tool/call":
+			var d struct {
+				Name      string          `json:"name"`
+				Arguments json.RawMessage `json:"arguments"`
+			}
+			if json.Unmarshal(ev.Data, &d) == nil && d.Name != "" {
+				name, input := dshTool(d.Name, dshParseRawArgs(d.Arguments))
+				if hint := inputHint(input); hint != "" {
+					curStep = name + " · " + hint
+				} else {
+					curStep = name
+				}
+			}
+		case "assistant/message":
+			var d struct {
+				Message struct {
+					Content []dshContentBlock `json:"content"`
+				} `json:"message"`
+			}
+			if json.Unmarshal(ev.Data, &d) == nil {
+				for i := len(d.Message.Content) - 1; i >= 0; i-- {
+					blk := d.Message.Content[i]
+					if blk.Type == "text" && strings.TrimSpace(blk.Text) != "" {
+						curStep = oneLine(blk.Text, 120)
+						break
+					}
+				}
+			}
+		}
+	}
+
+	dshStepCache.mu.Lock()
+	if len(dshStepCache.m) > 256 {
+		now := time.Now()
+		for k, v := range dshStepCache.m {
+			if now.Sub(v.at) > 5*time.Minute {
+				delete(dshStepCache.m, k)
+			}
+		}
+	}
+	dshStepCache.m[path] = dshStepCacheEntry{mtimeNano: mtimeNano, size: size, step: curStep, turnOpen: open, turnStartAt: startAt, at: time.Now()}
+	dshStepCache.mu.Unlock()
+	return curStep, open, startAt, mtimeMS, true
+}
+
 func (s *Server) dshTasks(parentID string) []Subagent {
+	return s.dshTasksFor(parentID, 0)
+}
+
+// dshTasksFor 返回仍在运行的 DSH 子代理列表。
+// 当已知所属存活进程 pid 时，过滤早于进程启动秒（procStartMs 向下取整到整秒，<= 真实启动时间）的上一进程僵尸，
+// 对启动秒 2s 歧义窗内再无写入的记录保留有限期 agentStale 复核，而对本进程后续活跃的长静默子代理不做 15 分钟淘汰。
+func (s *Server) dshTasksFor(parentID string, pid int) []Subagent {
 	if parentID == "" || s == nil {
 		return []Subagent{}
 	}
+	var since int64
+	if pid > 0 {
+		since = procStartMs(pid)
+	}
 	kids := s.dshSubagentsOf(parentID)
 	out := make([]Subagent, 0, len(kids))
+	now := time.Now()
 	for _, k := range kids {
-		if !k.turnOpen {
+		st, open, turnStartAt, mtimeMS, ok := dshSubagentStepCached(k.path)
+		if ok {
+			if !open {
+				continue
+			}
+			if mtimeMS > 0 {
+				k.mtime = mtimeMS
+			}
+		} else if !k.turnOpen {
 			continue
 		}
+		last := cmp.Or(k.mtime, k.createdAt)
+		if since > 0 {
+			if (turnStartAt > 0 && turnStartAt < since) || (last > 0 && last < since) {
+				continue
+			}
+			// 进程启动同秒/2s 歧义窗内且此后无任何新写入：按有限期 agentStale 复核，避免秒级重启永久留存上代僵尸
+			if last > 0 && last < since+2000 && now.Sub(time.UnixMilli(last)) > agentStale {
+				continue
+			}
+		} else if last > 0 && now.Sub(time.UnixMilli(last)) > agentStale {
+			continue
+		}
+		step := cmp.Or(st, "运行中")
 		out = append(out, Subagent{
 			ToolUseID:   "dsh:" + k.id,
 			AgentID:     k.id,
@@ -999,9 +1133,11 @@ func (s *Server) dshTasks(parentID string) []Subagent {
 			Description: cmp.Or(k.title, "子代理"),
 			Background:  true,
 			StartedAt:   k.createdAt,
-			Step:        "运行中",
+			Step:        step,
+			UpdatedAt:   k.mtime,
 		})
 	}
+	slices.SortFunc(out, func(a, b Subagent) int { return cmp.Compare(a.StartedAt, b.StartedAt) })
 	return out
 }
 

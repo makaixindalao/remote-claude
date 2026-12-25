@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -115,6 +116,43 @@ for raw in sys.stdin:
         ok_err = resp.get("response", {}).get("subtype") == "error"
         send({"type": "assistant", "session_id": sid, "message": {"model": cur_model, "content": [{"type": "text", "text": "unk_err=" + str(ok_err)}]}})
         send({"type": "result", "subtype": "success", "session_id": sid, "is_error": False, "duration_ms": 12})
+        continue
+
+    if "SPAWN_BG_THEN_END" in txt:
+        send({"type": "assistant", "session_id": sid, "message": {"model": cur_model, "content": [{"type": "tool_use", "id": "tu_e2e_bg", "name": "Bash", "input": {"command": "sleep 10", "description": "后台命令", "run_in_background": True}}]}})
+        send({"type": "user", "session_id": sid, "tool_use_result": {"backgroundTaskId": "bg_e2e_1"}, "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu_e2e_bg", "content": "Command running in background"}]}})
+        send({"type": "assistant", "session_id": sid, "message": {"model": cur_model, "content": [{"type": "text", "text": "已在后台启动"}]}})
+        send({"type": "result", "subtype": "success", "session_id": sid, "is_error": False, "duration_ms": 20})
+        time.sleep(0.25)
+        send({"type": "user", "session_id": sid, "message": {"role": "user", "content": "<task-notification>\n<task-id>bg_e2e_1</task-id>\n<status>completed</status>\n</task-notification>"}})
+        send({"type": "stream_event", "session_id": sid, "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "后台已跑完"}}})
+        send({"type": "assistant", "session_id": sid, "message": {"model": cur_model, "content": [{"type": "text", "text": "后台已跑完"}]}})
+        send({"type": "result", "subtype": "success", "session_id": sid, "is_error": False, "duration_ms": 15})
+        continue
+
+    if "SPAWN_BG_SLOW_FOLLOWUP" in txt:
+        send({"type": "assistant", "session_id": sid, "message": {"model": cur_model, "content": [{"type": "tool_use", "id": "tu_e2e_bg2", "name": "Bash", "input": {"command": "sleep 10", "description": "慢后台", "run_in_background": True}}]}})
+        send({"type": "user", "session_id": sid, "tool_use_result": {"backgroundTaskId": "bg_e2e_2"}, "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu_e2e_bg2", "content": "Command running in background"}]}})
+        send({"type": "result", "subtype": "success", "session_id": sid, "is_error": False, "duration_ms": 15})
+        time.sleep(0.1)
+        send({"type": "user", "session_id": sid, "message": {"role": "user", "content": "<task-notification>\n<task-id>bg_e2e_2</task-id>\n<status>completed</status>\n</task-notification>"}})
+        send({"type": "stream_event", "session_id": sid, "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "bg-working"}}})
+        time.sleep(0.3)
+        send({"type": "assistant", "session_id": sid, "message": {"model": cur_model, "content": [{"type": "text", "text": "bg-done"}]}})
+        send({"type": "result", "subtype": "success", "session_id": sid, "is_error": False, "duration_ms": 20})
+        continue
+
+    if "SPAWN_BG_INTERRUPT" in txt:
+        send({"type": "assistant", "session_id": sid, "message": {"model": cur_model, "content": [{"type": "tool_use", "id": "tu_e2e_bg3", "name": "Bash", "input": {"command": "sleep 10", "description": "可中断后台", "run_in_background": True}}]}})
+        send({"type": "user", "session_id": sid, "tool_use_result": {"backgroundTaskId": "bg_e2e_3"}, "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu_e2e_bg3", "content": "Command running in background"}]}})
+        send({"type": "result", "subtype": "success", "session_id": sid, "is_error": False, "duration_ms": 15})
+        time.sleep(0.08)
+        send({"type": "user", "session_id": sid, "message": {"role": "user", "content": "<task-notification>\n<task-id>bg_e2e_3</task-id>\n<status>completed</status>\n</task-notification>"}})
+        send({"type": "stream_event", "session_id": sid, "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "bg-interruptible"}}})
+        ctrl = read_line()
+        if ctrl.get("type") == "control_request" and (ctrl.get("request") or {}).get("subtype") == "interrupt":
+            send({"type": "control_response", "response": {"subtype": "success", "request_id": ctrl.get("request_id", ""), "response": {}}})
+        send({"type": "result", "subtype": "error_during_execution", "session_id": sid, "is_error": True, "duration_ms": 18})
         continue
 
     if "SLOW_INTERRUPT" in txt:
@@ -990,5 +1028,613 @@ func TestRecoverSkipsOrcaChatsWhileOrcaUnreachable(t *testing.T) {
 	}
 	if a, _ := s.status.get("cc-demo-native"); a.Asleep == 0 || !s.isNativeStreamChat("cc-demo-native") {
 		t.Fatalf("原生流对话要转休眠: %+v", a)
+	}
+}
+
+// TestClaudeNativeBackgroundAndSubagents 验证 Claude 原生 stream-json 的后台命令（含超时转后台、Monitor、子代理内后台命令）、
+// 子代理实时步骤更新、TaskStop 失败恢复、多段 <task-notification> 精确销账、background 状态保护休眠，以及后台任务完成后的自启轮次闭环。
+func TestClaudeNativeBackgroundAndSubagents(t *testing.T) {
+	dir := t.TempDir()
+	proj := filepath.Join(dir, "demo")
+	if err := os.MkdirAll(proj, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	s := newTestNativeServer(t, dir, "/nonexistent-claude", "/nonexistent-codex")
+	defer s.native.shutdownAll()
+
+	var notices []Notice
+	s.status.onNotice = func(n Notice) { notices = append(notices, n) }
+
+	sid := uuid4()
+	name := "cc-demo-bg"
+	now := time.Now().UnixMilli()
+	ch := &nativeChat{
+		s:                   s,
+		agent:               agentClaude,
+		via:                 viaStream,
+		name:                name,
+		sessionID:           sid,
+		cwd:                 proj,
+		createdAt:           now,
+		lastActive:          now,
+		mode:                "default",
+		seenTools:           map[string]bool{},
+		seenResults:         map[string]bool{},
+		activePerms:         map[string]func(){},
+		dismissPerms:        map[string]func(){},
+		serverPermKeys:      map[string]string{},
+		cancelledServerKeys: map[string]bool{},
+	}
+	drv := &claudeNativeDriver{
+		s:           s,
+		exitedCh:    make(chan struct{}),
+		cb:          ch.callbacks(),
+		sid:         sid,
+		cwd:         proj,
+		model:       "claude-opus-5-5",
+		ctrlPending: map[string]chan claudeCtrlResp{},
+		subs:        map[string]*Subagent{},
+	}
+	ch.drv = drv
+	s.native.mu.Lock()
+	s.native.chats[name] = ch
+	s.native.mu.Unlock()
+	s.status.update(name, true, func(a *agentState) {
+		*a = agentState{Agent: agentClaude, SessionID: sid, Cwd: proj, Status: "running", Since: now}
+	})
+
+	feed := func(lines ...string) {
+		for _, l := range lines {
+			drv.handleLine([]byte(l))
+		}
+	}
+
+	// 1. 后台 Bash、前台 Bash 超时转后台、Monitor、字符串 run_in_background 的 Agent
+	t0 := time.Now().UTC()
+	tsAt := func(sec int) string { return t0.Add(time.Duration(sec) * time.Second).Format(time.RFC3339) }
+	feed(
+		`{"type":"assistant","timestamp":"`+tsAt(0)+`","message":{"role":"assistant","content":[{"type":"tool_use","id":"tu_bash_bg","name":"Bash","input":{"command":"sleep 120 && echo ok","description":"长任务","run_in_background":true}}]}}`,
+		`{"type":"user","timestamp":"`+tsAt(1)+`","tool_use_result":{"backgroundTaskId":"bg_1"},"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu_bash_bg","content":"Command running in background"}]}}`,
+		`{"type":"assistant","timestamp":"`+tsAt(2)+`","message":{"role":"assistant","content":[{"type":"tool_use","id":"tu_bash_fg","name":"Bash","input":{"command":"make build","description":"编译"}}]}}`,
+		`{"type":"user","timestamp":"`+tsAt(3)+`","tool_use_result":{"backgroundTaskId":"bg_2","timedOutAfterMs":120000},"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu_bash_fg","content":"moved to bg"}]}}`,
+		`{"type":"assistant","timestamp":"`+tsAt(4)+`","message":{"role":"assistant","content":[{"type":"tool_use","id":"tu_mon","name":"Monitor","input":{"command":"tail -f ci.log","description":"盯 CI"}}]}}`,
+		`{"type":"user","timestamp":"`+tsAt(5)+`","tool_use_result":{"taskId":"mon_1"},"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu_mon","content":"Monitor started"}]}}`,
+		`{"type":"assistant","timestamp":"`+tsAt(6)+`","message":{"role":"assistant","content":[{"type":"tool_use","id":"tu_agent","name":"Agent","input":{"description":"跑审查","subagent_type":"Explore","run_in_background":"true"}}]}}`,
+		`{"type":"user","timestamp":"`+tsAt(7)+`","tool_use_result":{"isAsync":true,"agentId":"ag_1"},"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu_agent","content":"Async agent launched"}]}}`,
+	)
+
+	// 2. 子代理侧链事件：实时更新父子代理 Step，并捕获子代理内部启动的后台命令
+	feed(
+		`{"type":"assistant","parent_tool_use_id":"tu_agent","isSidechain":true,"timestamp":"`+tsAt(8)+`","message":{"role":"assistant","content":[{"type":"tool_use","id":"tu_sub_bash","name":"Bash","input":{"command":"go test ./...","description":"子代理测试","run_in_background":true}}]}}`,
+		`{"type":"user","parent_tool_use_id":"tu_agent","isSidechain":true,"timestamp":"`+tsAt(9)+`","tool_use_result":{"backgroundTaskId":"bg_sub_1"},"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu_sub_bash","content":"started"}]}}`,
+	)
+
+	got := drv.refreshSubagents()
+	byTool := map[string]Subagent{}
+	for _, a := range got {
+		byTool[a.ToolUseID] = a
+	}
+	if a := byTool["tu_bash_bg"]; a.Kind != "shell" || a.AgentID != "bg_1" || a.Step != "sleep 120 && echo ok" || !a.Background {
+		t.Fatalf("后台 Bash 应为 Kind=shell 且带命令和 AgentID: %+v", a)
+	}
+	if a := byTool["tu_bash_fg"]; a.Kind != "shell" || a.AgentID != "bg_2" || a.Step != "make build" || !a.Background {
+		t.Fatalf("前台转后台 Bash 应被识别为后台 shell: %+v", a)
+	}
+	if a := byTool["tu_mon"]; a.Kind != "shell" || a.Type != "monitor" || a.AgentID != "mon_1" || !a.Background {
+		t.Fatalf("Monitor 应被识别为 monitor shell: %+v", a)
+	}
+	if a := byTool["tu_agent"]; a.Kind != "" || a.AgentID != "ag_1" || a.Type != "Explore" || !a.Background || !strings.Contains(a.Step, "Bash") {
+		t.Fatalf("后台 Agent 应保留在跑且实时更新 Step: %+v", a)
+	}
+	if a := byTool["tu_sub_bash"]; a.Kind != "shell" || a.AgentID != "bg_sub_1" || a.Description != "子代理测试" {
+		t.Fatalf("子代理内部启动的后台命令应被实时捕获: %+v", a)
+	}
+
+	// 3. TaskStop 失败恢复 + 多段 <task-notification>（Monitor 中途事件不误杀，bg_1 精确销账）
+	feed(
+		`{"type":"assistant","timestamp":"2026-12-25T08:00:10Z","message":{"role":"assistant","content":[{"type":"tool_use","id":"tu_stop","name":"TaskStop","input":{"task_id":"mon_1"}}]}}`,
+		`{"type":"user","timestamp":"2026-12-25T08:00:11Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu_stop","is_error":true,"content":"User declined"}]}}`,
+		`{"type":"user","timestamp":"2026-12-25T08:00:12Z","message":{"role":"user","content":"<task-notification>\n<task-id>bg_1</task-id>\n<status>completed</status>\n</task-notification>\n<task-notification>\n<task-id>mon_1</task-id>\n<event>line 1</event>\n</task-notification>"}}`,
+	)
+	got = drv.refreshSubagents()
+	byTool = map[string]Subagent{}
+	for _, a := range got {
+		byTool[a.ToolUseID] = a
+	}
+	if _, exists := byTool["tu_bash_bg"]; exists {
+		t.Fatalf("bg_1 收到 user <task-notification> completed 后应已销账: %+v", got)
+	}
+	if _, exists := byTool["tu_mon"]; !exists {
+		t.Fatalf("TaskStop 失败且 Monitor 仅报中间事件时不应被误杀: %+v", got)
+	}
+	if _, exists := byTool["tu_bash_fg"]; !exists || byTool["tu_agent"].AgentID != "ag_1" {
+		t.Fatalf("其它仍在跑的后台任务不应被一锅端清掉: %+v", got)
+	}
+
+	// 4. 当前轮次收尾但后台还有活：应为 background，不得发「做完了」通知，且 sleepChat 不得休眠
+	notices = nil
+	feed(`{"type":"result","subtype":"success","is_error":false,"duration_ms":100}`)
+	if st, _ := s.status.get(name); st.Status != "background" {
+		t.Fatalf("后台还有任务时状态应切回 background，got %+v", st)
+	}
+	if len(notices) != 0 {
+		t.Fatalf("后台还有活时不应发 done 通知: %+v", notices)
+	}
+	if !s.chats.hasBackground(name) {
+		t.Fatal("expected hasBackground=true")
+	}
+	st, _ := s.status.get(name)
+	if err := s.sleepChat(TmuxSession{Name: name, Used: now}, st); err != nil {
+		t.Fatalf("sleepChat: %v", err)
+	}
+	if s.asleep(name) || !s.native.has(name) {
+		t.Fatal("有后台任务时绝不能休眠杀死原生 Claude 会话")
+	}
+
+	// 5. 其余后台任务全部结束后，Claude 自启后续轮次：先切回 running，收到 result 后变 done 并发「做完了」通知
+	feed(
+		`{"type":"system","subtype":"task_notification","task_id":"bg_2","tool_use_id":"tu_bash_fg","status":"completed"}`,
+		`{"type":"system","subtype":"task_notification","task_id":"bg_sub_1","status":"completed"}`,
+		`{"type":"user","timestamp":"2026-12-25T08:00:20Z","message":{"role":"user","content":"<task-notification>\n<task-id>mon_1</task-id>\n<event>[Monitor expired after 30m]</event>\n</task-notification>\n<task-notification>\n<task-id>ag_1</task-id>\n<status>completed</status>\n</task-notification>"}}`,
+	)
+	if s.chats.hasBackground(name) {
+		t.Fatalf("全部后台任务完成后 hasBackground 应为 false，remaining=%+v", drv.refreshSubagents())
+	}
+	notices = nil
+	feed(
+		`{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"后台任务全部完成了。"}}}`,
+	)
+	if st, _ := s.status.get(name); st.Status != "running" || !s.native.isRunning(name) {
+		t.Fatalf("后台自启轮次输出期间应切回 running，got %+v isRunning=%v", st, s.native.isRunning(name))
+	}
+	feed(
+		`{"type":"assistant","timestamp":"2026-12-25T08:00:21Z","message":{"model":"claude-opus-5-5","content":[{"type":"text","text":"后台任务全部完成了。"}]}}`,
+		`{"type":"result","subtype":"success","is_error":false,"duration_ms":320}`,
+	)
+	if st, _ := s.status.get(name); st.Status != "done" || s.native.isRunning(name) {
+		t.Fatalf("后台自启轮次收到 result 后应切回 done，got %+v isRunning=%v", st, s.native.isRunning(name))
+	}
+	if len(notices) != 1 || notices[0].Kind != "done" {
+		t.Fatalf("后台全部处理完应发 1 条 done 通知，got %+v", notices)
+	}
+
+	// 6. 端到端真实子进程流：用户轮次起后台 Bash 后收尾 → 先进入 background（不发 done 通知），
+	//    随后后台完成触发自启轮次 → 最终变 done 并发 1 条 done 通知；
+	//    同时验证：后台自启轮次中发新消息排队无缝接续，以及中断后台自启轮次收口为 cancelled（idle 而非 error）。
+	fakeClaude, _ := writeFakeClaudeStreamBin(t, dir, s.cfg.ClaudeDir, proj)
+	s2 := newTestNativeServer(t, dir, fakeClaude, "/nonexistent-codex")
+	defer s2.native.shutdownAll()
+	var e2eNotices []Notice
+	var noticeMu = &sync.Mutex{}
+	s2.status.onNotice = func(n Notice) {
+		noticeMu.Lock()
+		e2eNotices = append(e2eNotices, n)
+		noticeMu.Unlock()
+	}
+	info, err := s2.startChat(ChatStart{Agent: agentClaude, Project: "demo", PermissionMode: "default"})
+	if err != nil {
+		t.Fatalf("startChat e2e: %v", err)
+	}
+	// 6a. 普通无后台轮次必须以 done 收尾（校验 runOneTurn ctxCancelled 采集顺序）
+	if err := s2.chats.send(info.ID, "normal hello", nil, false); err != nil {
+		t.Fatalf("send normal hello: %v", err)
+	}
+	waitChatStatus(t, s2, info.ID, "done")
+	noticeMu.Lock()
+	e2eNotices = nil
+	noticeMu.Unlock()
+
+	// 6b. 后台任务起→background→自启轮次→done
+	if err := s2.chats.send(info.ID, "SPAWN_BG_THEN_END", nil, false); err != nil {
+		t.Fatalf("send SPAWN_BG_THEN_END: %v", err)
+	}
+	waitChatStatus(t, s2, info.ID, "background")
+	noticeMu.Lock()
+	midNotices := len(e2eNotices)
+	noticeMu.Unlock()
+	if midNotices != 0 {
+		t.Fatalf("后台任务未完成时不应提前发 done 通知: %+v", e2eNotices)
+	}
+	waitChatStatus(t, s2, info.ID, "done")
+	noticeMu.Lock()
+	finalNotices := append([]Notice(nil), e2eNotices...)
+	noticeMu.Unlock()
+	if len(finalNotices) != 1 || finalNotices[0].Kind != "done" {
+		t.Fatalf("后台自启轮次完成后应发 1 条 done 通知，got %+v", finalNotices)
+	}
+
+	// 6c. 后台自启轮次运行期间发新消息：必须进入队列且在 onBgTurnDone 后无缝接续执行
+	rm2 := s2.chats.room(info.ID)
+	rm2.mu.Lock()
+	entriesBefore6c := len(rm2.entries)
+	rm2.mu.Unlock()
+	if err := s2.chats.send(info.ID, "SPAWN_BG_SLOW_FOLLOWUP", nil, false); err != nil {
+		t.Fatalf("send SPAWN_BG_SLOW_FOLLOWUP: %v", err)
+	}
+	waitChatStatus(t, s2, info.ID, "background")
+	waitChatStatus(t, s2, info.ID, "running")
+	if err := s2.chats.send(info.ID, "queued during bg", nil, false); err != nil {
+		t.Fatalf("send queued during bg: %v", err)
+	}
+	if q := s2.chats.nativeStreamQueuedMsgs(info.ID); len(q) != 1 {
+		t.Fatalf("expected 1 queued msg during Claude bgTurn, got %+v", q)
+	}
+	waitChatStatus(t, s2, info.ID, "done")
+	rm2.mu.Lock()
+	sawBgDone, sawQueuedUser, sawQueuedReply := false, false, false
+	for _, e := range rm2.entries[entriesBefore6c:] {
+		for _, b := range e.Blocks {
+			if e.Role == "assistant" && b.T == "text" && b.Text == "bg-done" {
+				sawBgDone = true
+			}
+			if e.Role == "user" && b.T == "text" && b.Text == "queued during bg" {
+				sawQueuedUser = true
+			}
+			if sawQueuedUser && e.Role == "assistant" && b.T == "text" && strings.HasPrefix(b.Text, "Hello ") {
+				sawQueuedReply = true
+			}
+		}
+	}
+	rm2.mu.Unlock()
+	if !sawBgDone || !sawQueuedUser || !sawQueuedReply {
+		t.Fatalf("queued message during bgTurn must run cleanly after bgTurn finishes: sawBgDone=%v sawQueuedUser=%v sawQueuedReply=%v", sawBgDone, sawQueuedUser, sawQueuedReply)
+	}
+
+	// 6d. 中断活跃的后台自启轮次：error_during_execution 必须归一为 cancelled（idle），不得报 error 或发错误通知
+	noticeMu.Lock()
+	e2eNotices = nil
+	noticeMu.Unlock()
+	if err := s2.chats.send(info.ID, "SPAWN_BG_INTERRUPT", nil, false); err != nil {
+		t.Fatalf("send SPAWN_BG_INTERRUPT: %v", err)
+	}
+	waitChatStatus(t, s2, info.ID, "background")
+	waitChatStatus(t, s2, info.ID, "running")
+	if _, err := s2.chats.interrupt(info.ID); err != nil {
+		t.Fatalf("interrupt bgTurn: %v", err)
+	}
+	waitChatStatus(t, s2, info.ID, "idle")
+	noticeMu.Lock()
+	intNotices := append([]Notice(nil), e2eNotices...)
+	noticeMu.Unlock()
+	for _, n := range intNotices {
+		if n.Kind == "error" {
+			t.Fatalf("中断后台自启轮次不应发 error 通知: %+v", intNotices)
+		}
+	}
+
+	// 7. 边界回归验证：
+	//   - 普通前台 Bash 输出含 {"task_id":"build123"} 绝不能误翻为后台命令
+	//   - 磁盘历史 subagents/agent-*.jsonl 中的旧后台 Bash 绝不能被恢复复活
+	//   - 子代理侧链的 system/thinking_tokens 绝不能把主会话拖进 bgTurn(running)
+	//   - 已 finalized 任务收到失败 TaskStop 或迟到 tool_result 绝不复活
+	//   - 存活进程超过 15 分钟无新输出的子代理绝不被 agentStale 误淘汰
+	//   - 状态滞后为 done 时，只要仍有后台任务，sleepChat 仍拒绝休眠
+	histDir := filepath.Join(filepath.Dir(drv.transcriptPath()), sid, "subagents")
+	if err := os.MkdirAll(histDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	histSide := `{"type":"assistant","isSidechain":true,"timestamp":"` + tsAt(-300) + `","message":{"role":"assistant","content":[{"type":"tool_use","id":"tu_old_hist","name":"Bash","input":{"command":"sleep 999","run_in_background":true}}]}}` + "\n" +
+		`{"type":"user","isSidechain":true,"timestamp":"` + tsAt(-299) + `","toolUseResult":{"backgroundTaskId":"bg_old_hist"},"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu_old_hist","content":"started"}]}}` + "\n"
+	if err := os.WriteFile(filepath.Join(histDir, "agent-old1.jsonl"), []byte(histSide), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	feed(
+		// 普通前台 Bash 输出含 task_id JSON、带前缀或无前缀的 grep 历史启动文案，无 tool_use_result 对象，均绝不误翻为后台命令
+		`{"type":"assistant","timestamp":"`+tsAt(30)+`","message":{"role":"assistant","content":[{"type":"tool_use","id":"tu_fg_json","name":"Bash","input":{"command":"curl /api/task"}}]}}`,
+		`{"type":"user","timestamp":"`+tsAt(31)+`","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu_fg_json","content":"{\"task_id\":\"build123\"}"}]}}`,
+		`{"type":"assistant","timestamp":"`+tsAt(31)+`","message":{"role":"assistant","content":[{"type":"tool_use","id":"tu_fg_grep","name":"Bash","input":{"command":"grep -n running log.txt"}}]}}`,
+		`{"type":"user","timestamp":"`+tsAt(31)+`","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu_fg_grep","content":"log.txt:65: Command running in background with ID: bg_old."}]}}`,
+		`{"type":"assistant","timestamp":"`+tsAt(31)+`","message":{"role":"assistant","content":[{"type":"tool_use","id":"tu_fg_grep_plain","name":"Bash","input":{"command":"grep running log.txt"}}]}}`,
+		`{"type":"user","timestamp":"`+tsAt(31)+`","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu_fg_grep_plain","content":"Command running in background with ID: bg_old. Output is being written to a log."}]}}`,
+		// 重复（含跨代 A→完→B→完→迟到 A）SendMessage(resumedAgentId) 回执绝不能复活已终结子代理，仅全新调用 ID 才能再次唤醒
+		`{"type":"user","timestamp":"`+tsAt(32)+`","tool_use_result":{"resumedAgentId":"ag_dup_resume"},"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu_send_1","content":"resumed"}]}}`,
+		`{"type":"system","subtype":"task_notification","task_id":"ag_dup_resume","status":"completed"}`,
+		`{"type":"user","timestamp":"`+tsAt(32)+`","tool_use_result":{"resumedAgentId":"ag_dup_resume"},"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu_send_1","content":"resumed"}]}}`,
+		`{"type":"user","timestamp":"`+tsAt(32)+`","tool_use_result":{"resumedAgentId":"ag_dup_resume"},"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu_send_2","content":"resumed again"}]}}`,
+		`{"type":"system","subtype":"task_notification","task_id":"ag_dup_resume","status":"completed"}`,
+		`{"type":"user","timestamp":"`+tsAt(32)+`","tool_use_result":{"resumedAgentId":"ag_dup_resume"},"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu_send_1","content":"stale A replay"}]}}`,
+		// 迟到的已完成任务再次遭遇失败 TaskStop / 迟到 tool_result 不复活
+		`{"type":"assistant","timestamp":"`+tsAt(32)+`","message":{"role":"assistant","content":[{"type":"tool_use","id":"tu_late_bg","name":"Bash","input":{"command":"sleep 5","run_in_background":true}}]}}`,
+		`{"type":"system","subtype":"task_started","task_id":"bg_late","tool_use_id":"tu_late_bg","task_type":"bash"}`,
+		`{"type":"assistant","timestamp":"`+tsAt(33)+`","message":{"role":"assistant","content":[{"type":"tool_use","id":"tu_stop_late","name":"TaskStop","input":{"task_id":"bg_late"}}]}}`,
+		`{"type":"system","subtype":"task_notification","task_id":"bg_late","tool_use_id":"tu_late_bg","status":"completed"}`,
+		`{"type":"user","timestamp":"`+tsAt(34)+`","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu_stop_late","is_error":true,"content":"already stopped"}]}}`,
+		`{"type":"user","timestamp":"`+tsAt(35)+`","tool_use_result":{"backgroundTaskId":"bg_late"},"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu_late_bg","content":"Command running in background"}]}}`,
+		// 仅含 task_id 的终态通知早于 tool_result 到达（无 task_started）：墓碑记录合并后绝不复活
+		`{"type":"assistant","timestamp":"`+tsAt(36)+`","message":{"role":"assistant","content":[{"type":"tool_use","id":"tu_early_end","name":"Bash","input":{"command":"echo fast","run_in_background":true}}]}}`,
+		`{"type":"system","subtype":"task_notification","task_id":"bg_early_end","status":"completed"}`,
+		`{"type":"user","timestamp":"`+tsAt(37)+`","tool_use_result":{"backgroundTaskId":"bg_early_end"},"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu_early_end","content":"Command running in background"}]}}`,
+	)
+	if subs := drv.refreshSubagents(); len(subs) != 0 {
+		t.Fatalf("前台 JSON/grep 输出、历史磁盘子代理、已终结及早到墓碑任务均不得出现在活跃列表: %+v", subs)
+	}
+
+	// 子代理侧链 system/thinking_tokens 以及迟到/重复 tool_result 均不得把空闲主会话拉回 running/bgTurn
+	feed(`{"type":"result","subtype":"success","is_error":false,"duration_ms":10}`)
+	s.status.update(name, false, func(a *agentState) { a.Status = "done" })
+	feed(
+		`{"type":"system","subtype":"thinking_tokens","parent_tool_use_id":"tu_agent","isSidechain":true}`,
+		`{"type":"user","timestamp":"`+tsAt(38)+`","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu_fg_json","content":"dup result"}]}}`,
+		`{"type":"user","timestamp":"`+tsAt(39)+`","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu_stray_late","content":"stray late result"}]}}`,
+	)
+	if st, _ := s.status.get(name); st.Status != "done" || s.native.isRunning(name) {
+		t.Fatalf("子代理 thinking_tokens 或迟到/重复 tool_result 不得把主会话置为 running: st=%+v isRunning=%v", st, s.native.isRunning(name))
+	}
+
+	// 零 token 后台自启轮次（即便 status.sync 已将状态从 background 翻成 done）收到 result 仍须完整收尾并发 1 条 done 通知；
+	// 且主会话收到 <task-notification> user 消息（首 token 到达前）即刻进入 bgTurn(running)，消除 TTFT 竞态窗。
+	notices = nil
+	s.status.update(name, false, func(a *agentState) { a.Status = "done" })
+	feed(`{"type":"result","subtype":"success","is_error":false,"duration_ms":5}`)
+	if len(notices) != 1 || notices[0].Kind != "done" {
+		t.Fatalf("零 token 后台自启轮次收到 result 后仍应完成收尾并发 done 通知: %+v", notices)
+	}
+	s.status.update(name, false, func(a *agentState) { a.Status = "background" })
+	feed(`{"type":"user","timestamp":"` + tsAt(40) + `","message":{"role":"user","content":"<task-notification>\n<task-id>bg_ttft</task-id>\n<status>completed</status>\n</task-notification>"}}`)
+	if st, _ := s.status.get(name); st.Status != "running" || !s.native.isRunning(name) {
+		t.Fatalf("主会话收到 <task-notification> user 消息后应在首 token 到达前即进入 running/bgTurn: st=%+v isRunning=%v", st, s.native.isRunning(name))
+	}
+	feed(`{"type":"result","subtype":"success","is_error":false,"duration_ms":5}`)
+	if s.native.isRunning(name) {
+		t.Fatal("bgTurn 收到 result 后应释放忙态")
+	}
+
+	// background 态下后台子代理发起权限审批（无主轮次在跑）：批准后必须恢复为 background 且不得误置 bgTurn=true
+	s.status.update(name, false, func(a *agentState) { a.Status = "background" })
+	permDone := make(chan struct{})
+	go func() {
+		defer close(permDone)
+		ch.onPermission(nativePermRequest{
+			ServerKey: "srv-sub-bg-1",
+			Tool:      "Bash",
+			Input:     []byte(`{"command":"ls"}`),
+			Respond:   func(PermissionAnswer) error { return nil },
+		})
+	}()
+	rmBg := s.chats.room(name)
+	bgPerm := waitPendingPerm(t, rmBg)
+	if err := s.chats.respond(name, PermissionAnswer{ID: bgPerm.ID, Choice: "allow"}); err != nil {
+		t.Fatalf("respond bg subagent perm: %v", err)
+	}
+	<-permDone
+	if st, _ := s.status.get(name); st.Status != "background" || s.native.isRunning(name) {
+		t.Fatalf("background 态下后台子代理审批结束后必须恢复为 background 且 bgTurn=false: st=%+v isRunning=%v", st, s.native.isRunning(name))
+	}
+
+	// 存活进程中超过 15 分钟静默的后台子代理绝不被误淘汰，且即使状态滞后为 done 也不允许 sleepChat 休眠
+	old20m := time.Now().Add(-20 * time.Minute).UTC().Format(time.RFC3339)
+	feed(
+		`{"type":"assistant","timestamp":"`+old20m+`","message":{"role":"assistant","content":[{"type":"tool_use","id":"tu_long_ag","name":"Agent","input":{"description":"长任务分析","subagent_type":"Explore","run_in_background":true}}]}}`,
+		`{"type":"user","timestamp":"`+old20m+`","tool_use_result":{"isAsync":true,"agentId":"ag_long_20m"},"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu_long_ag","content":"Async agent launched"}]}}`,
+	)
+	drv.mu.Lock()
+	drv.subs["tu_long_ag"].UpdatedAt = time.Now().Add(-20 * time.Minute).UnixMilli()
+	drv.mu.Unlock()
+	if subs := drv.refreshSubagents(); len(subs) != 1 || subs[0].AgentID != "ag_long_20m" {
+		t.Fatalf("存活进程超过 15 分钟静默的子代理绝不能被 agentStale 淘汰: %+v", subs)
+	}
+	s.status.update(name, false, func(a *agentState) { a.Status = "done" })
+	stStale, _ := s.status.get(name)
+	if err := s.sleepChat(TmuxSession{Name: name, Used: now}, stStale); err != nil {
+		t.Fatalf("sleepChat with stale done status: %v", err)
+	}
+	if s.asleep(name) || !s.native.has(name) {
+		t.Fatal("即使状态滞后为 done，只要 hasBackground=true 就绝不能休眠")
+	}
+}
+
+// TestCodexNativeSubagents 验证 Codex 原生 app-server 在 spawnAgent item/completed 后不会把子代理瞬间删掉，
+// 能联合磁盘 rollout 显示实时步骤与角色，点开子代理过程可用，且完成后干净退场。
+func TestCodexNativeSubagents(t *testing.T) {
+	dir := t.TempDir()
+	proj := filepath.Join(dir, "demo")
+	if err := os.MkdirAll(proj, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	s := newTestNativeServer(t, dir, "/nonexistent-claude", "/nonexistent-codex")
+	defer s.native.shutdownAll()
+
+	const parentID = "11111111-2222-4333-8444-555555555555"
+	const childID = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+	day := filepath.Join(s.cfg.CodexDir, "sessions", "2026", "12", "25")
+	if err := os.MkdirAll(day, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	childPath := filepath.Join(day, "rollout-2026-12-25T10-00-01-"+childID+".jsonl")
+
+	name := "cx-demo-sub"
+	now := time.Now().UnixMilli()
+	ch := &nativeChat{
+		s:                   s,
+		agent:               agentCodex,
+		via:                 viaAppServer,
+		name:                name,
+		sessionID:           parentID,
+		cwd:                 proj,
+		createdAt:           now,
+		lastActive:          now,
+		mode:                codexDefaultMode,
+		seenTools:           map[string]bool{},
+		seenResults:         map[string]bool{},
+		activePerms:         map[string]func(){},
+		dismissPerms:        map[string]func(){},
+		serverPermKeys:      map[string]string{},
+		cancelledServerKeys: map[string]bool{},
+	}
+	drv := &codexNativeDriver{
+		s:          s,
+		exitedCh:   make(chan struct{}),
+		cb:         ch.callbacks(),
+		cwd:        proj,
+		threadID:   parentID,
+		model:      "gpt-6-luna",
+		mode:       codexDefaultMode,
+		pending:    map[string]chan codexNativeRPCEnv{},
+		collabSubs: map[string]*codexSub{},
+		collabDone: map[string]bool{},
+		knownSubs:  map[string]*codexKnownSub{},
+		liveCalls:  map[string]*Subagent{},
+	}
+	ch.drv = drv
+	s.native.mu.Lock()
+	s.native.chats[name] = ch
+	s.native.mu.Unlock()
+	s.status.update(name, true, func(a *agentState) {
+		*a = agentState{Agent: agentCodex, SessionID: parentID, Cwd: proj, Status: "running", Since: now}
+	})
+
+	// 1. spawnAgent item/started → item/completed（此时子代理 rollout 尚未落盘，面板持续展示，且点开详情返回空页 200 而非 404）
+	drv.handleNotification("item/started", []byte(`{"threadId":"`+parentID+`","item":{"type":"collabAgentToolCall","id":"call_spawn_1","tool":"spawnAgent","prompt":"审查 auth.go"}}`))
+	if subs := drv.refreshSubagents(); len(subs) != 1 || subs[0].ToolUseID != "call_spawn_1" || !subs[0].Background {
+		t.Fatalf("spawnAgent started 应立即显示: %+v", subs)
+	}
+	drv.handleNotification("item/completed", []byte(`{"threadId":"`+parentID+`","item":{"type":"collabAgentToolCall","id":"call_spawn_1","tool":"spawnAgent","prompt":"审查 auth.go","receiverThreadIds":["`+childID+`"],"agentsStates":{"`+childID+`":{"status":"running"}}}}`))
+	if subs := drv.refreshSubagents(); len(subs) != 1 || subs[0].AgentID != childID || subs[0].ToolUseID != "call_spawn_1" || !subs[0].Background {
+		t.Fatalf("spawnAgent completed 后子代理仍在跑，绝不能删除: %+v", subs)
+	}
+	recEarly := httptest.NewRecorder()
+	s.writeAgent(recEarly, httptest.NewRequest(http.MethodGet, "/api/chats/"+name+"/agent?tool=call_spawn_1", nil), agentCodex, parentID, "", proj)
+	if recEarly.Code != http.StatusOK {
+		t.Fatalf("子代理刚派出尚未落盘时 writeCodexAgent 应返回 200 空页而非 404: code=%d body=%s", recEarly.Code, recEarly.Body.String())
+	}
+	// 其他会话绝不能串查到当前会话的 call_spawn_1
+	recOther := httptest.NewRecorder()
+	s.writeAgent(recOther, httptest.NewRequest(http.MethodGet, "/api/chats/other/agent?tool=call_spawn_1", nil), agentCodex, "99999999-9999-4999-8999-999999999999", "", proj)
+	if recOther.Code != http.StatusNotFound {
+		t.Fatalf("跨会话按相同 toolId 查子代理不应串号: code=%d body=%s", recOther.Code, recOther.Body.String())
+	}
+
+	// wait / sendInput started 不应伪装成新子代理；若 spawnAgent 在中断时未收 item/completed，turn/completed 必须清理 liveCalls
+	drv.handleNotification("item/started", []byte(`{"threadId":"`+parentID+`","item":{"type":"collabAgentToolCall","id":"call_wait_1","tool":"wait"}}`))
+	drv.handleNotification("item/started", []byte(`{"threadId":"`+parentID+`","item":{"type":"collabAgentToolCall","id":"call_send_1","tool":"sendInput"}}`))
+	if subs := drv.refreshSubagents(); len(subs) != 1 {
+		t.Fatalf("wait/sendInput started 不应额外制造假子代理条目: %+v", subs)
+	}
+	drv.handleNotification("item/started", []byte(`{"threadId":"`+parentID+`","item":{"type":"collabAgentToolCall","id":"call_interrupted_spawn","tool":"spawnAgent","prompt":"会被中断"}}`))
+	if subs := drv.refreshSubagents(); len(subs) != 2 {
+		t.Fatalf("interrupted spawn started should appear transiently: %+v", subs)
+	}
+	drv.handleNotification("turn/completed", []byte(`{"threadId":"`+parentID+`","turn":{"id":"t_int","status":"interrupted"}}`))
+	if subs := drv.refreshSubagents(); len(subs) != 1 || subs[0].AgentID != childID {
+		t.Fatalf("turn/completed 应清理未闭合的 liveCalls，仅保留已派出的 childID: %+v", subs)
+	}
+
+	// 2. 子代理 rollout 仅写 session_meta（pendingInit 超过 15 秒）不得被提前淘汰
+	pendingDoc := `{"type":"session_meta","payload":{"id":"` + childID + `","cwd":` + dshJSONStr(proj) + `,"originator":"codex-tui","timestamp":"2026-12-25T02:00:01Z","source":{"subagent":{"thread_spawn":{"parent_thread_id":"` + parentID + `","agent_nickname":"Reviewer","agent_role":"explorer"}}}}}` + "\n"
+	if err := os.WriteFile(childPath, []byte(pendingDoc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oldPending := time.Now().Add(-30 * time.Second)
+	_ = os.Chtimes(childPath, oldPending, oldPending)
+	drv.mu.Lock()
+	drv.knownSubs[childID].sub.StartedAt = oldPending.UnixMilli()
+	drv.mu.Unlock()
+	drv.invalidateCache(s)
+	if subs := drv.refreshSubagents(); len(subs) != 1 || subs[0].AgentID != childID {
+		t.Fatalf("pendingInit 超过 10s 但尚无终结证据的子代理绝不能被淘汰: %+v", subs)
+	}
+
+	// 3. 子代理 rollout 落盘并在跑：refreshSubagents 自动融合磁盘 Role / Name / 实时 Step，且 writeAgent 按 tool 能查到记录
+	childDoc := strings.Join([]string{
+		`{"type":"session_meta","payload":{"id":"` + childID + `","cwd":` + dshJSONStr(proj) + `,"originator":"codex-tui","timestamp":"2026-12-25T02:00:01Z","source":{"subagent":{"thread_spawn":{"parent_thread_id":"` + parentID + `","agent_nickname":"Reviewer","agent_role":"explorer"}}}}}`,
+		`{"timestamp":"2026-12-25T02:00:02Z","type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}`,
+		`{"timestamp":"2026-12-25T02:00:03Z","type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","id":"u1","text":"审查 auth.go"}}}`,
+		`{"timestamp":"2026-12-25T02:00:04Z","type":"event_msg","payload":{"type":"item_completed","item":{"type":"AgentMessage","id":"a1","text":"正在核对 token 校验"}}}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(childPath, []byte(childDoc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	drv.invalidateCache(s)
+
+	if !s.chats.hasBackground(name) {
+		t.Fatal("子代理仍在跑时 hasBackground 必须为 true")
+	}
+	subs := drv.refreshSubagents()
+	if len(subs) != 1 || subs[0].ToolUseID != "call_spawn_1" || subs[0].AgentID != childID || subs[0].Description != "Reviewer" || subs[0].Type != "explorer" {
+		t.Fatalf("应融合磁盘子代理元信息与步骤: %+v", subs)
+	}
+
+	// 主会话 rollout 尚未有记录时，仍能通过活跃原生驱动按 tool=call_spawn_1 打开子代理过程
+	rec := httptest.NewRecorder()
+	s.writeAgent(rec, httptest.NewRequest(http.MethodGet, "/api/chats/"+name+"/agent?tool=call_spawn_1", nil), agentCodex, parentID, "", proj)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "正在核对 token 校验") {
+		t.Fatalf("writeCodexAgent 应能按原生 toolUseId 读取子代理记录: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 4. 第 1 轮结束后 background → done 并补发 1 条 done 通知；随后毫秒级 sendInput 二次唤醒（不回拨时间戳），
+	//    即使磁盘 rollout 仍停留在第 1 轮刚写入的 task_complete 或第 2 轮先写 turn_context 推高 f.mtime，也绝不被误淘汰。
+	var codexNotices []Notice
+	s.status.onNotice = func(n Notice) { codexNotices = append(codexNotices, n) }
+	s.status.update(name, false, func(a *agentState) { a.Status = "background" })
+	r1DoneTS := time.Now().UTC().Format(time.RFC3339Nano)
+	round1DoneDoc := childDoc + `{"timestamp":"` + r1DoneTS + `","type":"event_msg","payload":{"type":"task_complete","turn_id":"t1"}}` + "\n"
+	if err := os.WriteFile(childPath, []byte(round1DoneDoc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	drv.handleNotification("item/completed", []byte(`{"threadId":"`+parentID+`","item":{"type":"collabAgentToolCall","id":"call_wait_1","tool":"wait","receiverThreadIds":["`+childID+`"],"agentsStates":{"`+childID+`":{"status":"completed","message":"检查完成"}}}}`))
+	if s.chats.hasBackground(name) || len(drv.refreshSubagents()) != 0 {
+		t.Fatalf("子代理完成后应清空列表且 hasBackground=false: %+v", drv.refreshSubagents())
+	}
+	if st, _ := s.status.get(name); st.Status != "done" {
+		t.Fatalf("Codex 后台子代理全部完成后应从 background 切回 done，got %+v", st)
+	}
+	if len(codexNotices) != 1 || codexNotices[0].Kind != "done" {
+		t.Fatalf("Codex 后台子代理全部完成后应发 1 条 done 通知，got %+v", codexNotices)
+	}
+
+	// sendInput 毫秒级紧接二次唤醒：先收到 item/started 预采样第 1 轮基线，即使第 1 轮 task_complete 就在 0–500ms 前、
+	// 且回包 agentsStates 仍带上一轮旧 completed，都不应秒杀刚唤醒的代理
+	time.Sleep(5 * time.Millisecond)
+	drv.handleNotification("item/started", []byte(`{"threadId":"`+parentID+`","item":{"type":"collabAgentToolCall","id":"call_send_2","tool":"sendInput","prompt":"继续补测","receiverThreadIds":["`+childID+`"]}}`))
+	drv.handleNotification("item/completed", []byte(`{"threadId":"`+parentID+`","item":{"type":"collabAgentToolCall","id":"call_send_2","tool":"sendInput","prompt":"继续补测","receiverThreadIds":["`+childID+`"],"agentsStates":{"`+childID+`":{"status":"completed"}}}}`))
+	if subs := drv.refreshSubagents(); len(subs) != 1 || subs[0].AgentID != childID || subs[0].ToolUseID != "call_spawn_1" {
+		t.Fatalf("sendInput 毫秒级二次唤醒后必须清 collabDone 且不受第 1 轮刚写入的 task_complete 误淘汰: %+v", subs)
+	}
+	// 第 2 轮先写 turn_context（推高 f.mtime 但尚未写 task_started，live.open 仍为 false）也不得冒充终态误杀
+	turnCtxDoc := round1DoneDoc + `{"timestamp":"` + time.Now().Add(50*time.Millisecond).UTC().Format(time.RFC3339Nano) + `","type":"turn_context","payload":{"model":"gpt-6-luna"}}` + "\n"
+	if err := os.WriteFile(childPath, []byte(turnCtxDoc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	drv.invalidateCache(s)
+	if subs := drv.refreshSubagents(); len(subs) != 1 || subs[0].AgentID != childID {
+		t.Fatalf("第 2 轮仅写 turn_context 推高 f.mtime 不得借第 1 轮旧 task_complete 误淘汰: %+v", subs)
+	}
+	// 第 2 轮真正写入新的 task_complete（晚于基线与唤醒时间）后正常退场
+	r2DoneDoc := turnCtxDoc + `{"timestamp":"` + time.Now().Add(200*time.Millisecond).UTC().Format(time.RFC3339Nano) + `","type":"event_msg","payload":{"type":"task_complete","turn_id":"t2"}}` + "\n"
+	if err := os.WriteFile(childPath, []byte(r2DoneDoc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	drv.invalidateCache(s)
+	if subs := drv.refreshSubagents(); len(subs) != 0 {
+		t.Fatalf("第 2 轮真正写出新 task_complete 后应干净退场: %+v", subs)
+	}
+	// 极速第 3 轮：item/started 预采样第 2 轮基线后，子线程在 item/completed 到达之前就已写出第 3 轮 task_complete，
+	// 基线绝不吞掉第 3 轮新终态，item/completed 后立即识别为已结束
+	drv.handleNotification("item/started", []byte(`{"threadId":"`+parentID+`","item":{"type":"collabAgentToolCall","id":"call_send_fast3","tool":"sendInput","prompt":"极速第三轮","receiverThreadIds":["`+childID+`"]}}`))
+	r3DoneDoc := r2DoneDoc + `{"timestamp":"` + time.Now().Add(400*time.Millisecond).UTC().Format(time.RFC3339Nano) + `","type":"event_msg","payload":{"type":"task_complete","turn_id":"t3"}}` + "\n"
+	if err := os.WriteFile(childPath, []byte(r3DoneDoc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	drv.invalidateCache(s)
+	drv.handleNotification("item/completed", []byte(`{"threadId":"`+parentID+`","item":{"type":"collabAgentToolCall","id":"call_send_fast3","tool":"sendInput","prompt":"极速第三轮","receiverThreadIds":["`+childID+`"]}}`))
+	if subs := drv.refreshSubagents(); len(subs) != 0 {
+		t.Fatalf("item/started 预采样基线后，在 item/completed 前已落盘的新终态必须立即识别退场，绝不被吞掉: %+v", subs)
+	}
+	// 预采样瞬间并发落盘（turnAt >= item/started 的 now）：预采样同样跳过该未来/本代终态，绝不吞作旧基线
+	r4DoneDoc := r3DoneDoc + `{"timestamp":"` + time.Now().Add(800*time.Millisecond).UTC().Format(time.RFC3339Nano) + `","type":"event_msg","payload":{"type":"task_complete","turn_id":"t4"}}` + "\n"
+	if err := os.WriteFile(childPath, []byte(r4DoneDoc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	drv.invalidateCache(s)
+	drv.handleNotification("item/started", []byte(`{"threadId":"`+parentID+`","item":{"type":"collabAgentToolCall","id":"call_send_fast4","tool":"sendInput","prompt":"并发落盘第四轮","receiverThreadIds":["`+childID+`"]}}`))
+	drv.handleNotification("item/completed", []byte(`{"threadId":"`+parentID+`","item":{"type":"collabAgentToolCall","id":"call_send_fast4","tool":"sendInput","prompt":"并发落盘第四轮","receiverThreadIds":["`+childID+`"]}}`))
+	if subs := drv.refreshSubagents(); len(subs) != 0 {
+		t.Fatalf("预采样瞬间并发落盘的本代终态（turnAt >= now）绝不可记为旧基线导致永久残留: %+v", subs)
+	}
+	// 再次唤醒后 closeAgent（即便回包夹带滞后 running）也必须彻底关闭不复活
+	drv.handleNotification("item/completed", []byte(`{"threadId":"`+parentID+`","item":{"type":"collabAgentToolCall","id":"call_send_5","tool":"sendInput","prompt":"第五轮","receiverThreadIds":["`+childID+`"]}}`))
+	drv.handleNotification("item/completed", []byte(`{"threadId":"`+parentID+`","item":{"type":"collabAgentToolCall","id":"call_close_1","tool":"closeAgent","receiverThreadIds":["`+childID+`"],"agentsStates":{"`+childID+`":{"status":"running"}}}}`))
+	if s.chats.hasBackground(name) || len(drv.refreshSubagents()) != 0 {
+		t.Fatalf("closeAgent 后子代理应退场且不被滞后 running 复活: %+v", drv.refreshSubagents())
 	}
 }

@@ -1491,16 +1491,17 @@ func (s *Server) startACPChat(name, dir, resume, resumeTitle string, o ChatStart
 		ch.effort = ""
 	}
 
-	// 恢复历史会话时预载入磁盘记录到 room（必须在向 s.acp 注册并开放订阅前完成）
+	// 初始化/恢复历史会话时同步重置旧任务缓存（必须在向 s.acp 注册并开放订阅前完成）
+	rm := s.chats.room(ch.name)
+	rm.mu.Lock()
+	rm.agyRun, rm.agyRunAt, rm.running = nil, time.Time{}, nil
 	if resume != "" {
-		rm := s.chats.room(ch.name)
-		rm.mu.Lock()
 		loadedTitle := drv.preloadHistory(s, rm, sid)
-		rm.mu.Unlock()
 		if resumeTitle == "" {
 			resumeTitle = loadedTitle
 		}
 	}
+	rm.mu.Unlock()
 
 	s.acp.mu.Lock()
 	if existing, ok := s.acp.chats[ch.name]; ok && existing.client.alive() {
@@ -1920,6 +1921,20 @@ func (ch *acpChat) handleUpdate(sessionID string, raw json.RawMessage) {
 		if needEmitUse {
 			added = append(added, makeACPToolUseEntry(meta.ts, u.ToolCallID, mappedName, mappedInput))
 			activity = "tool:" + mappedName
+		}
+		if ch.agent == agentOpencode && opencodeIsSubagentTool(rawName) {
+			if childID, structured := opencodeACPChildID(u.RawOutput, acpExtractResultText(raw), ch.sessionID); childID != "" {
+				rm := ch.s.chats.room(ch.name)
+				rm.mu.Lock()
+				if rm.opencode.subs == nil {
+					rm.opencode.subs = map[string]string{}
+				}
+				// 结构化字段始终优先；纯文本正则推断仅在尚未建立映射时作为兜底，绝不覆盖已有映射
+				if structured || rm.opencode.subs[u.ToolCallID] == "" {
+					rm.opencode.subs[u.ToolCallID] = childID
+				}
+				rm.mu.Unlock()
+			}
 		}
 		if needEmitRes {
 			added = append(added, Entry{
@@ -2706,12 +2721,22 @@ func (ch *acpChat) runOneTurn(item acpQueuedPrompt, turnCtx context.Context, alr
 		ch.s.chats.retries.mu.Lock()
 		ch.s.chats.retries.dropLocked(ch.name)
 		ch.s.chats.retries.mu.Unlock()
-		ch.s.status.update(ch.name, false, func(a *agentState) {
-			a.Status = "idle"
-			a.Activity = ""
-			a.Detail = ""
-			a.Since = endMS
-		})
+		ch.mu.Lock()
+		hasQueued := len(ch.queue) > 0
+		ch.mu.Unlock()
+		if !hasQueued {
+			hasBg := ch.s.chats != nil && ch.s.chats.hasBackground(ch.name)
+			nextStatus := "idle"
+			if hasBg {
+				nextStatus = "background"
+			}
+			ch.s.status.update(ch.name, false, func(a *agentState) {
+				a.Status = nextStatus
+				a.Activity = ""
+				a.Detail = ""
+				a.Since = endMS
+			})
+		}
 		rm.mu.Lock()
 		rm.broadcastLocked(map[string]any{"type": "result", "ok": false, "subtype": "cancelled", "cost": 0, "durationMs": durMS})
 		rm.mu.Unlock()
@@ -2719,18 +2744,31 @@ func (ch *acpChat) runOneTurn(item acpQueuedPrompt, turnCtx context.Context, alr
 		ch.s.chats.retries.mu.Lock()
 		ch.s.chats.retries.dropLocked(ch.name)
 		ch.s.chats.retries.mu.Unlock()
-		ch.s.status.update(ch.name, false, func(a *agentState) {
-			a.Status = "done"
-			a.Activity = ""
-			a.Detail = ""
-			a.Since = endMS
-		})
-		if ch.s.status != nil {
-			ch.s.status.note(ch.name, Notice{
-				Kind:  "done",
-				Title: agentName(ch.agent) + " 做完了",
-				Tmux:  ch.name,
+		ch.mu.Lock()
+		hasQueued := len(ch.queue) > 0
+		ch.mu.Unlock()
+		if !hasQueued {
+			hasBg := ch.s.chats != nil && ch.s.chats.hasBackground(ch.name)
+			watched := ch.s.status != nil && ch.s.status.watched(ch.name)
+			nextStatus := "done"
+			if hasBg {
+				nextStatus = "background"
+			} else if watched {
+				nextStatus = "idle"
+			}
+			ch.s.status.update(ch.name, false, func(a *agentState) {
+				a.Status = nextStatus
+				a.Activity = ""
+				a.Detail = ""
+				a.Since = endMS
 			})
+			if !hasBg && !watched && ch.s.status != nil {
+				ch.s.status.note(ch.name, Notice{
+					Kind:  "done",
+					Title: agentName(ch.agent) + " 做完了",
+					Tmux:  ch.name,
+				})
+			}
 		}
 		rm.mu.Lock()
 		rm.broadcastLocked(map[string]any{

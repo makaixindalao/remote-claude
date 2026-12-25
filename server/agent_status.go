@@ -558,7 +558,6 @@ func (st *statusStore) drop(name string) {
 
 func (st *statusStore) sync(list []TmuxSession, activity map[string]int64, bg map[string]bool) map[string]agentState {
 	st.mu.Lock()
-	defer st.mu.Unlock()
 	alive := map[string]bool{}
 	viaNativeSet := map[string]bool{}
 	for _, t := range list {
@@ -569,6 +568,7 @@ func (st *statusStore) sync(list []TmuxSession, activity map[string]int64, bg ma
 	}
 	changed := false
 	out := map[string]agentState{}
+	var notices []Notice
 	now := time.Now()
 	for name, a := range st.m {
 		nativeLive := viaNativeSet[name] || (st.isLive != nil && st.isLive(name))
@@ -592,7 +592,20 @@ func (st *statusStore) sync(list []TmuxSession, activity map[string]int64, bg ma
 				st.setLocked(a, "background")
 				changed = true
 			case !busy && a.Status == "background":
-				st.setLocked(a, "done")
+				if st.watchers[name] > 0 {
+					st.setLocked(a, "idle")
+				} else {
+					st.setLocked(a, "done")
+					// 非 Claude（Codex / AGY / OpenCode / DSH）后台任务结束后不会自动触发后续结果轮次，在此补发「做完了」通知
+					if normAgent(a.Agent) != agentClaude && st.onNotice != nil {
+						notices = append(notices, Notice{
+							Kind:  "done",
+							Title: agentName(a.Agent) + " 做完了",
+							Body:  strings.TrimSpace(a.Detail + "\n" + st.where(a, name)),
+							Tmux:  name,
+						})
+					}
+				}
 				changed = true
 			}
 		}
@@ -603,6 +616,13 @@ func (st *statusStore) sync(list []TmuxSession, activity map[string]int64, bg ma
 	}
 	if st.onSync != nil {
 		st.onSync(out)
+	}
+	send := st.onNotice
+	st.mu.Unlock()
+	if send != nil {
+		for _, n := range notices {
+			send(n)
+		}
 	}
 	return out
 }
