@@ -38,6 +38,8 @@ type fakeOrca struct {
 	chats []*fakeOrcaChat
 	muts  []map[string]any // 带信封的请求：method + 参数
 	hold  bool             // 发来的消息先扣着（对方在忙）
+
+	oldCreate bool // 不认 launchConfig 的老版本
 }
 
 type fakeOrcaTerm struct {
@@ -184,6 +186,10 @@ func (f *fakeOrca) serve(c net.Conn) {
 		reply(map[string]any{"repo": map[string]any{"id": "repo"}}, "")
 	case "terminal.create":
 		f.created = append(f.created, req.Params)
+		if f.oldCreate && req.Params["launchConfig"] != nil {
+			reply(nil, "invalid_argument")
+			return
+		}
 		f.n++
 		t := &fakeOrcaTerm{handle: fmt.Sprintf("term_%d", f.n), ptyID: fmt.Sprintf("r::/x@@0000000%d", f.n), pid: os.Getpid(),
 			screen: []string{"────────────────────", "❯ "}}
@@ -353,6 +359,77 @@ func TestOrcaCreatesSession(t *testing.T) {
 	f.mu.Unlock()
 	if n != 1 {
 		t.Fatalf("shell 也开到 Orca 里了: %d", n)
+	}
+}
+
+// 开终端时把 CLI 和权限参数告诉 Orca：它重启以后自己续上对话时照着带，不会变回每一步都要点同意
+func TestOrcaLaunchConfig(t *testing.T) {
+	t.Setenv("RCWEB_STATE_DIR", t.TempDir())
+	claude := filepath.Join(t.TempDir(), "my bin", "reclaude") // 路径里有空格
+	must(t, os.MkdirAll(filepath.Dir(claude), 0o755))
+	must(t, os.WriteFile(claude, []byte("#!/bin/sh\nexit 1\n"), 0o755))
+	s := newServer(&Config{Root: t.TempDir(), TmuxBin: noTmux(t), Password: "x", ClaudeBin: claude, CodexBin: "codex",
+		AgyBin: "agy", OmpBin: "omp", OpencodeBin: "opencode", GrokBin: "grok", DshTuiBin: "dsh-tui"})
+	const sid = "11111111-2222-4333-8444-555555555555"
+	for _, c := range []struct{ name, command, agent, args, env string }{
+		{"agy 全都不问", s.agentCommandFor(agentAgy, "ag-a-1", sid, "", "bypassPermissions"), "antigravity", "--dangerously-skip-permissions", ""},
+		{"agy 计划模式", s.agentCommandFor(agentAgy, "ag-a-1", sid, "", "plan"), "antigravity", "--mode plan", ""},
+		{"agy 每次都问", s.agentCommandFor(agentAgy, "ag-a-1", sid, "", "default"), "antigravity", "", ""},
+		{"codex 全放开", s.agentCommandFor(agentCodex, "cx-a-1", sid, "", "full-access"), "codex", "--dangerously-bypass-approvals-and-sandbox", ""},
+		{"codex 只读", s.agentCommandFor(agentCodex, "cx-a-1", sid, "", "read-only"), "codex", "-s read-only -a on-request", ""},
+		{"claude 全都不问", s.agentCommandFor(agentClaude, "cc-a-1", sid, "", "bypassPermissions"), "claude", "--dangerously-skip-permissions", "IS_SANDBOX=1"},
+		{"claude 计划模式", s.agentCommandFor(agentClaude, "cc-a-1", sid, "", "plan"), "claude", "--permission-mode plan", ""},
+		{"opencode auto", s.agentCommandFor(agentOpencode, "oc-a-1", "ses_1", "", "auto"), "opencode", "--auto", ""},
+		{"dsh 只读", s.agentCommandFor(agentDsh, "ds-a-1", sid, "", "read-only"), "dsh", "", "DSH_PERMISSION_MODE=read-only"},
+		{"omp yolo", s.ompChatCommand("", sid, ChatStart{PermissionMode: "yolo"}), "omp", "--yolo", ""},
+		{"别的程序", "htop", "", "", ""},
+		{"看不懂的命令", "agy --dangerously-skip-permissions; rm x", "", "", ""},
+	} {
+		agent, cfg := orcaLaunchConfig(c.command)
+		if agent != c.agent {
+			t.Errorf("%s: agent = %q（%s）", c.name, agent, c.command)
+			continue
+		}
+		if agent == "" {
+			continue
+		}
+		var env []string
+		for k, v := range cfg["agentEnv"].(map[string]string) {
+			env = append(env, k+"="+v)
+		}
+		if cfg["agentArgs"] != c.args || strings.Join(env, " ") != c.env {
+			t.Errorf("%s: %v（%s）", c.name, cfg, c.command)
+		}
+	}
+	// 环境变量里别的东西不往 Orca 里存
+	if _, cfg := orcaLaunchConfig("env -u TMUX API_KEY=secret agy --mode auto"); strings.Contains(fmt.Sprint(cfg), "secret") {
+		t.Errorf("密钥带出去了: %v", cfg)
+	}
+}
+
+// 开终端时真的带上了；老版本的 Orca 不收，就不带着再开一次（别改开到 tmux 里）
+func TestOrcaCreateSendsLaunchConfig(t *testing.T) {
+	f := newFakeOrca(t)
+	t.Setenv("RCWEB_STATE_DIR", t.TempDir())
+	root := t.TempDir()
+	f.worktrees = []map[string]any{{"id": "fold::" + root, "path": root, "hostId": "local"}}
+	s := newServer(&Config{Root: root, TmuxBin: noTmux(t), Password: "x"})
+	const command = "env -u TMUX agy --dangerously-skip-permissions --conversation 11111111-2222-4333-8444-555555555555"
+	must(t, s.createSession("ag-app-11111111", root, command, 120, 40))
+	f.mu.Lock()
+	created := f.created
+	f.created, f.oldCreate = nil, true
+	f.mu.Unlock()
+	if len(created) != 1 || created[0]["launchAgent"] != "antigravity" ||
+		mustString(created[0]["launchConfig"]) != `{"agentArgs":"--dangerously-skip-permissions","agentEnv":{}}` {
+		t.Fatalf("开终端: %v", created)
+	}
+	must(t, s.createSession("ag-app-22222222", root, command, 120, 40))
+	f.mu.Lock()
+	created = f.created
+	f.mu.Unlock()
+	if len(created) != 2 || created[1]["launchConfig"] != nil || created[1]["launchAgent"] != nil || !s.tmuxHas("ag-app-22222222") {
+		t.Fatalf("老版本: %v", created)
 	}
 }
 

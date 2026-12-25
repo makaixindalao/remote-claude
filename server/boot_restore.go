@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"log"
@@ -201,12 +202,41 @@ func (s *Server) restoreChats() {
 			defer func() { <-sem; wg.Done() }()
 			if err := s.restoreChat(name, c); err != nil {
 				log.Printf("对话 %s 没续上（%s）: %v", name, c.Cwd, err)
+				if s.keepAsleep(name, c) {
+					log.Printf("对话 %s 先休眠着，发消息时再接（权限模式 %s）", name, cmp.Or(c.Mode, "默认"))
+				}
 				return
 			}
 			log.Printf("续上了对话 %s（%s）", name, c.Cwd)
 		}()
 	}
 	wg.Wait()
+}
+
+// keepAsleep：开机时没续上的（刚开机网络、代理还没通，agy 连不上就超时）留在侧栏里睡着，发消息时照原样再接，
+// 模型 / effort / 权限模式都还是重启前的。不留的话这条就没了，只剩 Orca 自己续的那个，权限模式不一定对。
+// 不留的：目录不在项目里了、会话记录找不到了（再接也接不上），同一个会话已经在别处开着
+func (s *Server) keepAsleep(name string, c openChat) bool {
+	project := s.projectOf(c.Cwd)
+	if project == "" || c.SessionID == "" || !validTmuxName(name) || s.tmuxHas(name) {
+		return false
+	}
+	path, _ := s.projectPath(project)
+	if _, ok := s.findSession(path, c.Agent, c.SessionID); !ok {
+		return false
+	}
+	if other := s.runningTmux(c.Agent, c.SessionID); other != "" && other != name {
+		return false
+	}
+	now := time.Now().UnixMilli()
+	st := agentState{Agent: c.Agent, SessionID: c.SessionID, Cwd: c.Cwd, Status: "idle", Model: c.Model, Effort: c.Effort,
+		Mode: c.Mode, Title: c.Title, Name: c.Name, Since: now, ModelAt: now, EffortAt: now, Asleep: now}
+	if c.Ultracode {
+		st.Ultracode, st.UltracodeAt = "on", now
+	}
+	st.Transcript = s.transcriptPath(st) // 睡着的时候页面上的记录从会话文件读
+	s.status.update(name, true, func(a *agentState) { *a = st })
+	return true
 }
 
 // restoreChat：按记下的样子再起一遍，还用原来的 tmux 会话名（页面上开着的对话页、分栏接着能用）

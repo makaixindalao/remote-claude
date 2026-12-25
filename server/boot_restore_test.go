@@ -198,3 +198,60 @@ for line in sys.stdin:
 		t.Errorf("又要续: %+v", again.todo)
 	}
 }
+
+// 开机时没续上的（网络还没通，CLI 起不来）：留着休眠，权限模式照旧，之后能照原样接上；
+// 会话记录没了的、同一个会话已经在别处开着的不留
+func TestRestoreFailedKeepsAsleep(t *testing.T) {
+	if _, err := exec.LookPath("tmux"); err != nil {
+		t.Skip("没有 tmux")
+	}
+	if machineBootID() == "" {
+		t.Skip("拿不到开机 ID")
+	}
+	tmuxTmp(t)
+	state := t.TempDir()
+	t.Setenv("RCWEB_STATE_DIR", state)
+	root, claudeDir := t.TempDir(), t.TempDir()
+	proj := filepath.Join(root, "app")
+	must(t, os.MkdirAll(proj, 0o755))
+	bin := filepath.Join(t.TempDir(), "claude")
+	must(t, os.WriteFile(bin, []byte("#!/bin/sh\necho 'network is unreachable' >&2\nexit 1\n"), 0o755))
+	const sid, busy = "11111111-2222-4333-8444-555555555555", "22222222-2222-4333-8444-555555555555"
+	sessDir := filepath.Join(claudeDir, "projects", mangle(proj))
+	must(t, os.MkdirAll(sessDir, 0o755))
+	for _, id := range []string{sid, busy} {
+		must(t, os.WriteFile(filepath.Join(sessDir, id+".jsonl"),
+			[]byte(`{"type":"user","sessionId":"`+id+`","cwd":"`+proj+`","message":{"role":"user","content":"修一下登录页"}}`+"\n"), 0o600))
+	}
+	open := func(id, mode string) openChat {
+		return openChat{Agent: agentClaude, SessionID: id, Cwd: proj, Model: "opus[1m]", Effort: "xhigh", Mode: mode, Title: "修一下登录页"}
+	}
+	data, _ := json.Marshal(openChats{Boot: "before-reboot", Chats: map[string]openChat{
+		"cc-app-11111111": open(sid, "bypassPermissions"),
+		"cc-app-22222222": open(busy, "bypassPermissions"),
+		"cc-app-33333333": open("33333333-2222-4333-8444-555555555555", "plan"), // 说过话但会话记录没了
+	}})
+	must(t, os.WriteFile(filepath.Join(state, "open-chats.json"), data, 0o600))
+	s := newServer(&Config{Root: root, Projects: []string{"app"}, ClaudeDir: claudeDir, ClaudeBin: bin, TmuxBin: "tmux", Password: "x"})
+	defer s.native.shutdownAll()
+	defer s.tmux("kill-server").Run()
+	must(t, s.tmux("new-session", "-d", "-s", "other-1", "-c", proj, "sleep 300").Run())
+	s.status.update("other-1", true, func(a *agentState) {
+		*a = agentState{Agent: agentClaude, SessionID: busy, Cwd: proj, Status: "idle"}
+	})
+
+	s.restoreChats()
+
+	a, ok := s.status.get("cc-app-11111111")
+	if !ok || a.Asleep == 0 || a.SessionID != sid || a.Mode != "bypassPermissions" || a.Model != "opus[1m]" || a.Effort != "xhigh" {
+		t.Fatalf("没续上的要留着休眠、权限照旧: %+v", a)
+	}
+	if c := openChatOf(a); c.Mode != "bypassPermissions" || c.SessionID != sid {
+		t.Errorf("再接的时候用的: %+v", c)
+	}
+	for _, name := range []string{"cc-app-22222222", "cc-app-33333333"} {
+		if a, ok := s.status.get(name); ok {
+			t.Errorf("%s 不该留: %+v", name, a)
+		}
+	}
+}

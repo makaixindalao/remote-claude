@@ -11,6 +11,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -639,7 +640,17 @@ func (o *orcaHub) create(s *Server, name, dir, command string) error {
 	if launch.shell != "" {
 		params["shell"] = launch.shell
 	}
+	if agent, cfg := orcaLaunchConfig(command); agent != "" {
+		params["launchAgent"], params["launchConfig"] = agent, cfg
+	}
 	err = o.call("terminal.create", params, &res, 30*time.Second)
+	if oe := (*orcaError)(nil); errors.As(err, &oe) && oe.Code == "invalid_argument" && params["launchConfig"] != nil {
+		// 这个版本的 Orca 不认这两样（参数没过校验，终端还没建）：不带着再开一次，只是它以后自己恢复时不带权限
+		log.Printf("Orca 不收 %s 的启动参数，不带着开: %v", name, err)
+		delete(params, "launchAgent")
+		delete(params, "launchConfig")
+		err = o.call("terminal.create", params, &res, 30*time.Second)
+	}
 	if err != nil || res.Terminal.Handle == "" || res.Terminal.PtyID == "" {
 		_ = os.Remove(script)
 		return cmp.Or(err, errors.New("Orca 没给终端句柄"))
@@ -659,6 +670,75 @@ func (o *orcaHub) create(s *Server, name, dir, command string) error {
 		o.pidStore.set(r.PtyID, r.Incarnation, t.pid)
 	}
 	return nil
+}
+
+// orcaAgents：各 CLI 在 Orca 里叫什么，管权限的参数是哪些（flags 单独一个词，pairs 后面还跟一个值）
+var orcaAgents = map[string]struct {
+	id           string
+	flags, pairs []string
+}{
+	agentClaude:   {"claude", []string{"--dangerously-skip-permissions", "--allow-dangerously-skip-permissions"}, []string{"--permission-mode"}},
+	agentCodex:    {"codex", []string{"--dangerously-bypass-approvals-and-sandbox", "--approve-for-me"}, []string{"-s", "-a"}},
+	agentAgy:      {"antigravity", []string{"--dangerously-skip-permissions"}, []string{"--mode"}},
+	agentGrok:     {"grok", []string{"--always-approve"}, nil},
+	agentOmp:      {"omp", []string{"--yolo"}, []string{"--approval-mode"}},
+	agentOpencode: {"opencode", []string{"--auto"}, nil},
+	agentDsh:      {"dsh", nil, nil}, // 权限在环境变量 DSH_PERMISSION_MODE 里
+}
+
+// orcaLaunchConfig：从 rcweb 拼的命令里挑出「哪个 CLI、带什么权限起的」，开终端时一起告诉 Orca。
+//
+// Orca 重启、机器重启以后会自己把标签页里的对话续上，用的是它记着的启动参数。rcweb 的命令藏在脚本里（exec sh …），
+// 它看不到，记的就是空的：除了 claude（会话自己报权限模式），一律不带参数续 —— 原来全都不问的 agy / codex，
+// 断开再回来就变成每一步都要点同意，而且空参数会被它存下来，以后每次都这样。
+//
+// 只给权限相关的：模型、会话 ID、hooks 不给（会话 ID Orca 自己加；hooks 的设置有好几 KB）。认不出是哪个 CLI 就返回空
+func orcaLaunchConfig(command string) (agent string, cfg map[string]any) {
+	words, err := shWords(command)
+	if err != nil {
+		return "", nil
+	}
+	env := map[string]string{}
+	if len(words) > 0 && words[0] == "env" {
+		words = words[1:]
+		for len(words) > 0 {
+			if words[0] == "-u" && len(words) > 1 {
+				words = words[2:]
+				continue
+			}
+			k, v, ok := strings.Cut(words[0], "=")
+			if !ok || k == "" || strings.ContainsAny(k, `\/: `) {
+				break
+			}
+			switch k { // 别的环境变量里可能有密钥，Orca 是明文存的
+			case "IS_SANDBOX", "DSH_PERMISSION_MODE":
+				env[k] = v
+			}
+			words = words[1:]
+		}
+	}
+	if len(words) == 0 {
+		return "", nil
+	}
+	kind, _ := agentOfArgs("", words)
+	if cliName(filepath.Base(words[0])) == "reclaude" { // 包着 claude 的壳，扫进程时看的是它底下的 claude
+		kind = agentClaude
+	}
+	a, ok := orcaAgents[kind]
+	if !ok {
+		return "", nil
+	}
+	var perm []string
+	for i := 1; i < len(words); i++ {
+		switch w := words[i]; {
+		case slices.Contains(a.flags, w):
+			perm = append(perm, w)
+		case slices.Contains(a.pairs, w) && i+1 < len(words):
+			perm = append(perm, w, words[i+1])
+			i++
+		}
+	}
+	return a.id, map[string]any{"agentArgs": strings.Join(perm, " "), "agentEnv": env}
 }
 
 // setTermLocked：换一张新表（list 给出去的表别人还在读，不能原地改）。t 是 nil 就是去掉
