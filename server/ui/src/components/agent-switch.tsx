@@ -96,7 +96,7 @@ export function AgentSwitch({ agents, value, onChange, className }: { agents: Ag
               on ? 'text-foreground' : 'text-muted-foreground hover:bg-foreground/5 hover:text-foreground',
             )}
           >
-            <AgentMark agent={a} className={cn('transition-[opacity,filter] duration-200', !on && 'opacity-60 saturate-50')} />
+            <AgentMark agent={a} className={cn('transition-opacity duration-200', !on && 'opacity-80')} />
             <span className="truncate">{agentLabel[a]}</span>
             {!hasChat(a) && <SquareTerminalIcon className="size-3.5 shrink-0 opacity-70" aria-hidden />}
           </button>
