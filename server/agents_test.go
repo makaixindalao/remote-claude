@@ -2,8 +2,11 @@ package main
 
 import (
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -176,5 +179,93 @@ func TestOwnedBy(t *testing.T) {
 		if got := ownedBy(cwd, paths); got != want {
 			t.Errorf("%s: got %q, want %q", cwd, got, want)
 		}
+	}
+}
+
+func TestAgentToggleAPI(t *testing.T) {
+	dir := t.TempDir()
+	binDir := filepath.Join(dir, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fakeDsh := filepath.Join(binDir, "dsh")
+	fakeOpencode := filepath.Join(binDir, "opencode")
+	for _, p := range []string{fakeDsh, fakeOpencode} {
+		if err := os.WriteFile(p, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("RCWEB_STATE_DIR", filepath.Join(dir, "state"))
+	s := newServer(&Config{
+		Root:        dir,
+		ClaudeBin:   "/nonexistent-claude",
+		CodexBin:    "/nonexistent-codex",
+		GrokBin:     "/nonexistent-grok",
+		AgyBin:      "/nonexistent-agy",
+		OmpBin:      "/nonexistent-omp",
+		OpencodeBin: fakeOpencode,
+		DshBin:      fakeDsh,
+		DshTuiBin:   fakeDsh,
+		Password:    "test",
+	})
+
+	// 1. 初始状态：已安装的 claude / opencode / dsh 均启用
+	rec := httptest.NewRecorder()
+	s.handleAgentsGet(rec, httptest.NewRequest(http.MethodGet, "/api/agents", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/agents status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var got struct {
+		Agents    []AgentStatusEntry `json:"agents"`
+		Available []string           `json:"available"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Agents) != len(allAgents) {
+		t.Fatalf("expected %d agents in inventory, got %d", len(allAgents), len(got.Agents))
+	}
+	if !slices.Equal(got.Available, []string{agentClaude, agentOpencode, agentDsh}) {
+		t.Fatalf("unexpected initial available: %v", got.Available)
+	}
+
+	// 2. 尝试关闭 claude 应被拒绝
+	rec = httptest.NewRecorder()
+	s.handleAgentsSave(rec, httptest.NewRequest(http.MethodPost, "/api/agents", strings.NewReader(`{"agent":"claude","enabled":false}`)))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when disabling claude, got %d", rec.Code)
+	}
+
+	// 3. 关闭 opencode：available 立即移除 opencode，settings.json 持久化
+	rec = httptest.NewRecorder()
+	s.handleAgentsSave(rec, httptest.NewRequest(http.MethodPost, "/api/agents", strings.NewReader(`{"agent":"opencode","enabled":false}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("disable opencode failed: %d %s", rec.Code, rec.Body.String())
+	}
+	got = struct {
+		Agents    []AgentStatusEntry `json:"agents"`
+		Available []string           `json:"available"`
+	}{}
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(got.Available, []string{agentClaude, agentDsh}) {
+		t.Fatalf("expected [claude dsh] after disabling opencode, got %v", got.Available)
+	}
+
+	// 重新加载 settingsStore 验证持久化
+	reloaded := newSettingsStore(filepath.Join(dir, "state"))
+	if !slices.Equal(reloaded.get().DisabledAgents, []string{agentOpencode}) {
+		t.Fatalf("DisabledAgents not persisted: %v", reloaded.get().DisabledAgents)
+	}
+
+	// 4. 重新启用 opencode
+	rec = httptest.NewRecorder()
+	s.handleAgentsSave(rec, httptest.NewRequest(http.MethodPost, "/api/agents", strings.NewReader(`{"agent":"opencode","enabled":true}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("enable opencode failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if !slices.Equal(s.availableAgents(), []string{agentClaude, agentOpencode, agentDsh}) {
+		t.Fatalf("expected opencode re-enabled, got %v", s.availableAgents())
 	}
 }

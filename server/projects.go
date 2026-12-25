@@ -64,6 +64,7 @@ type SessionInfo struct {
 	Archived bool   `json:"archived,omitempty"`
 	Status   string `json:"status,omitempty"` // 正在终端里跑时的状态（hooks 报的，见 agent_status.go）
 	Tmux     string `json:"tmux,omitempty"`   // 跑在哪个 tmux 会话里
+	Via      string `json:"via,omitempty"`    // 原生协议标识（acp / stream / app-server / orca-chat），供会话页决定「在终端里继续」还是「接回终端」
 	path     string // claude / codex：会话文件；grok：会话目录；agy：会话库（<id>.db）
 }
 
@@ -130,6 +131,11 @@ func (s *Server) projectList() []projRef {
 	for _, oc := range s.opencodeAll() {
 		if oc.cwd != "" {
 			set[oc.cwd] = true
+		}
+	}
+	for _, ds := range s.dshAll() {
+		if ds.cwd != "" {
+			set[ds.cwd] = true
 		}
 	}
 	// worktree / 克隆里开的换成主仓库，再按深浅排
@@ -269,6 +275,9 @@ func (s *Server) projects() []Project {
 	for _, oc := range s.opencodeAll() {
 		count(agentOpencode, oc.id, oc.cwd, oc.mtime)
 	}
+	for _, ds := range s.dshAll() {
+		count(agentDsh, ds.id, ds.cwd, ds.mtime)
+	}
 	return out
 }
 
@@ -352,6 +361,13 @@ func (s *Server) listSessions(projectPath string) []SessionInfo {
 	for _, oc := range s.opencodeAll() {
 		if p, wt := s.owner(oc.cwd, paths); p == projectPath {
 			info := s.opencodeInfo(oc)
+			info.Worktree = wt
+			out = append(out, info)
+		}
+	}
+	for _, ds := range s.dshAll() {
+		if p, wt := s.owner(ds.cwd, paths); p == projectPath {
+			info := s.dshInfo(ds)
 			info.Worktree = wt
 			out = append(out, info)
 		}
@@ -473,6 +489,17 @@ func (s *Server) findSession(projectPath, agent, id string) (info SessionInfo, o
 				return info, true
 			}
 		}
+	case agentDsh:
+		for _, ds := range s.dshAll() {
+			if ds.id != id {
+				continue
+			}
+			if p, wt := s.owner(ds.cwd, refPaths(s.projectList())); p == projectPath {
+				info := s.dshInfo(ds)
+				info.Worktree = wt
+				return info, true
+			}
+		}
 	}
 	return SessionInfo{}, false
 }
@@ -490,6 +517,8 @@ func sessionEntries(info SessionInfo, limit int) ([]Entry, bool, error) {
 		return readOmpEntries(info.path, limit)
 	case agentOpencode:
 		return readOpencodeEntries(info, limit)
+	case agentDsh:
+		return readDshEntries(info.path, limit)
 	}
 	return readEntries(info.path, limit)
 }
@@ -696,6 +725,9 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
 	}
 	if run, ok := s.status.bySession()[info.ID]; ok {
 		info.Status, info.Tmux = run.Status, run.Tmux
+		if a, ok := s.status.get(run.Tmux); ok {
+			info.Via = s.chatVia(run.Tmux, a)
+		}
 	}
 	s.writeSession(w, r, info) // 带 ETag 和服务端缓存，见 session_cache.go
 }

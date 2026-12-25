@@ -48,6 +48,7 @@ var codexRolloutRe = regexp.MustCompile(`^rollout-.*-([0-9a-fA-F]{8}-[0-9a-fA-F]
 const scanTTL = 2 * time.Second
 
 func (s *Server) codexSessionsDir() string { return filepath.Join(s.cfg.CodexDir, "sessions") }
+func (s *Server) codexArchivedDir() string { return filepath.Join(s.cfg.CodexDir, "archived_sessions") }
 
 // codexAll：全部（非子代理的）codex 会话。返回副本，调用方拿去用不用加锁
 func (s *Server) codexAll() []codexFile {
@@ -141,6 +142,54 @@ func (s *Server) codexByID(id string) (codexFile, bool) {
 		}
 	}
 	return codexFile{}, false
+}
+
+// codexFindForProject 在指定项目归属下按完整线程 ID 查找主线程 rollout（支持活跃 sessions/ 与 archived_sessions/），
+// 严格排除 subagent（f.skip）并校验目录归属，防止跨项目恢复或误把子线程当主对话。
+func (s *Server) codexFindForProject(projectPath, id string) (codexFile, bool, bool) {
+	id = strings.ToLower(strings.TrimSpace(id))
+	if !sessionIDRe.MatchString(id) || projectPath == "" {
+		return codexFile{}, false, false
+	}
+	refs := refPaths(s.projectList())
+	belongs := func(f codexFile) bool {
+		if f.skip || f.cwd == "" {
+			return false
+		}
+		p, _ := s.owner(f.cwd, refs)
+		return p == projectPath
+	}
+	if f, ok := s.codexByID(id); ok && belongs(f) {
+		return f, false, true
+	}
+	// 查 Codex 原生 archived_sessions/（归档线程 rollout 被 Codex 移至该目录，可能平铺或按年/月/日嵌套）
+	archRoot := s.codexArchivedDir()
+	var found codexFile
+	var okFound bool
+	_ = filepath.WalkDir(archRoot, func(path string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		mm := codexRolloutRe.FindStringSubmatch(d.Name())
+		if mm == nil || !strings.EqualFold(mm[1], id) {
+			return nil
+		}
+		fi, err := d.Info()
+		if err != nil {
+			return nil
+		}
+		f := codexFile{path: path, id: id, mtime: fi.ModTime().UnixMilli(), size: fi.Size()}
+		readCodexMeta(&f)
+		if belongs(f) {
+			found, okFound = f, true
+			return filepath.SkipAll
+		}
+		return nil
+	})
+	if okFound {
+		return found, true, true
+	}
+	return codexFile{}, false, false
 }
 
 // codexChildren：某个主会话派出去的全部子代理 rollout，按创建时间排序

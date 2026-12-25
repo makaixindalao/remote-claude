@@ -66,6 +66,8 @@ type Settings struct {
 	WorkflowProjects         map[string]*WorkflowPresetConfig `json:"workflowProjects,omitempty"`
 	// AGY 无头只读模式（plan）下用户永久放行的额外命令前缀（全局生效，见 workflow_runner.go / workflow_store.go）
 	WorkflowAgyAllowCommands []string `json:"workflowAgyAllowCommands,omitempty"`
+	// 在设置页手动关闭的 CLI（仅隐藏新对话 / 工作流 / 默认设置入口，不影响已有会话与运行中对话；claude 不可关闭）
+	DisabledAgents []string `json:"disabledAgents,omitempty"`
 }
 
 type settingsStore struct {
@@ -99,6 +101,9 @@ func cloneWorkflowSettings(s Settings) Settings {
 	}
 	if s.WorkflowAgyAllowCommands != nil {
 		s.WorkflowAgyAllowCommands = append([]string(nil), s.WorkflowAgyAllowCommands...)
+	}
+	if s.DisabledAgents != nil {
+		s.DisabledAgents = append([]string(nil), s.DisabledAgents...)
 	}
 	return s
 }

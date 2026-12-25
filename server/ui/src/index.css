@@ -130,6 +130,7 @@
     --rc-agent-agy: oklch(0.5 0.15 355);
     --rc-agent-omp: oklch(0.47 0.105 172);
     --rc-agent-opencode: oklch(0.49 0.14 264);
+    --rc-agent-dsh: oklch(0.49 0.145 212);
     --rc-tool-bash: oklch(0.51 0.14 355);
     --rc-tool-edit: oklch(0.51 0.09 175);
     --rc-tool-read: oklch(0.51 0.09 240);
@@ -191,6 +192,7 @@
     --rc-agent-agy: oklch(0.76 0.12 355);
     --rc-agent-omp: oklch(0.76 0.115 172);
     --rc-agent-opencode: oklch(0.75 0.125 264);
+    --rc-agent-dsh: oklch(0.75 0.125 212);
     --rc-tool-bash: oklch(0.76 0.11 355);
     --rc-tool-edit: oklch(0.77 0.09 175);
     --rc-tool-read: oklch(0.77 0.09 240);

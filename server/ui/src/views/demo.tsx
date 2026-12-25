@@ -303,6 +303,7 @@ const SESSIONS: { title: string; status: AgentStatus; project: string; agent: Ag
   { title: '修复登录超时', status: 'running', project: 'demo-apis', agent: 'codex' },
   { title: '排查异步流卡顿', status: 'running', project: 'tool/remote-claude', agent: 'omp' },
   { title: '补全 OpenCode 权限卡片', status: 'waiting', project: 'dev-tools', agent: 'opencode' },
+  { title: '接入 DSH ACP 流式通道', status: 'running', project: 'tool/remote-claude', agent: 'dsh' },
   { title: '跑一遍全量测试', status: 'background', project: 'demo-apis', agent: 'agy' },
   { title: '升级依赖', status: 'done', project: 'tool/remote-claude', agent: 'claude' },
   { title: '清理旧分支', status: 'error', project: 'rk3568_linux_sdk', agent: 'grok' },

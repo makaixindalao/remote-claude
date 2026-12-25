@@ -775,6 +775,23 @@ func (n *orcaNames) get(ptyID string) (string, bool) {
 	return e.Name, ok && e.Name != ""
 }
 
+func (n *orcaNames) has(name string) bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	for _, e := range n.M {
+		if e.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
+// unsure：这个对话开在 Orca 里，而 Orca 这会儿问不到（在更新、刚重启、临时报错）：终端多半还活着，
+// 不能当成没有终端 —— 标成休眠、另起进程续上，同一个会话就有两个进程在写
+func (o *orcaHub) unsure(name string) bool {
+	return o != nil && o.names != nil && o.names.has(name) && !o.up()
+}
+
 func (n *orcaNames) set(ptyID, name string) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -1075,8 +1092,16 @@ func (s *Server) createSession(name, dir, command string, cols, rows int) error 
 	return s.tmuxCreate(name, dir, command, cols, rows)
 }
 
-// killSession：关掉一个会话：tmux 的 kill-session，Orca 的让 Orca 关终端
+// killSession：关掉一个会话：tmux 的 kill-session，Orca 的让 Orca 关终端，原生协议对话直接关闭连接
 func (s *Server) killSession(name string) error {
+	if s.acp.owned(name) {
+		s.acp.closeChat(name)
+		return nil
+	}
+	if s.native.owned(name) {
+		s.native.closeChat(name)
+		return nil
+	}
 	if t, ok := s.orca.term(name); ok {
 		return s.orca.close(t)
 	}

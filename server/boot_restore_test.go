@@ -106,11 +106,23 @@ func TestRestoreChats(t *testing.T) {
 	proj := filepath.Join(root, "app")
 	must(t, os.MkdirAll(proj, 0o755))
 
-	// 假 claude：参数写到 <pid>.args（exec 了 sleep，pid 就是窗格的），画出输入框，然后挂着
+	// 假 claude（原生 stream-json 协议）：参数写到 <pid>.args，响应 initialize 后保持常驻
 	argsDir := t.TempDir()
 	bin := filepath.Join(t.TempDir(), "claude")
-	must(t, os.WriteFile(bin, []byte("#!/bin/sh\nfor a; do printf '%s\\n' \"$a\"; done > \""+argsDir+"\"/$$.args\n"+
-		"printf '%s\\n' '────────────────────' '❯ '\nexec sleep 300\n"), 0o755))
+	must(t, os.WriteFile(bin, []byte(`#!/usr/bin/env python3
+import json, os, sys
+with open(`+dshJSONStr(argsDir)+` + "/" + str(os.getpid()) + ".args", "w") as f:
+    f.write("\n".join(sys.argv[1:]) + "\n")
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    if msg.get("type") == "control_request":
+        rid = msg.get("request_id", "")
+        sys.stdout.write(json.dumps({"type": "control_response", "response": {"subtype": "success", "request_id": rid, "response": {"models": [], "commands": []}}}) + "\n")
+        sys.stdout.flush()
+`), 0o755))
 
 	const sid = "11111111-2222-4333-8444-555555555555"
 	sessDir := filepath.Join(claudeDir, "projects", mangle(proj))
@@ -128,6 +140,7 @@ func TestRestoreChats(t *testing.T) {
 	must(t, os.WriteFile(filepath.Join(state, "open-chats.json"), data, 0o600))
 
 	s := newServer(&Config{Root: root, Projects: []string{"app"}, ClaudeDir: claudeDir, ClaudeBin: bin, TmuxBin: "tmux", Password: "x"})
+	defer s.native.shutdownAll()
 	defer s.tmux("kill-server").Run()
 	// 开机后 rcweb 起来之前已经有人开了的：不动它
 	must(t, s.tmux("new-session", "-d", "-s", "cc-up", "-c", proj, "sleep 300").Run())
@@ -135,7 +148,8 @@ func TestRestoreChats(t *testing.T) {
 	s.restoreChats()
 
 	args := func(name string) []string {
-		data, err := os.ReadFile(filepath.Join(argsDir, strconv.Itoa(s.panePid(name))+".args"))
+		st, _ := s.status.chat(name)
+		data, err := os.ReadFile(filepath.Join(argsDir, strconv.Itoa(st.Pid)+".args"))
 		if err != nil {
 			t.Fatalf("%s 没起: %v", name, err)
 		}

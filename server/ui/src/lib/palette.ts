@@ -11,6 +11,7 @@ export const agentColor: Record<Agent, string> = {
   agy: 'var(--rc-agent-agy)',
   omp: 'var(--rc-agent-omp)',
   opencode: 'var(--rc-agent-opencode)',
+  dsh: 'var(--rc-agent-dsh)',
 }
 
 // 状态文字（「运行中」「等你回答」…）的颜色；空闲、后台保持中性
@@ -43,6 +44,9 @@ export const modeColor: Record<string, string> = {
   yolo: 'var(--rc-error)',
   // opencode 的三档（lib/agents.ts）：plan 复用青绿，auto 在 Composer 里由 dangerMode 覆盖为 --rc-error
   build: 'var(--muted-foreground)',
+  // dsh（ACP）的三档（lib/agents.ts）：read-only 复用青绿
+  'workspace-write': 'var(--rc-mode-edits)',
+  'danger-full-access': 'var(--rc-error)',
 }
 
 // 工具按类型上色：只给图标和卡片左边线，正文保持中性

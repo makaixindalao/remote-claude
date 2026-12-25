@@ -61,6 +61,7 @@ type Data = {
   // 归档能撤销、结束了能接着说，都直接做；只有删除和正干到一半的（status 是 running）先问一句
   closeChat: (t: Pick<TmuxSession, 'name' | 'title' | 'agent' | 'status'>, how?: CloseHow) => Promise<boolean>
   closeTerminal: (t: Pick<TmuxSession, 'name' | 'command' | 'agent' | 'idle'>) => Promise<boolean>
+  setAvailableAgents: (next: Agent[]) => void
 }
 
 const DataContext = createContext<Data | null>(null)
@@ -73,6 +74,7 @@ const trashHome: Record<Agent, string> = {
   agy: '~/.gemini/antigravity-cli',
   omp: '~/.omp/agent',
   opencode: '~/.local/share/opencode',
+  dsh: '~/.dsh',
 }
 const trashNote = (agent: Agent) => `${trashHome[agent]}/.rcweb-trash/，还能找回来${agent === 'claude' ? '；rcsync 会把删除同步到另一端' : ''}。`
 const expandedKey = () => hostKey('rcweb.expanded')
@@ -184,20 +186,24 @@ export function DataProvider({ children }: { children: ReactNode }) {
     [],
   )
 
+  const setAvailableAgents = useCallback((next: Agent[]) => {
+    const normalized: Agent[] = next.length ? next.map(agentOf) : ['claude']
+    setAgents((old) => (old.length === normalized.length && old.every((a, i) => a === normalized[i]) ? old : normalized))
+  }, [])
+
   // 这台机器装了哪些 CLI、叫什么：随周期刷新 / 切回前台同步拉一次，节点升级或新装 CLI 后不用手动刷新页面
   const refreshMe = useCallback(
     () =>
       api<{ agents?: string[]; name?: string; root?: string }>('/api/me')
         .then((me) => {
           if (me.agents?.length) {
-            const next = me.agents.map(agentOf)
-            setAgents((old) => (old.length === next.length && old.every((a, i) => a === next[i]) ? old : next))
+            setAvailableAgents(me.agents.map(agentOf))
           }
           if (me.name) setName(me.name)
           if (me.root) setRoot(me.root)
         })
         .catch(() => {}),
-    [],
+    [setAvailableAgents],
   )
 
   const refresh = useCallback(async () => {
@@ -546,6 +552,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
       renameSession,
       closeChat,
       closeTerminal,
+      setAvailableAgents,
     }),
     [
       projects,
@@ -577,6 +584,7 @@ export function DataProvider({ children }: { children: ReactNode }) {
       renameSession,
       closeChat,
       closeTerminal,
+      setAvailableAgents,
     ],
   )
   return (

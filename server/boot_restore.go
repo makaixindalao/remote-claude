@@ -85,6 +85,8 @@ func restorable(name string, a agentState) bool {
 		return strings.HasPrefix(name, "om-") && a.SessionID != "" && a.Cwd != ""
 	case agentOpencode:
 		return strings.HasPrefix(name, "oc-") && a.SessionID != "" && a.Cwd != ""
+	case agentDsh:
+		return strings.HasPrefix(name, "ds-") && a.SessionID != "" && a.Cwd != ""
 	}
 	return false
 }
@@ -221,10 +223,29 @@ func (s *Server) restoreChat(name string, c openChat) error {
 	if o.SessionID != "" {
 		path, _ := s.projectPath(project)
 		if _, ok := s.findSession(path, o.Agent, o.SessionID); !ok {
-			if scannedAgent(o.Agent) {
+			if acpChatAgent(o.Agent) {
+				if s.acpSessionOnDisk(o.Agent, o.SessionID) {
+					// 已落盘但尚未产出首条用户消息（如空会话被休眠/重启）：保留 SID 原地 resume
+				} else if c.Title == "" {
+					// 尚未落盘任何消息的空 ACP 会话：沿用原 name 干净重开
+					o.SessionID = ""
+				} else {
+					return errors.New("找不到会话记录")
+				}
+			} else if nativeStreamAgent(o.Agent) {
+				if _, ok := s.resolveNativeSession(path, o.Agent, o.SessionID); ok {
+					// 已落盘（含 Codex archived_sessions 或尚未产出首条用户消息的空会话）：保留 SID 原地 resume
+				} else if c.Title == "" {
+					// 尚未落盘任何消息的空原生流会话：沿用原 name 干净重开
+					o.SessionID = ""
+				} else {
+					return errors.New("找不到会话记录")
+				}
+			} else if scannedAgent(o.Agent) {
 				return errors.New("找不到会话记录")
+			} else {
+				o.SessionID = "" // 还没说过话，没有会话记录：起个空的
 			}
-			o.SessionID = "" // 还没说过话，没有会话记录：起个空的
 		}
 	}
 	// 记下的是 hooks / 状态栏报的，起的时候不认就用默认的，别因为这个续不上

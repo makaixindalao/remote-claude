@@ -54,7 +54,7 @@ func (s *Server) archiveUnused(list []TmuxSession, now int64) {
 		if !ok || !stopped(a.Status) || max(a.Since, a.Seen) > t.Used {
 			continue
 		}
-		if err := s.tmux("kill-session", "-t", "="+t.Name).Run(); err != nil {
+		if err := s.killSession(t.Name); err != nil {
 			log.Printf("自动归档对话 %s 失败: %v", t.Name, err)
 			continue
 		}

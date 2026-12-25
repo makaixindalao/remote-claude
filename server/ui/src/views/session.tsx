@@ -171,11 +171,19 @@ export function SessionView({ project, id, agent: agentParam }: { project: strin
                 <PencilIcon /> 重命名
               </DropdownMenuItem>
               {s.tmux && s.status && hasChat(agent) && (
-                <DropdownMenuItem asChild>
-                  <a href={href.term(s.tmux, { mode: 'attach' })}>
-                    <SquareTerminalIcon /> 接回终端
-                  </a>
-                </DropdownMenuItem>
+                s.via && s.via !== 'orca-chat' ? (
+                  <DropdownMenuItem asChild>
+                    <a href={href.term(s.tmux, { project, mode: agent, resume: id })}>
+                      <SquareTerminalIcon /> 在终端里继续
+                    </a>
+                  </DropdownMenuItem>
+                ) : !s.via ? (
+                  <DropdownMenuItem asChild>
+                    <a href={href.term(s.tmux, { mode: 'attach' })}>
+                      <SquareTerminalIcon /> 接回终端
+                    </a>
+                  </DropdownMenuItem>
+                ) : null
               )}
               <DropdownMenuItem onClick={toggleArchive}>
                 {s.archived ? <ArchiveRestoreIcon /> : <ArchiveIcon />}

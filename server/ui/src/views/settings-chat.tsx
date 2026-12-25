@@ -1,23 +1,26 @@
-import { useEffect, useState, type ReactNode } from 'react'
-import { TriangleAlertIcon } from 'lucide-react'
+import { useCallback, useEffect, useState, type ReactNode } from 'react'
+import { RefreshCwIcon, TriangleAlertIcon } from 'lucide-react'
 import { toast } from 'sonner'
+import { AgentMark } from '@/components/agent-mark'
+import { Button } from '@/components/ui/button'
 import { Select, SelectContent, SelectItem, SelectSeparator, SelectTrigger, SelectValue } from '@/components/ui/select'
+import { Skeleton } from '@/components/ui/skeleton'
+import { Switch } from '@/components/ui/switch'
 import { effectiveEffort, modeText, optionHint } from '@/components/composer'
 import { MoreModelsItem, useModelSelect } from '@/components/model-options'
 import { SettingsSection as Section } from '@/components/settings-section'
 import { useCatalog } from '@/hooks/use-catalog'
 import { useData } from '@/hooks/use-data'
 import { agentLabel, agentModes, dangerMode, hasChat, modeHint, type Agent } from '@/lib/agents'
-import { api, type Catalog, type ChatChoice, type ChatPrefs } from '@/lib/api'
+import { api, type AgentsConfigResp, type AgentStatusEntry, type Catalog, type ChatChoice, type ChatPrefs } from '@/lib/api'
 import { modelName, optionName, sameModel } from '@/lib/models'
 import { EFFORT_BY_MODEL, newChatSettings, saveDefaults, useChatPrefs, type Settings } from '@/lib/prefs'
 import { cn } from '@/lib/utils'
 import { ArchiveUnusedSetting } from '@/views/settings-archive'
 import { Field } from '@/views/settings-rc'
 
-// 设置页的「对话」一页：新对话一开始用什么模型 / effort / 权限模式，各支持网页对话的 CLI 各一份（装了才有它那份；grok 只开终端）。
-// 每一项都可以选「和上次一致」—— 跟着上次在输入框里选的走。都存在 VPS 上（见 ../../prefs.go），手机和电脑共用。
-// 下面还有两项：权限确认等多久没人处理就自动同意（见 ../../tui_dialog.go），停着的对话多久没人用就自动归档（views/settings-archive.tsx）
+// 设置页的「对话」一页：支持的智能体开关（决定哪些已安装的 CLI 出现在新对话 / 工作流 / 默认设置中）、
+// 各支持网页对话的 CLI 默认模型 / effort / 权限模式、超时自动同意与自动归档。都存在 VPS 上（见 ../../prefs.go、../../agents.go）
 
 const LAST = '__last__' // Select 的选项值不能是空串，「和上次一致」用它代替
 // 触发器上显示的不是选中项的原文（「和上次一致 · Opus 5.5」这种），自己写一段；但还得套在 SelectValue 里 ——
@@ -25,21 +28,209 @@ const LAST = '__last__' // Select 的选项值不能是空串，「和上次一�
 // 少了它整个面板会飘到页面外面，点开像没反应（composer.tsx 那些用的是 popper，不用量）
 const CLAUDE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max']
 
+const AGENT_DESC: Record<Agent, string> = {
+  claude: '原生 stream-json 对话、工作流与终端',
+  codex: '原生 app-server 对话、工作流与终端',
+  grok: '仅限终端使用（无网页对话）',
+  agy: '原生 ACP 对话与工作流',
+  omp: '网页对话与原生 RPC 工作流',
+  opencode: '原生 ACP 对话与工作流',
+  dsh: 'DeepSeek Harness（dsh-tui），原生 ACP 对话与工作流',
+}
+
+const TRANSPORT_BADGE: Partial<Record<AgentStatusEntry['transport'], string>> = {
+  acp: 'ACP',
+  stream: 'stream-json',
+  'app-server': 'app-server',
+}
+
 export function ChatSettings() {
   const prefs = useChatPrefs()
   const { agents } = useData()
   const chatAgents: Agent[] = ['claude', ...agents.filter((a) => a !== 'claude' && hasChat(a))]
   return (
     <>
-      <p className="text-sm text-muted-foreground">
-        新对话一开始用什么。每一项都可以选「和上次一致」：跟着上次在输入框里选的走。开始以后在输入框下面照样能换。
-      </p>
+      <SupportedAgentsSetting />
+      <div className="space-y-1 border-t pt-8">
+        <h2 className="text-sm font-medium">新对话默认参数</h2>
+        <p className="text-xs text-muted-foreground">
+          以下仅列出已启用且支持网页对话的智能体。每一项都可以选「和上次一致」：跟着上次在输入框里选的走，开始以后在输入框下面照样能换。
+        </p>
+      </div>
       {chatAgents.map((a) => (
         <AgentDefaults key={a} agent={a} prefs={prefs?.[a]} loaded={!!prefs} />
       ))}
       <AutoApproveSetting agents={chatAgents} />
       <ArchiveUnusedSetting />
     </>
+  )
+}
+
+function SupportedAgentsSetting() {
+  const { setAvailableAgents } = useData()
+  const [items, setItems] = useState<AgentStatusEntry[] | null>(null)
+  const [error, setError] = useState('')
+  const [refreshing, setRefreshing] = useState(false)
+  const [saving, setSaving] = useState<Agent | ''>('')
+
+  const load = useCallback(
+    async (manual = false) => {
+      if (manual) setRefreshing(true)
+      try {
+        const res = await api<AgentsConfigResp>('/api/agents')
+        setItems(res.agents)
+        setError('')
+        if (res.available?.length) setAvailableAgents(res.available)
+      } catch (e) {
+        const msg = (e as Error).message
+        if (manual) toast.error(`检测失败：${msg}`)
+        else setError(msg)
+      } finally {
+        if (manual) setRefreshing(false)
+      }
+    },
+    [setAvailableAgents],
+  )
+
+  useEffect(() => {
+    void load()
+  }, [load])
+
+  async function toggle(item: AgentStatusEntry, enabled: boolean) {
+    if (!item.installed || item.locked || saving) return
+    const prev = items
+    setSaving(item.id)
+    setItems((cur) => cur?.map((x) => (x.id === item.id ? { ...x, enabled } : x)) ?? null)
+    try {
+      const res = await api<AgentsConfigResp>('/api/agents', { method: 'POST', body: { agent: item.id, enabled } })
+      setItems(res.agents)
+      if (res.available?.length) setAvailableAgents(res.available)
+    } catch (e) {
+      setItems(prev)
+      toast.error(`没存上：${(e as Error).message}`)
+    } finally {
+      setSaving('')
+    }
+  }
+
+  const installedCount = items ? items.filter((a) => a.installed).length : 0
+  const enabledCount = items ? items.filter((a) => a.installed && a.enabled).length : 0
+
+  return (
+    <Section
+      title="支持的智能体"
+      desc="控制这台机器上哪些已安装的 CLI 显示在新对话、工作流和下方默认设置中。关闭不会删除历史会话，也不中断正在运行的对话。"
+      action={
+        items && (
+          <div className="flex items-center gap-2">
+            <span className="text-xs tabular-nums text-muted-foreground">
+              已启用 {enabledCount} / {installedCount}
+            </span>
+            <Button
+              size="sm"
+              variant="ghost"
+              className="h-7 gap-1.5 px-2 text-xs text-muted-foreground hover:text-foreground"
+              disabled={refreshing}
+              onClick={() => void load(true)}
+            >
+              <RefreshCwIcon className={cn('size-3.5', refreshing && 'animate-spin')} />
+              <span>重新检测</span>
+            </Button>
+          </div>
+        )
+      }
+    >
+      {!items ? (
+        error ? (
+          <div className="flex items-center justify-between gap-3 rounded-xl border px-4 py-3 text-sm">
+            <span className="flex items-center gap-2 text-destructive">
+              <TriangleAlertIcon className="size-4 shrink-0" />
+              <span>读不到智能体列表：{error}</span>
+            </span>
+            <Button size="sm" variant="outline" onClick={() => void load(true)}>
+              重试
+            </Button>
+          </div>
+        ) : (
+          <div className="divide-y rounded-xl border">
+            {Array.from({ length: 5 }).map((_, i) => (
+              <div key={i} className="flex items-center justify-between gap-3 px-4 py-3">
+                <div className="flex items-center gap-3">
+                  <Skeleton className="size-6 rounded-md" />
+                  <div className="space-y-1.5">
+                    <Skeleton className="h-3.5 w-24" />
+                    <Skeleton className="h-3 w-52" />
+                  </div>
+                </div>
+                <Skeleton className="h-5.5 w-10 rounded-full" />
+              </div>
+            ))}
+          </div>
+        )
+      ) : (
+        <div className="divide-y rounded-xl border">
+          {items.map((item) => {
+            const active = item.installed && item.enabled
+            const toggleable = item.installed && !item.locked
+            const switchId = `agent-toggle-${item.id}`
+            const RowTag = toggleable ? 'label' : 'div'
+            return (
+              <RowTag
+                key={item.id}
+                {...(toggleable ? { htmlFor: switchId } : {})}
+                className={cn(
+                  'flex items-center justify-between gap-4 px-4 py-3 transition-colors duration-150',
+                  toggleable && 'cursor-pointer hover:bg-muted/40',
+                )}
+              >
+                <div className="flex min-w-0 items-center gap-3">
+                  <AgentMark
+                    agent={item.id}
+                    className={cn(
+                      'size-6 transition-[opacity,filter] duration-150',
+                      !item.installed ? 'opacity-35 grayscale' : !item.enabled && 'opacity-45 saturate-0',
+                    )}
+                  />
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                      <span className={cn('text-sm font-medium', !active && 'text-muted-foreground')}>{agentLabel[item.id]}</span>
+                      {item.locked && (
+                        <span className="rounded-md bg-muted px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground">核心</span>
+                      )}
+                      {item.installed && TRANSPORT_BADGE[item.transport] && (
+                        <span className="rounded-md bg-muted px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">
+                          {TRANSPORT_BADGE[item.transport]}
+                        </span>
+                      )}
+                      {item.installed && !item.chat && (
+                        <span className="rounded-md bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground">仅终端</span>
+                      )}
+                      {!item.installed && <span className="text-xs text-muted-foreground">未安装</span>}
+                    </div>
+                    <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
+                      <code className="font-mono text-[11px] text-foreground/75">{item.binary}</code>
+                      <span aria-hidden className="mx-1.5 text-muted-foreground/50">
+                        ·
+                      </span>
+                      <span>{item.installed ? AGENT_DESC[item.id] : '未在 PATH 中检测到，安装后点「重新检测」'}</span>
+                    </p>
+                  </div>
+                </div>
+                <Switch
+                  id={switchId}
+                  className="shrink-0"
+                  checked={active}
+                  disabled={!toggleable || saving === item.id}
+                  onCheckedChange={(v) => void toggle(item, v)}
+                  title={item.locked ? 'Claude 为核心智能体，不可关闭' : !item.installed ? `未检测到 ${item.binary}` : undefined}
+                  aria-label={`启用 ${agentLabel[item.id]}`}
+                />
+              </RowTag>
+            )
+          })}
+        </div>
+      )}
+    </Section>
   )
 }
 

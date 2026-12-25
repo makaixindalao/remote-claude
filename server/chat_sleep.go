@@ -65,9 +65,20 @@ func (s *Server) sleepUnused(list []TmuxSession, now int64) {
 	}
 }
 
-// sleepChat：先在状态里标上睡着了再结束 tmux 会话 —— 反过来的话，claude 退出时报的 SessionEnd、
-// 下一遍扫 tmux 都会把这条当成对话没了删掉
+// sleepChat：与 wake / handleCloseChat / 终端接力共用同一生命周期锁，先在状态里标上睡着了再结束会话 ——
+// 反过来的话，退出事件或下一遍扫 tmux 都会把这条当成对话没了删掉；原生流会话进入休眠前还会原子复核运行态与队列，
+// 防止与并发发送竞态误杀刚接受新消息的轮次。
 func (s *Server) sleepChat(t TmuxSession, a agentState) error {
+	unlock := s.waking.lock(t.Name)
+	defer unlock()
+	if cur, ok := s.status.get(t.Name); !ok || cur.Asleep > 0 || !stopped(cur.Status) {
+		return nil
+	}
+	if ch, ok := s.native.get(t.Name); ok {
+		if !ch.tryBeginSleep() {
+			return nil // 刚收到新消息 / 有待决权限 / 正在接力：跳过本次休眠
+		}
+	}
 	transcript := a.Transcript
 	if transcript == "" {
 		transcript = s.transcriptPath(a) // codex 的会话文件是扫到的，没了窗格就不好找了，先记下
@@ -80,7 +91,11 @@ func (s *Server) sleepChat(t TmuxSession, a agentState) error {
 		// 最后一次有人按键的时间是 tmux 记的，会话没了就查不到了：并进 Seen，归档照样从那时算起
 		a.Seen = max(a.Seen, t.Used)
 	})
-	if out, err := s.tmux("kill-session", "-t", "="+t.Name).CombinedOutput(); err != nil {
+	if s.acp.owned(t.Name) {
+		s.acp.closeChat(t.Name)
+	} else if s.native.owned(t.Name) {
+		s.native.closeChat(t.Name)
+	} else if out, err := s.tmux("kill-session", "-t", "="+t.Name).CombinedOutput(); err != nil {
 		s.status.update(t.Name, false, func(a *agentState) { a.Asleep = 0 })
 		return errors.New(string(out))
 	}

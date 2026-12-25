@@ -96,20 +96,30 @@ export function NewChatView({ project: initial }: { project?: string }) {
                       onChange={setAgent}
                       className={cn(
                         'w-full shrink-0',
-                        agents.length >= 6
-                          ? '@3xl:max-w-4xl'
-                          : agents.length === 5
-                            ? '@2xl:max-w-3xl'
-                            : agents.length === 4
-                              ? '@lg:max-w-xl @4xl:w-[34rem]'
-                              : '@2xl:w-80',
+                        agents.length >= 7
+                          ? '@4xl:max-w-5xl'
+                          : agents.length === 6
+                            ? '@3xl:max-w-4xl'
+                            : agents.length === 5
+                              ? '@2xl:max-w-3xl'
+                              : agents.length === 4
+                                ? '@lg:max-w-xl @4xl:w-[34rem]'
+                                : '@2xl:w-80',
                       )}
                     />
                   )}
                   {hasChat(agent) ? (
                     <p className={cn('text-sm text-pretty text-muted-foreground', agents.length > 4 ? 'max-w-[65ch]' : 'max-w-[34rem]')}>
-                      发出第一条消息就在 {where} 上新开一个终端跑 {who}（那台开着 Orca 就开在 Orca 里，不然开在 tmux 里）。页面关了、rcweb 重启了它都照跑，右上角随时能切到同一个 TUI 的终端。
-                      {agent !== 'claude' && '它要你批准的命令会变成卡片，在这里点就行。'}
+                      {agent === 'dsh' || agent === 'agy' || agent === 'opencode' ? (
+                        <>
+                          发出第一条消息就通过原生 ACP 在 {where} 上直接运行 {who}（无需 tmux，与原生终端共用会话记录）。需要审批的操作会变成卡片，在网页里点就行；也可以随时在会话记录页点「终端里继续」打开原生 TUI。
+                        </>
+                      ) : (
+                        <>
+                          发出第一条消息就在 {where} 上新开一个终端跑 {who}（那台开着 Orca 就开在 Orca 里，不然开在 tmux 里）。页面关了、rcweb 重启了它都照跑，右上角随时能切到同一个 TUI 的终端。
+                          {agent !== 'claude' && '它要你批准的命令会变成卡片，在这里点就行。'}
+                        </>
+                      )}
                     </p>
                   ) : (
                     <div className="flex flex-wrap items-center gap-x-4 gap-y-3">

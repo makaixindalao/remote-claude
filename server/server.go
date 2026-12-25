@@ -37,6 +37,10 @@ type Server struct {
 	ompCat           ompCatalogCache // omp 的模型表（见 chat_omp.go）
 	opencode         opencodeIndex
 	opencodeCat      opencodeCatalogCache // opencode 的模型表（见 chat_opencode.go）
+	dsh              dshIndex
+	dshCat           dshCatalogCache      // dsh 的模型表（见 chat_dsh.go）
+	acp              *acpHub              // dsh / agy / opencode 原生 ACP 网页对话（见 acp.go）
+	native           *nativeHub           // claude stream-json / codex app-server 原生流网页对话（见 native_stream.go）
 	opencodePrefMu   sync.Mutex           // 串行化 OpenCode model.json 读写，防止并发启动写坏配置
 	opencodeLaunchMu sync.Mutex           // 串行化 OpenCode 启动期的 model.json 交接，防止并发启动串模型
 	opencodeTrashMu  sync.Mutex           // 串行化 OpenCode 删除备份，防止并发删除同一会话互相清理备份
@@ -72,6 +76,8 @@ func newServer(cfg *Config) *Server {
 		previewKey: newPreviewKey(),
 	}
 	s.chats = newChatHub(s)
+	s.acp = newACPHub(s)
+	s.native = newNativeHub(s)
 	s.workflows = newWorkflowHub(s)
 	s.orca.claudeDir = s.claudeDir // 认 Orca 对话的 claude 进程要读它的 sessions/<pid>.json（orca_chat.go）
 	if cfg.Hub != "" {
@@ -84,6 +90,7 @@ func newServer(cfg *Config) *Server {
 	s.status.onModel = s.rememberUsed
 	s.status.manual = s.titles.get
 	s.status.places = s.projectPlaces
+	s.status.isLive = s.isNativeLive
 	s.status.onSync = s.open.note
 	if tok, err := loadHookToken(); err != nil {
 		log.Printf("终端里的 claude 不报状态: %v", err)
@@ -155,6 +162,8 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /api/chat/archive-unused", a.require(s.handleChatArchiveSave))
 	mux.HandleFunc("GET /api/chat/sleep-unused", a.require(s.handleChatSleep))
 	mux.HandleFunc("POST /api/chat/sleep-unused", a.require(s.handleChatSleepSave))
+	mux.HandleFunc("GET /api/agents", a.require(s.handleAgentsGet))
+	mux.HandleFunc("POST /api/agents", a.require(s.handleAgentsSave))
 	mux.HandleFunc("GET /api/catalog", a.require(s.handleCatalog))
 	mux.HandleFunc("GET /api/history", a.require(s.handleHistory))
 	mux.HandleFunc("GET /api/prefs", a.require(s.handlePrefs))

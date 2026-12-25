@@ -97,10 +97,12 @@ export function useHash() {
 }
 
 // 拼 tmux 会话名后缀（8 字符以内，短 ID 安全）：
-// OpenCode 的会话 ID 是 ses_<时间戳前缀><随机尾部>，前 8 位几乎只剩 4 位时间戳极易碰撞，取末尾 8 位随机尾；
-// 其余 CLI（UUID 等）保持前 8 位，和后端 ../../agents.go 的 sessionNameToken 一致
+// OpenCode 的会话 ID 是 ses_<时间戳前缀><随机尾部>，UUIDv7（如 Codex ThreadId）前 48 位为毫秒时间戳，
+// 前 8 位在 65.5 秒窗口内必然碰撞，两者均取末尾 8 位随机尾；
+// 其余 CLI（UUIDv4 等）保持前 8 位，和后端 ../../agents.go 的 sessionNameToken 一致
 export function sessionNameToken(id: string): string {
   if (id.startsWith('ses_') && id.length > 8) return id.slice(-8)
+  if (id.length === 36 && id[8] === '-' && id[13] === '-' && id[14] === '7') return id.slice(-8)
   return id.slice(0, 8)
 }
 

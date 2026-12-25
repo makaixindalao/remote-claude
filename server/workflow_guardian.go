@@ -144,6 +144,10 @@ func workflowTransientRetryable(agent, errMsg string) (string, bool) {
 		if p, ok := opencodePlan(msg); ok {
 			return p.what, true
 		}
+	case agentDsh:
+		if p, ok := dshPlan(msg); ok {
+			return p.what, true
+		}
 	}
 	if wfTransientErrRe.MatchString(msg) {
 		low := strings.ToLower(msg)

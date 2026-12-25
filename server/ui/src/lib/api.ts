@@ -72,6 +72,7 @@ export type SessionInfo = {
   archived?: boolean
   status?: AgentStatus // 正在终端里跑时的状态（hooks 报的，见 ../../agent_status.go）
   tmux?: string // 跑在哪个 tmux 会话里
+  via?: 'orca-chat' | 'acp' | 'stream' | 'app-server' // 原生协议标识，区分「接回终端」与「在终端里继续」
 }
 
 export type TmuxSession = {
@@ -168,7 +169,22 @@ export type ChatInfo = {
   retry?: RetryInfo // status 是 error 时：这一轮半路停了，正等着自动重试
   asleep?: number // 休眠着（../../chat_sleep.go）：什么时候睡下的；发消息、切模型时自动接上
   waking?: boolean // 正在接上
-  via?: 'orca-chat' // Orca 自己的对话（../../orca_chat.go）：没有终端，回退、立即发送也没有，要你处理的在 Orca 里
+  via?: 'orca-chat' | 'acp' | 'stream' | 'app-server' // orca-chat：Orca 对话；acp/stream/app-server：原生协议直连对话（均无关联终端）
+}
+
+export type AgentStatusEntry = {
+  id: Agent
+  installed: boolean
+  enabled: boolean
+  locked?: boolean
+  chat: boolean
+  transport: 'tmux' | 'acp' | 'stream' | 'app-server'
+  binary: string
+}
+
+export type AgentsConfigResp = {
+  agents: AgentStatusEntry[]
+  available: Agent[]
 }
 
 // 还没进记录的消息（../../queue.go）：sending = rcweb 还在往终端里打字；queued = 终端收下了，排着等 Claude 做完手上这一步

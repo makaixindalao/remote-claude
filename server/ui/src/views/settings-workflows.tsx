@@ -17,9 +17,10 @@ import { projectLabel } from '@/lib/api'
 import { agentLabel, agentModes, type Agent } from '@/lib/agents'
 import { modelName, optionName, sameModel } from '@/lib/models'
 import {
-  WORKFLOW_AGENTS,
   defaultGuardianConfig,
+  defaultNewReviewerRole,
   effortsForAgent,
+  pickableWorkflowAgents,
   readOnlyModeForAgent,
   roleDefaultModeForAgent,
   sanitizeEffortForAgent,
@@ -33,7 +34,7 @@ import {
 } from '@/lib/workflow'
 
 export function WorkflowSettings() {
-  const { projects } = useData()
+  const { projects, agents } = useData()
   const [scope, setScope] = useState('') // '' = 全局默认，非空 = 项目覆写
   const [preset, setPreset] = useState<WorkflowPresetConfig | null>(null)
   const [agyAllowCommands, setAgyAllowCommands] = useState<string[]>([])
@@ -209,7 +210,7 @@ export function WorkflowSettings() {
             id: `rev-${n}`,
             name: `审查员 ${n}`,
             enabled: true,
-            role: { agent: 'codex', model: '', effort: 'high', permissionMode: 'read-only' },
+            role: defaultNewReviewerRole(agents),
           },
         ],
       }
@@ -337,9 +338,10 @@ export function WorkflowSettings() {
                           <SelectValue />
                         </SelectTrigger>
                         <SelectContent>
-                          {WORKFLOW_AGENTS.map((a) => (
+                          {pickableWorkflowAgents(agents, slot.role.agent).map((a) => (
                             <SelectItem key={a} value={a}>
                               {agentLabel[a]}
+                              {!agents.includes(a) && '（已关闭）'}
                             </SelectItem>
                           ))}
                         </SelectContent>
@@ -534,9 +536,10 @@ export function WorkflowSettings() {
                           <SelectValue />
                         </SelectTrigger>
                         <SelectContent>
-                          {WORKFLOW_AGENTS.map((a) => (
+                          {pickableWorkflowAgents(agents, g.role.agent).map((a) => (
                             <SelectItem key={a} value={a}>
                               {agentLabel[a]}
+                              {!agents.includes(a) && '（已关闭）'}
                             </SelectItem>
                           ))}
                         </SelectContent>
@@ -807,6 +810,7 @@ function RoleRow({
   disallowReadOnly?: boolean
   onChange: (patch: Partial<RoleEndpoint>) => void
 }) {
+  const { agents } = useData()
   const modes = agentModes[value.agent].filter(
     (m) => (value.agent === 'agy' ? m !== 'default' : true) && (!disallowReadOnly || (m !== 'plan' && m !== 'read-only')),
   )
@@ -832,9 +836,10 @@ function RoleRow({
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              {WORKFLOW_AGENTS.map((a) => (
+              {pickableWorkflowAgents(agents, value.agent).map((a) => (
                 <SelectItem key={a} value={a}>
                   {agentLabel[a]}
+                  {!agents.includes(a) && '（已关闭）'}
                 </SelectItem>
               ))}
             </SelectContent>

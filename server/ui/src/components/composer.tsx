@@ -70,6 +70,7 @@ export type LiveModePolicy = {
 // - agy：bypassPermissions（--dangerously-skip-permissions）仅启动时生效，活对话不能切入也不能切出
 // - opencode：auto（--auto）仅启动时生效，活对话在 auto 下不能切回 build / plan，在 build / plan 下不能切入 auto
 // - omp：审批模式在开对话时确定，活对话不能中途切换
+// - dsh：ACP 权限模式在开对话时确定，活对话不能中途切换
 export function liveModePolicy(agent: Agent, currentMode: string, isLive: boolean): LiveModePolicy {
   if (!isLive) return { locked: false, disabledModes: new Set() }
   if (agent === 'omp') {
@@ -79,17 +80,11 @@ export function liveModePolicy(agent: Agent, currentMode: string, isLive: boolea
       disabledModes: new Set(agentModes.omp.filter((m) => m !== currentMode)),
     }
   }
-  if (agent === 'opencode') {
-    if (currentMode === 'auto') {
-      return {
-        locked: true,
-        lockReason: 'OpenCode 的 auto（--auto）仅在开对话时生效，无法切回 build / plan；如需更改请新开对话',
-        disabledModes: new Set(agentModes.opencode.filter((m) => m !== 'auto')),
-      }
-    }
+  if (agent === 'dsh') {
     return {
-      locked: false,
-      disabledModes: new Set(['auto']),
+      locked: true,
+      lockReason: 'DSH ACP 的权限模式仅在开对话时生效，当前对话无法中途切换；如需更改请新开对话',
+      disabledModes: new Set(agentModes.dsh.filter((m) => m !== currentMode)),
     }
   }
   if (agent === 'agy') {

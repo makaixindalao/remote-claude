@@ -126,6 +126,8 @@ func scanPlan(agent, kind, msg string) (retryPlan, bool) {
 		return ompPlan(msg)
 	case agentOpencode:
 		return opencodePlan(msg)
+	case agentDsh:
+		return dshPlan(msg)
 	}
 	return codexPlan(kind, msg)
 }
@@ -401,6 +403,13 @@ func (h *chatHub) retrySend(name, text string, current func() bool) error {
 	if !current() {
 		return errRetryMoot
 	}
+	// 原生 ACP / stream / app-server 对话不依赖磁盘 JSONL offset，直接以实时轮次状态判断是否就绪，避免被 turnOpen 的 rm.offset != 0 误拦
+	if h.s.isACPChat(name) {
+		return h.sendACPRetry(name, a.SessionID, text, current)
+	}
+	if h.s.isNativeStreamChat(name) {
+		return h.sendNativeStreamRetry(name, a.SessionID, text, current)
+	}
 	// StopFailure 比会话文件里出错的那一行早到一点：刚报上来就发（页面上点了「现在重试」）时文件里这一轮还开着，等几下再算数
 	for i := 0; ; i++ {
 		if open, _ := h.turnOpen(name, a); !open {
@@ -539,4 +548,87 @@ func (h *chatHub) codexRetry(name string, p *agentProbe) bool {
 		h.changed(name) // 状态一直是「出错了」时记状态那边没变化，页面上的倒计时得叫一声
 	}
 	return retrying
+}
+
+// acpRetry：ACP 对话一轮出错时复用 retrier 状态机排自动重试（连接断了 / 服务端 5xx / 模型满载）。
+func (h *chatHub) acpRetry(name, agent, sessionID, msg string, worked bool) bool {
+	plan, ok := scanPlan(agent, "", msg)
+	if !ok {
+		h.retries.mu.Lock()
+		h.retries.dropLocked(name)
+		h.retries.mu.Unlock()
+		return false
+	}
+	r := &h.retries
+	r.mu.Lock()
+	st := r.m[name]
+	if st != nil && st.session != sessionID {
+		r.dropLocked(name)
+		st = nil
+	}
+	if st == nil {
+		st = r.startLocked(name, plan)
+	}
+	st.plan, st.session, st.failAt = plan, sessionID, time.Now().UnixMilli()
+	if worked {
+		st.n = 0
+	}
+	if st.n >= retryMax {
+		r.dropLocked(name)
+		r.mu.Unlock()
+		log.Printf("自动重试了 %d 次还是%s，不再试了（%s）", retryMax, plan.what, name)
+		return false
+	}
+	wait := h.scheduleLocked(name, st)
+	n := st.n
+	r.mu.Unlock()
+	log.Printf("%s，%s %v 后自动续接（第 %d / %d 次）：%s", plan.what, name, wait, n, retryMax, oneLine(msg, 120))
+	h.changed(name)
+	return true
+}
+
+// nativeRetry：原生流对话（Claude stream-json / Codex app-server）一轮出错时复用 retrier 状态机排自动重试。
+func (h *chatHub) nativeRetry(name, agent, sessionID, errKind, msg string, worked bool) bool {
+	var plan retryPlan
+	var ok bool
+	switch normAgent(agent) {
+	case agentClaude:
+		if retryable(msg) {
+			plan, ok = claudeLost, true
+		}
+	case agentCodex:
+		plan, ok = codexPlan(errKind, msg)
+	}
+	if !ok {
+		h.retries.mu.Lock()
+		h.retries.dropLocked(name)
+		h.retries.mu.Unlock()
+		return false
+	}
+	r := &h.retries
+	r.mu.Lock()
+	st := r.m[name]
+	if st != nil && st.session != sessionID {
+		r.dropLocked(name)
+		st = nil
+	}
+	if st == nil {
+		st = r.startLocked(name, plan)
+	}
+	st.plan, st.session, st.failAt = plan, sessionID, time.Now().UnixMilli()
+	if worked {
+		st.n = 0
+	}
+	if st.n >= retryMax {
+		r.dropLocked(name)
+		r.mu.Unlock()
+		log.Printf("自动重试了 %d 次还是%s，不再试了（%s）", retryMax, plan.what, name)
+		return false
+	}
+	wait := h.scheduleLocked(name, st)
+	n := st.n
+	r.mu.Unlock()
+	log.Printf("%s，%s %v 后自动续接（第 %d / %d 次）：%s", plan.what, name, wait, n, retryMax, oneLine(msg, 120))
+	h.changed(name)
+	return true
 }

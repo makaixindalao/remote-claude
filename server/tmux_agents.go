@@ -166,20 +166,41 @@ type codexFailure struct {
 	worked bool  // 出错之前这一轮跑完过工具、说完过话
 }
 
-// codexErrorKind：codex_error_info 是哪一类。不带参数的是个字符串（"server_overloaded"），
-// 带参数的是只有一个键的对象（{"http_connection_failed":{"http_status_code":502}}）
+// codexErrorKind：codex_error_info 是哪一类。不带参数的是个字符串（"server_overloaded" / "serverOverloaded"），
+// 带参数的是只有一个键的对象（{"http_connection_failed":{"http_status_code":502}} / {"responseStreamDisconnected":…}）。
+// rollout JSONL 用 snake_case，codex app-server v2 用 camelCase，这里统一归一为 snake_case。
 func codexErrorKind(raw json.RawMessage) string {
 	var s string
 	if json.Unmarshal(raw, &s) == nil {
-		return s
+		return camelToSnake(s)
 	}
 	var m map[string]json.RawMessage
 	if json.Unmarshal(raw, &m) == nil && len(m) == 1 {
 		for k := range m {
-			return k
+			return camelToSnake(k)
 		}
 	}
 	return ""
+}
+
+func camelToSnake(s string) string {
+	if s == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(s) + 4)
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			if i > 0 && s[i-1] != '_' && (s[i-1] < 'A' || s[i-1] > 'Z') {
+				b.WriteByte('_')
+			}
+			b.WriteByte(c - 'A' + 'a')
+		} else {
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
 }
 
 type codexLiveCache struct {

@@ -41,22 +41,26 @@ export function AgentSwitch({ agents, value, onChange, className }: { agents: Ag
     e.currentTarget.querySelector<HTMLElement>(`[data-agent="${next}"]`)?.focus()
   }
   const gridCls =
-    agents.length >= 6
-      ? 'grid-cols-2 @md:grid-cols-3 @3xl:grid-cols-6'
-      : agents.length === 5
-        ? 'grid-cols-2 @md:grid-cols-3 @2xl:grid-cols-5'
-        : agents.length === 4
-          ? 'grid-cols-2 @lg:grid-cols-4'
-          : ''
+    agents.length >= 7
+      ? 'grid-cols-2 @md:grid-cols-4 @4xl:grid-cols-7'
+      : agents.length === 6
+        ? 'grid-cols-2 @md:grid-cols-3 @3xl:grid-cols-6'
+        : agents.length === 5
+          ? 'grid-cols-2 @md:grid-cols-3 @2xl:grid-cols-5'
+          : agents.length === 4
+            ? 'grid-cols-2 @lg:grid-cols-4'
+            : ''
   // 多行时左对齐让每列图标严丝合缝对齐；回到单排时居中
   const alignCls =
-    agents.length >= 6
-      ? 'justify-start px-2.5 @3xl:justify-center'
-      : agents.length === 5
-        ? 'justify-start px-3 @2xl:justify-center'
-        : agents.length === 4
-          ? 'justify-start px-3 @lg:justify-center'
-          : 'justify-center px-3'
+    agents.length >= 7
+      ? 'justify-start px-2.5 @4xl:justify-center'
+      : agents.length === 6
+        ? 'justify-start px-2.5 @3xl:justify-center'
+        : agents.length === 5
+          ? 'justify-start px-3 @2xl:justify-center'
+          : agents.length === 4
+            ? 'justify-start px-3 @lg:justify-center'
+            : 'justify-center px-3'
   return (
     <div
       ref={ref}

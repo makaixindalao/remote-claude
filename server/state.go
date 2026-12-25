@@ -94,6 +94,12 @@ func (s *Server) trashSession(project string, info SessionInfo) (string, error) 
 		if stem, ok := strings.CutSuffix(info.path, ".jsonl"); ok {
 			srcs = append(srcs, stem)
 		}
+	case agentDsh:
+		// dsh 整个会话目录（含 session.v4.jsonl.zstd 与 session.lock）连同投影缓存一起挪入回收站
+		srcs = []string{
+			filepath.Dir(info.path),
+			filepath.Join(s.agentHome(agentDsh), "storages", "session_projcache", "sessions", info.ID+".json"),
+		}
 	}
 	moved := []string{}
 	for _, src := range srcs {
@@ -113,6 +119,9 @@ func (s *Server) trashSession(project string, info SessionInfo) (string, error) 
 	_ = s.titles.set(info.ID, "") // 手动改的名称已经记在 meta.json 的 title 里了
 	if info.Agent == agentOmp {
 		s.ompInvalidate()
+	}
+	if info.Agent == agentDsh {
+		s.dshInvalidate()
 	}
 	return dest, nil
 }
@@ -192,7 +201,8 @@ func (s *Server) runningTmux(agent, id string) string {
 	prefixOK := func(name string) bool {
 		if agent == "" {
 			return strings.HasPrefix(name, "cc-") || strings.HasPrefix(name, "cx-") || strings.HasPrefix(name, "gk-") ||
-				strings.HasPrefix(name, "ag-") || strings.HasPrefix(name, "om-") || strings.HasPrefix(name, "oc-")
+				strings.HasPrefix(name, "ag-") || strings.HasPrefix(name, "om-") || strings.HasPrefix(name, "oc-") ||
+				strings.HasPrefix(name, "ds-")
 		}
 		switch wantAgent {
 		case agentCodex:
@@ -205,6 +215,8 @@ func (s *Server) runningTmux(agent, id string) string {
 			return strings.HasPrefix(name, "om-")
 		case agentOpencode:
 			return strings.HasPrefix(name, "oc-")
+		case agentDsh:
+			return strings.HasPrefix(name, "ds-")
 		default:
 			return strings.HasPrefix(name, "cc-")
 		}

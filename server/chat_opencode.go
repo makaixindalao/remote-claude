@@ -1498,32 +1498,103 @@ func (s *Server) opencodeResolve(model string) (slug string, defEffort string, o
 			return cand, opencodeVariantFor(st, cand), true
 		}
 	}
-	// 3. 展示名模糊匹配（如 "Gemini 4 Neon Google AI Ultra plan" → "google-ai-plan/gemini-4-neon"）
-	normQ := opencodeNormTokens(q)
-	if normQ != "" {
-		bestSlug := ""
-		bestScore := 0
-		for _, cand := range all {
-			_, mid, _ := strings.Cut(cand, "/")
-			if mid == "" {
-				mid = cand
-			}
-			normM := opencodeNormTokens(mid)
-			if normM == "" {
-				continue
-			}
-			if normQ == normM || strings.HasPrefix(normQ, normM+" ") || strings.Contains(" "+normQ+" ", " "+normM+" ") {
-				if score := len(normM); score > bestScore {
-					bestScore = score
-					bestSlug = cand
-				}
-			}
-		}
-		if bestSlug != "" {
-			return bestSlug, opencodeVariantFor(st, bestSlug), true
-		}
+	// 3. 展示名匹配（如 "Gemini 4 Neon Google AI Ultra plan" → "google-ai-plan/gemini-4-neon"）
+	if m := opencodeMatchDisplay(q, all); m.slug != "" {
+		return m.slug, opencodeVariantFor(st, m.slug), true
 	}
 	return "", "", false
+}
+
+// opencodeDisplayMatch：展示名对到的 provider/model
+type opencodeDisplayMatch struct {
+	slug      string
+	provider  bool // 展示名里点名了这个 provider；没点名时 slug 只是按模型名猜的
+	ambiguous bool // 还有别的候选同样吻合
+	exact     bool // 除模型名和 provider 外没有多出变体词或数字（多出来的可能是目录里没有的另一个模型）
+}
+
+// opencodeMatchDisplay：把底栏展示名（"模型名 提供方名"）对到 all 里的 provider/model。
+// 展示名是提供方自己起的，词序可以和 modelID 不同（cch/deepseek-flash-v4.1 显示成 "DeepSeek V4.1 Flash CCH"），
+// 所以按词比对、不看先后；先比 provider 吻合程度，再比词序和模型名长度，免得错配到别家名字更像的模型。
+func opencodeMatchDisplay(display string, all []string) opencodeDisplayMatch {
+	var best opencodeDisplayMatch
+	normQ := opencodeNormTokens(display)
+	if normQ == "" {
+		return best
+	}
+	var bestRank [3]int
+	for _, cand := range all {
+		prov, mid, ok := strings.Cut(cand, "/")
+		if !ok || mid == "" {
+			prov, mid = "", cand
+		}
+		names := []string{mid}
+		if _, tail, ok := strings.Cut(mid, "/"); ok { // openrouter/anthropic/claude-… 的展示名不带中间那段
+			names = append(names, tail)
+		}
+		for _, name := range names {
+			normM := opencodeNormTokens(name)
+			rest, ok := opencodeTokensMinus(normQ, normM)
+			if !ok {
+				continue
+			}
+			inOrder := 0
+			if opencodeTokensContain(normQ, normM) {
+				inOrder = 1
+			}
+			// 在去掉模型名之后的词里找 provider：deepseek/… 不能因为模型名里有 DeepSeek 就算点了名
+			provScore := opencodeProviderMatchScore(rest, prov)
+			rank := [3]int{provScore, len(normM), inOrder}
+			switch c := slices.Compare(rank[:], bestRank[:]); {
+			case c > 0:
+				bestRank = rank
+				best = opencodeDisplayMatch{slug: cand, provider: provScore > 0, exact: !opencodeHasVariantToken(rest, prov)}
+			case c == 0 && best.slug != cand:
+				best.ambiguous = true
+			}
+		}
+	}
+	return best
+}
+
+// opencodeFooterNamesModel：底栏文字是否明确指向 slug（写了完整 provider/model，或展示名点了 provider 的名且没有别的候选）
+func (s *Server) opencodeFooterNamesModel(footModel, slug string) bool {
+	if strings.Contains(footModel, "/") {
+		return strings.EqualFold(strings.TrimSpace(footModel), slug)
+	}
+	m := opencodeMatchDisplay(footModel, s.opencodeAllKnownModels())
+	return m.provider && !m.ambiguous && m.slug == slug
+}
+
+// opencodeTokensMinus：从 normText 里去掉 normSub 的每个词（不看先后，重复的词按次数算）；有词不在里面时 ok 为 false
+func opencodeTokensMinus(normText, normSub string) (rest string, ok bool) {
+	words := strings.Fields(normText)
+	sub := strings.Fields(normSub)
+	if len(sub) == 0 {
+		return normText, false
+	}
+	for _, w := range sub {
+		i := slices.Index(words, w)
+		if i < 0 {
+			return normText, false
+		}
+		words = slices.Delete(words, i, i+1)
+	}
+	return strings.Join(words, " "), true
+}
+
+// opencodeHasVariantToken：去掉模型名剩下的词里，除 provider 名外还有没有 mini / pro 这类变体词或纯数字
+func opencodeHasVariantToken(rest, prov string) bool {
+	provWords := strings.Fields(opencodeNormTokens(prov))
+	for _, w := range strings.Fields(rest) {
+		if slices.Contains(provWords, w) {
+			continue
+		}
+		if opencodeModelVariantSuffixes[w] || strings.Trim(w, "0123456789") == "" {
+			return true
+		}
+	}
+	return false
 }
 
 // seedOpencodeModelPref：启动前按用户选定的 model / effort 串行、原子更新 model.json，保留全部原有字段；
@@ -2190,6 +2261,12 @@ func (s *Server) opencodeFooterMatchDetail(footModel, targetSlug string, allowAm
 		return false
 	}
 
+	all := s.opencodeAllKnownModels()
+	// 底栏点名了 provider 且只对得上目标这一个模型：直接认，不要求展示名词序和 modelID 一致
+	if m := opencodeMatchDisplay(footModel, all); m.provider && m.exact && !m.ambiguous && strings.EqualFold(m.slug, targetSlug) {
+		return true
+	}
+
 	matchedModSub := ""
 	if opencodeTokensContain(normF, normM) {
 		matchedModSub = normM
@@ -2204,7 +2281,6 @@ func (s *Server) opencodeFooterMatchDetail(footModel, targetSlug string, allowAm
 		return false
 	}
 
-	all := s.opencodeAllKnownModels()
 	if opencodeModelVariantMismatch(normF, matchedModSub, targetProv, all) {
 		return false
 	}

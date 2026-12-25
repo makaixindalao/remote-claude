@@ -600,6 +600,9 @@ func (s *Server) writeAgent(w http.ResponseWriter, r *http.Request, agent, sessi
 	case agentOpencode:
 		s.writeOpencodeAgent(w, r, sessionID, sessionFile, cwd)
 		return
+	case agentDsh:
+		s.writeDshAgent(w, r, sessionID, cwd)
+		return
 	}
 	q := r.URL.Query()
 	id := subagentParam(q)

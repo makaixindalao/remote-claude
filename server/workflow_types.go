@@ -27,7 +27,7 @@ func normalizeWorkflowPermissionMode(agent, mode string, headlessReviewer bool) 
 	if mode == "" {
 		if headlessReviewer {
 			switch agent {
-			case agentCodex:
+			case agentCodex, agentDsh:
 				return "read-only", nil
 			case agentAgy, agentOpencode:
 				return "plan", nil
@@ -52,17 +52,20 @@ func normalizeWorkflowPermissionMode(agent, mode string, headlessReviewer bool) 
 	// 兼容跨 CLI 常见别名迁移
 	switch agent {
 	case agentAgy:
-		if mode == "acceptEdits" {
+		if mode == "acceptEdits" || mode == "workspace-write" {
 			return "accept-edits", nil
 		}
 		if mode == "read-only" {
 			return "plan", nil
 		}
+		if mode == "danger-full-access" {
+			return "bypassPermissions", nil
+		}
 	case agentCodex:
 		switch mode {
-		case "auto", "acceptEdits", "accept-edits", "write", "build":
+		case "auto", "acceptEdits", "accept-edits", "write", "build", "workspace-write":
 			return "approve-for-me", nil
-		case "bypassPermissions", "yolo":
+		case "bypassPermissions", "yolo", "danger-full-access":
 			return "full-access", nil
 		case "plan":
 			return "read-only", nil
@@ -71,11 +74,11 @@ func normalizeWorkflowPermissionMode(agent, mode string, headlessReviewer bool) 
 		}
 	case agentClaude:
 		switch mode {
-		case "accept-edits", "write":
+		case "accept-edits", "write", "workspace-write":
 			return "acceptEdits", nil
 		case "read-only":
 			return "plan", nil
-		case "full-access", "yolo":
+		case "full-access", "yolo", "danger-full-access":
 			return "bypassPermissions", nil
 		case "ask-for-approval", "always-ask", "build":
 			return "default", nil
@@ -84,9 +87,9 @@ func normalizeWorkflowPermissionMode(agent, mode string, headlessReviewer bool) 
 		}
 	case agentOmp:
 		switch mode {
-		case "bypassPermissions", "full-access":
+		case "bypassPermissions", "full-access", "danger-full-access":
 			return "yolo", nil
-		case "acceptEdits", "accept-edits", "auto", "build":
+		case "acceptEdits", "accept-edits", "auto", "build", "workspace-write":
 			return "write", nil
 		case "approve-for-me":
 			return "always-ask-cached", nil
@@ -95,12 +98,21 @@ func normalizeWorkflowPermissionMode(agent, mode string, headlessReviewer bool) 
 		}
 	case agentOpencode:
 		switch mode {
-		case "bypassPermissions", "full-access", "yolo":
+		case "bypassPermissions", "full-access", "yolo", "danger-full-access":
 			return "auto", nil
 		case "read-only", "dontAsk":
 			return "plan", nil
-		case "default", "acceptEdits", "accept-edits", "ask-for-approval", "approve-for-me", "write", "always-ask", "always-ask-cached":
+		case "default", "acceptEdits", "accept-edits", "ask-for-approval", "approve-for-me", "write", "always-ask", "always-ask-cached", "workspace-write":
 			return "build", nil
+		}
+	case agentDsh:
+		switch mode {
+		case "bypassPermissions", "full-access", "yolo", "auto":
+			return "danger-full-access", nil
+		case "plan", "dontAsk", "always-ask":
+			return "read-only", nil
+		case "default", "acceptEdits", "accept-edits", "ask-for-approval", "approve-for-me", "write", "always-ask-cached", "build":
+			return "workspace-write", nil
 		}
 	}
 	return "", fmt.Errorf("CLI %q 不支持权限模式 %q", agent, mode)
@@ -305,7 +317,7 @@ func (g *GuardianConfig) normalize() error {
 		g.Role.Agent = def.Role.Agent
 	}
 	if !chatAgent(g.Role.Agent) {
-		return fmt.Errorf("守护者角色不支持 CLI %q（仅支持 claude / codex / agy / omp / opencode）", g.Role.Agent)
+		return fmt.Errorf("守护者角色不支持 CLI %q（仅支持 claude / codex / agy / omp / opencode / dsh）", g.Role.Agent)
 	}
 	if g.Role.Model != "" && !modelRe.MatchString(g.Role.Model) {
 		return fmt.Errorf("守护者模型名 %q 不合法", g.Role.Model)
@@ -322,7 +334,7 @@ func (g *GuardianConfig) normalize() error {
 	}
 	// 守护者强制严格只读，绝不提升为写权限
 	switch normAgent(g.Role.Agent) {
-	case agentCodex:
+	case agentCodex, agentDsh:
 		g.Role.PermissionMode = "read-only"
 	case agentAgy, agentOpencode:
 		g.Role.PermissionMode = "plan"

@@ -479,6 +479,9 @@ func (h *chatHub) rewindOpen(name string, index int) error {
 	if normAgent(a.Agent) != agentClaude {
 		return errors.New("回退只有 Claude 的对话有，" + agentName(a.Agent) + " 的到终端里按两下 Esc")
 	}
+	if h.s.isNativeStreamChat(name) || h.s.isACPChat(name) {
+		return errors.New("原生协议对话不支持网页回退（可在会话记录页点「在终端里继续」使用 TUI 回退）")
+	}
 	if a.Status == "running" {
 		return errRewindBusy
 	}

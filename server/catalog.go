@@ -250,6 +250,11 @@ func (s *Server) handleCatalog(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		_, _ = w.Write(s.opencodeCatalogWait(10 * time.Second))
 		return
+	case agentDsh: // 模型表问 `dsh --profile acp` + cordis.patch.yml，存在状态目录里（见 chat_dsh.go）
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		_, _ = w.Write(s.dshCatalogWait(10 * time.Second))
+		return
 	default:
 		writeErr(w, http.StatusBadRequest, agentName(agent)+" 没有网页对话")
 		return

@@ -4,8 +4,8 @@ import type { ReactNode } from 'react'
 export function SettingsSection({ title, desc, action, children }: { title: ReactNode; desc?: ReactNode; action?: ReactNode; children: ReactNode }) {
   return (
     <section className="animate-in space-y-3.5 duration-300 ease-out-expo fade-in-0 slide-in-from-bottom-1">
-      <div className="flex items-end gap-3">
-        <div className="min-w-0 flex-1">
+      <div className="flex flex-wrap items-end justify-between gap-x-4 gap-y-2">
+        <div className="min-w-[min(100%,16rem)] flex-1">
           <h2 className="text-sm font-medium">{title}</h2>
           {desc && <p className="mt-0.5 text-xs text-muted-foreground">{desc}</p>}
         </div>

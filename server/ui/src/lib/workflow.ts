@@ -669,13 +669,31 @@ export const GUARDIAN_TRIGGER_LABEL: Record<string, string> = {
   manual: '手动巡检',
 }
 
-export const WORKFLOW_AGENTS: Agent[] = ['claude', 'codex', 'agy', 'omp', 'opencode']
+export const WORKFLOW_AGENTS: Agent[] = ['claude', 'codex', 'agy', 'omp', 'opencode', 'dsh']
+
+// 按机器当前已启用的 CLI 过滤工作流可选列表；若已有角色正指着被关闭的 CLI，仍保留在列表末尾以防下拉变成空白
+export function pickableWorkflowAgents(enabled: readonly Agent[], current?: Agent): Agent[] {
+  const base = WORKFLOW_AGENTS.filter((a) => enabled.includes(a))
+  if (current && WORKFLOW_AGENTS.includes(current) && !base.includes(current)) {
+    return [...base, current]
+  }
+  return base.length ? base : ['claude']
+}
+
+// 新增工作流审查员时按当前已启用 CLI 选择默认角色配置（绝不硬编码已关闭的 codex）
+export function defaultNewReviewerRole(enabled: readonly Agent[]): RoleEndpoint {
+  const pickable = pickableWorkflowAgents(enabled)
+  const agent: Agent = pickable.includes('codex') ? 'codex' : pickable[0]
+  return { agent, model: '', effort: 'high', permissionMode: readOnlyModeForAgent(agent) }
+}
 
 export const OMP_WORKFLOW_EFFORTS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'auto'] as const
+export const DSH_WORKFLOW_EFFORTS = ['off', 'low', 'medium', 'high', 'max'] as const
 export const STANDARD_WORKFLOW_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'] as const
 
 export function effortLevelsForAgent(agent: Agent): readonly string[] {
   if (agent === 'omp') return OMP_WORKFLOW_EFFORTS
+  if (agent === 'dsh') return DSH_WORKFLOW_EFFORTS
   if (agent === 'codex') return STANDARD_WORKFLOW_EFFORTS.filter((e) => e !== 'max')
   return STANDARD_WORKFLOW_EFFORTS
 }
@@ -699,6 +717,7 @@ export function sanitizeEffortForAgent(agent: Agent, effort: string | undefined,
 export function readOnlyModeForAgent(agent: Agent): string {
   switch (agent) {
     case 'codex':
+    case 'dsh':
       return 'read-only'
     case 'agy':
     case 'opencode':
@@ -721,12 +740,15 @@ export function roleDefaultModeForAgent(agent: Agent, disallowReadOnly?: boolean
         return 'yolo'
       case 'opencode':
         return 'build'
+      case 'dsh':
+        return 'workspace-write'
       default:
         return 'acceptEdits'
     }
   }
   switch (agent) {
     case 'codex':
+    case 'dsh':
       return 'read-only'
     case 'omp':
       return 'always-ask'

@@ -95,6 +95,13 @@ registerHooks({
             : `${base}.tsx`
       return { url: pathToFileURL(target).href, shortCircuit: true }
     }
+    if ((specifier.startsWith('./') || specifier.startsWith('../')) && context.parentURL?.startsWith('file:')) {
+      const base = path.resolve(path.dirname(fileURLToPath(context.parentURL)), specifier)
+      if (!base.endsWith('.ts') && !base.endsWith('.tsx') && !base.endsWith('.js') && !base.endsWith('.mjs')) {
+        const target = fs.existsSync(`${base}.ts`) ? `${base}.ts` : fs.existsSync(`${base}.tsx`) ? `${base}.tsx` : ''
+        if (target) return { url: pathToFileURL(target).href, shortCircuit: true }
+      }
+    }
     return nextResolve(specifier, context)
   },
   load(url, context, nextLoad) {
@@ -129,8 +136,10 @@ const {
   WORKFLOW_AGENTS,
   OMP_WORKFLOW_EFFORTS,
   defaultGuardianConfig,
+  defaultNewReviewerRole,
   effortLevelsForAgent,
   effortsForAgent,
+  pickableWorkflowAgents,
   readOnlyModeForAgent,
   roleDefaultModeForAgent,
   sanitizeEffortForAgent,
@@ -138,8 +147,8 @@ const {
 const { CANONICAL_TOOL_NAMES, parseWorkflowTool, toolSummary } = await import('../src/components/tool-view.tsx')
 const { liveModePolicy } = await import('../src/components/composer.tsx')
 
-test('AGENTS contract covers all 6 CLIs with exact labels, chat support, and tmux prefixes', () => {
-  assert.deepEqual(AGENTS, ['claude', 'codex', 'grok', 'agy', 'omp', 'opencode'])
+test('AGENTS contract covers all 7 CLIs with exact labels, chat support, and tmux prefixes', () => {
+  assert.deepEqual(AGENTS, ['claude', 'codex', 'grok', 'agy', 'omp', 'opencode', 'dsh'])
 
   assert.deepEqual(agentLabel, {
     claude: 'Claude',
@@ -148,6 +157,7 @@ test('AGENTS contract covers all 6 CLIs with exact labels, chat support, and tmu
     agy: 'Antigravity',
     omp: 'OMP',
     opencode: 'OpenCode',
+    dsh: 'DSH',
   })
 
   for (const a of AGENTS) {
@@ -164,6 +174,7 @@ test('AGENTS contract covers all 6 CLIs with exact labels, chat support, and tmu
   assert.equal(hasChat('agy'), true)
   assert.equal(hasChat('omp'), true)
   assert.equal(hasChat('opencode'), true)
+  assert.equal(hasChat('dsh'), true)
 
   assert.deepEqual(termPrefix, {
     claude: 'cc',
@@ -172,14 +183,16 @@ test('AGENTS contract covers all 6 CLIs with exact labels, chat support, and tmu
     agy: 'ag',
     omp: 'om',
     opencode: 'oc',
+    dsh: 'ds',
   })
   // Every prefix must be unique so session-name inference is unambiguous
   assert.equal(new Set(Object.values(termPrefix)).size, AGENTS.length)
 })
 
-test('permission modes, hints, defaults, and danger modes match backend contract for all 6 agents', () => {
+test('permission modes, hints, defaults, and danger modes match backend contract for all 7 agents', () => {
   assert.deepEqual(agentModes.omp, ['write', 'always-ask-cached', 'always-ask', 'yolo'])
   assert.deepEqual(agentModes.opencode, ['build', 'plan', 'auto'])
+  assert.deepEqual(agentModes.dsh, ['workspace-write', 'read-only', 'danger-full-access'])
 
   assert.deepEqual(defaultMode, {
     claude: 'default',
@@ -188,6 +201,7 @@ test('permission modes, hints, defaults, and danger modes match backend contract
     agy: 'auto',
     omp: 'write',
     opencode: 'build',
+    dsh: 'workspace-write',
   })
 
   assert.deepEqual(dangerMode, {
@@ -197,6 +211,7 @@ test('permission modes, hints, defaults, and danger modes match backend contract
     agy: 'bypassPermissions',
     omp: 'yolo',
     opencode: 'auto',
+    dsh: 'danger-full-access',
   })
 
   for (const a of AGENTS) {
@@ -204,16 +219,19 @@ test('permission modes, hints, defaults, and danger modes match backend contract
     assert.ok(agentModes[a].includes(dangerMode[a]), `${a} dangerMode must be in agentModes`)
   }
 
-  // Every omp & opencode mode has a localized Chinese hint
+  // Every omp, opencode & dsh mode has a localized Chinese hint
   for (const m of agentModes.omp) {
     assert.ok(typeof modeHint.omp[m] === 'string' && modeHint.omp[m].length > 0, `missing omp hint for ${m}`)
   }
   for (const m of agentModes.opencode) {
     assert.ok(typeof modeHint.opencode[m] === 'string' && modeHint.opencode[m].length > 0, `missing opencode hint for ${m}`)
   }
+  for (const m of agentModes.dsh) {
+    assert.ok(typeof modeHint.dsh[m] === 'string' && modeHint.dsh[m].length > 0, `missing dsh hint for ${m}`)
+  }
 })
 
-test('palette defines color tokens for all 6 agents and all permission modes', () => {
+test('palette defines color tokens for all 7 agents and all permission modes', () => {
   assert.deepEqual(agentColor, {
     claude: 'var(--rc-spark)',
     codex: 'var(--rc-agent-codex)',
@@ -221,6 +239,7 @@ test('palette defines color tokens for all 6 agents and all permission modes', (
     agy: 'var(--rc-agent-agy)',
     omp: 'var(--rc-agent-omp)',
     opencode: 'var(--rc-agent-opencode)',
+    dsh: 'var(--rc-agent-dsh)',
   })
 
   // Every permission mode of every agent has an entry in modeColor
@@ -256,13 +275,14 @@ test('model helpers handle provider/model IDs for omp and opencode cleanly', () 
 })
 
 test('workflow helpers and defaultGuardianConfig assign strict read-only and developer modes for all workflow agents', () => {
-  assert.deepEqual(WORKFLOW_AGENTS, ['claude', 'codex', 'agy', 'omp', 'opencode'])
+  assert.deepEqual(WORKFLOW_AGENTS, ['claude', 'codex', 'agy', 'omp', 'opencode', 'dsh'])
 
   assert.equal(readOnlyModeForAgent('claude'), 'dontAsk')
   assert.equal(readOnlyModeForAgent('codex'), 'read-only')
   assert.equal(readOnlyModeForAgent('agy'), 'plan')
   assert.equal(readOnlyModeForAgent('omp'), 'always-ask')
   assert.equal(readOnlyModeForAgent('opencode'), 'plan')
+  assert.equal(readOnlyModeForAgent('dsh'), 'read-only')
 
   assert.equal(defaultGuardianConfig().role.agent, 'claude')
   assert.equal(defaultGuardianConfig().role.permissionMode, 'dontAsk')
@@ -270,10 +290,13 @@ test('workflow helpers and defaultGuardianConfig assign strict read-only and dev
   assert.equal(defaultGuardianConfig({ enabled: true, role: { agent: 'agy' } }).role.permissionMode, 'plan')
   assert.equal(defaultGuardianConfig({ enabled: true, role: { agent: 'omp' } }).role.permissionMode, 'always-ask')
   assert.equal(defaultGuardianConfig({ enabled: true, role: { agent: 'opencode' } }).role.permissionMode, 'plan')
+  assert.equal(defaultGuardianConfig({ enabled: true, role: { agent: 'dsh' } }).role.permissionMode, 'read-only')
 
   // Developer roles never default to read-only / plan modes; omp defaults to yolo so developer runs autonomously
   assert.equal(roleDefaultModeForAgent('omp', true), 'yolo')
   assert.equal(roleDefaultModeForAgent('omp', false), 'always-ask')
+  assert.equal(roleDefaultModeForAgent('dsh', true), 'workspace-write')
+  assert.equal(roleDefaultModeForAgent('dsh', false), 'read-only')
   for (const a of WORKFLOW_AGENTS) {
     const devMode = roleDefaultModeForAgent(a, true)
     assert.ok(agentModes[a].includes(devMode), `dev default mode ${devMode} must be valid for ${a}`)
@@ -301,10 +324,16 @@ test('sessionNameToken and termName avoid OpenCode prefix collisions and handle 
   assert.equal(sessionNameToken('ses_1234'), 'ses_1234')
   assert.equal(termName('/work/demo', 'abc', 'omp'), 'om-demo-abc')
 
-  // Standard UUIDs keep their first 8 chars
+  // Standard UUIDv4 keeps its first 8 chars; UUIDv7 (e.g. Codex ThreadId) takes last 8 random chars
   const uuid = '550e8400-e29b-41d4-a716-446655440000'
   assert.equal(sessionNameToken(uuid), '550e8400')
   assert.equal(termName('/work/demo', uuid, 'claude'), 'cc-demo-550e8400')
+  const v7a = '019d0000-1111-7222-8333-4444aaaa1111'
+  const v7b = '019d0000-2222-7222-8333-4444bbbb2222'
+  assert.equal(sessionNameToken(v7a), 'aaaa1111')
+  assert.equal(sessionNameToken(v7b), 'bbbb2222')
+  assert.notEqual(sessionNameToken(v7a), sessionNameToken(v7b))
+  assert.equal(termName('/work/demo', v7a, 'codex'), 'cx-demo-aaaa1111')
   assert.equal(termName('/work/demo', undefined, 'omp'), 'om-demo')
 })
 
@@ -361,18 +390,12 @@ test('liveModePolicy disables immutable mode switches in live chat while keeping
     }
   }
 
-  // OpenCode live chat: auto is locked (cannot switch out to build/plan); build/plan disables selecting auto
-  const ocAuto = liveModePolicy('opencode', 'auto', true)
-  assert.equal(ocAuto.locked, true)
-  assert.ok(ocAuto.lockReason)
-  assert.equal(ocAuto.disabledModes.has('build'), true)
-  assert.equal(ocAuto.disabledModes.has('plan'), true)
-  assert.equal(ocAuto.disabledModes.has('auto'), false)
-
-  const ocBuild = liveModePolicy('opencode', 'build', true)
-  assert.equal(ocBuild.locked, false)
-  assert.equal(ocBuild.disabledModes.has('auto'), true)
-  assert.equal(ocBuild.disabledModes.has('plan'), false)
+  // OpenCode ACP live chat: build / plan / auto are all live-switchable
+  for (const m of agentModes.opencode) {
+    const oc = liveModePolicy('opencode', m, true)
+    assert.equal(oc.locked, false)
+    assert.equal(oc.disabledModes.size, 0)
+  }
 
   // OMP live chat: approval mode is immutable mid-session
   const ompWrite = liveModePolicy('omp', 'write', true)
@@ -393,4 +416,39 @@ test('liveModePolicy disables immutable mode switches in live chat while keeping
   assert.equal(agyAuto.locked, false)
   assert.equal(agyAuto.disabledModes.has('bypassPermissions'), true)
   assert.equal(agyAuto.disabledModes.has('plan'), false)
+
+  // DSH ACP live chat: permission mode is immutable mid-session
+  const dshWrite = liveModePolicy('dsh', 'workspace-write', true)
+  assert.equal(dshWrite.locked, true)
+  assert.ok(dshWrite.lockReason)
+  assert.equal(dshWrite.disabledModes.has('workspace-write'), false)
+  assert.equal(dshWrite.disabledModes.has('read-only'), true)
+  assert.equal(dshWrite.disabledModes.has('danger-full-access'), true)
+})
+
+test('pickableWorkflowAgents filters by enabled machine agents while preserving existing disabled selection', () => {
+  assert.deepEqual(pickableWorkflowAgents(['claude', 'dsh']), ['claude', 'dsh'])
+  assert.deepEqual(pickableWorkflowAgents(['claude', 'grok', 'dsh']), ['claude', 'dsh'])
+  assert.deepEqual(pickableWorkflowAgents(['claude', 'dsh'], 'opencode'), ['claude', 'dsh', 'opencode'])
+  assert.deepEqual(pickableWorkflowAgents(['claude', 'dsh'], 'dsh'), ['claude', 'dsh'])
+  assert.deepEqual(pickableWorkflowAgents([]), ['claude'])
+
+  assert.deepEqual(defaultNewReviewerRole(['claude', 'codex', 'dsh']), {
+    agent: 'codex',
+    model: '',
+    effort: 'high',
+    permissionMode: 'read-only',
+  })
+  assert.deepEqual(defaultNewReviewerRole(['claude', 'dsh']), {
+    agent: 'claude',
+    model: '',
+    effort: 'high',
+    permissionMode: 'dontAsk',
+  })
+  assert.deepEqual(defaultNewReviewerRole(['dsh']), {
+    agent: 'dsh',
+    model: '',
+    effort: 'high',
+    permissionMode: 'read-only',
+  })
 })

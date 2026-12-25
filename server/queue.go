@@ -280,7 +280,7 @@ func (h *chatHub) outboxSent(name, id string, err error) {
 		if rm.outbox[i].ID != id {
 			continue
 		}
-		if err != nil {
+		if err != nil || h.s.isACPChat(name) || h.s.isNativeStreamChat(name) {
 			rm.outbox = append(rm.outbox[:i:i], rm.outbox[i+1:]...)
 		} else {
 			rm.outbox[i].sent = time.Now().UnixMilli()
@@ -320,9 +320,20 @@ func (h *chatHub) waitTyped(rm *room, max time.Duration) {
 
 // pushQueueLocked：要显示的变了就推给页面
 func (h *chatHub) pushQueueLocked(rm *room, status string) {
-	q := rm.queueLocked(status)
+	q := h.roomQueueLocked(rm, status)
 	if j := mustString(q); j != rm.lastQueue {
 		rm.lastQueue = j
 		rm.broadcastLocked(map[string]any{"type": "queue", "queue": q})
 	}
+}
+
+func (h *chatHub) roomQueueLocked(rm *room, status string) []QueuedMsg {
+	q := rm.queueLocked(status)
+	if aq := h.acpQueuedMsgs(rm.name); len(aq) > 0 {
+		q = append(q, aq...)
+	}
+	if nq := h.nativeStreamQueuedMsgs(rm.name); len(nq) > 0 {
+		q = append(q, nq...)
+	}
+	return q
 }

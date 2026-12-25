@@ -2163,3 +2163,76 @@ esac
 		t.Fatalf("indeterminate 窗格应尝试发送 2 次 Escape 再 fail-closed，实际:\n%s", sent4)
 	}
 }
+
+// 展示名词序和 modelID 不同的自定义提供方（cch/deepseek-flash-v4.1 → "DeepSeek V4.1 Flash CCH"）：
+// 不能错配到名字更像的 opencode-go/deepseek-v4.1-flash。底栏和选择器文字取自真实的 OpenCode v2.5.1
+func TestOpencodeDisplayNameProvider(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("RCWEB_STATE_DIR", t.TempDir())
+	dir := t.TempDir()
+	db, _ := opencodeTestV2DB(t, dir)
+	s := &Server{cfg: &Config{OpencodeDir: dir, OpencodeBin: "opencode"}}
+	s.opencodeCat.models = []string{
+		"opencode-go/deepseek-v4.1-flash", "opencode-go/deepseek-v4.1-flash-fast", "opencode-go/glm-5.4",
+		"cch/deepseek-flash-v4.1", "google-ai-plan/gemini-4-neon", "opencode/deepseek-v4.1-flash-free",
+		"deepseek/deepseek-v4.1-flash", "openrouter/anthropic/claude-sonnet-4",
+	}
+	s.opencodeCat.fetched = time.Now()
+
+	for display, want := range map[string]string{
+		"DeepSeek V4.1 Flash CCH":                    "cch/deepseek-flash-v4.1",
+		"DeepSeek V4.1 Flash DeepSeek":               "deepseek/deepseek-v4.1-flash",
+		"DeepSeek V4.1 Flash 1214 OpenCode Go":       "opencode-go/deepseek-v4.1-flash",
+		"DeepSeek V4.1 Flash 1214 Fast OpenCode Go":  "opencode-go/deepseek-v4.1-flash-fast",
+		"DeepSeek V4.1 Flash 1214 Free OpenCode API": "opencode/deepseek-v4.1-flash-free",
+		"Gemini 4 Neon Google AI Ultra plan":         "google-ai-plan/gemini-4-neon",
+		"Claude Sonnet 4 OpenRouter":                 "openrouter/anthropic/claude-sonnet-4",
+	} {
+		slug, _, ok := s.opencodeResolve(display)
+		if !ok || slug != want || !s.opencodeFooterNamesModel(display, slug) {
+			t.Errorf("%q 应对到 %s，实际 %q（ok=%v）", display, want, slug, ok)
+		}
+	}
+	if s.opencodeFooterNamesModel("DeepSeek V4.1 Flash My Relay", "opencode-go/deepseek-v4.1-flash") {
+		t.Error("没点名任何已知 provider 的展示名不能算明确指向")
+	}
+
+	// 启动后核验：指定 cch 起来的对话要认得出，别家的同名模型和 cch 的变体不能放过
+	footer := func(model string) string {
+		return "  ┃\n  ┃\n  ┃\n  ┃  Build · " + model + " · max\n  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀\n  /tmp/proj                 34.7K (3%)  ctrl+p commands\n"
+	}
+	if !s.opencodeFooterMatchesRequest(footer("DeepSeek V4.1 Flash CCH"), "cch/deepseek-flash-v4.1", "max") {
+		t.Error("底栏显示 CCH 时应认得出 cch/deepseek-flash-v4.1")
+	}
+	if s.opencodeFooterMatchesRequest(footer("DeepSeek V4.1 Flash CCH"), "opencode-go/deepseek-v4.1-flash", "") {
+		t.Error("底栏显示 CCH 时不能当成 opencode-go")
+	}
+	if s.opencodeFooterMatchesRequest(footer("DeepSeek V4.1 Flash Pro CCH"), "cch/deepseek-flash-v4.1", "") {
+		t.Error("底栏多出 Pro 时不能当成 cch/deepseek-flash-v4.1")
+	}
+
+	// 整条探测：底栏明确时跟底栏走，认不出提供方时以会话库为准
+	cwd := t.TempDir()
+	now := time.Now().UnixMilli()
+	opencodeExec(t, db, `INSERT INTO session_v2 (id, directory, title, model, time_created, time_updated) VALUES (?,?,?,?,?,?)`,
+		"ses_cch", cwd, "cch 会话", `{"id":"deepseek-flash-v4.1","providerID":"cch","variant":"max"}`, now, now)
+	paneFile := filepath.Join(t.TempDir(), "pane")
+	bin := filepath.Join(t.TempDir(), "fake-tmux")
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\ncase \"$*\" in *capture-pane*) cat '"+paneFile+"';; esac\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	s.cfg.TmuxBin = bin
+	for display, want := range map[string]string{
+		"DeepSeek V4.1 Flash CCH":              "cch/deepseek-flash-v4.1",
+		"DeepSeek V4.1 Flash My Relay":         "cch/deepseek-flash-v4.1",         // 提供方名认不出：不猜，用会话库的
+		"DeepSeek V4.1 Flash 1214 OpenCode Go": "opencode-go/deepseek-v4.1-flash", // 刚在终端里切过去、还没发消息
+	} {
+		if err := os.WriteFile(paneFile, []byte(footer(display)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		p := s.probeOpencode(0, &TmuxSession{Name: "oc"}, agentState{Agent: agentOpencode, SessionID: "ses_cch", Cwd: cwd}, map[string]bool{})
+		if p.SessionID != "ses_cch" || p.Model != want || p.Effort != "max" {
+			t.Errorf("底栏 %q：应为 %s max，实际会话 %q 模型 %q %q", display, want, p.SessionID, p.Model, p.Effort)
+		}
+	}
+}

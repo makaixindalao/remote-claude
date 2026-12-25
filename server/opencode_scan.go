@@ -602,6 +602,7 @@ func (s *Server) probeOpencode(pid int, t *TmuxSession, prev agentState, claimed
 
 	paneBusy, paneIdle := false, false
 	paneCtxPct := 0
+	modelSure := false // 底栏的展示名确实对上了 p.Model，不是按模型名猜的
 	var tuiDlg *TUIDialog
 	if paneErr == nil {
 		paneBusy, paneIdle = opencodePaneState(pane)
@@ -611,6 +612,7 @@ func (s *Server) probeOpencode(pid int, t *TmuxSession, prev agentState, claimed
 			if slug, _, found := s.opencodeResolve(model); found && slug != "" {
 				resolved = slug
 			}
+			modelSure = s.opencodeFooterNamesModel(model, resolved)
 			p.Model, p.Effort, p.Mode = resolved, effort, mode
 			p.SettingsAt = time.Now().Add(-3 * time.Second).UnixMilli()
 			h.Model = strings.TrimSpace(cmp.Or(model, resolved) + " " + effort)
@@ -658,8 +660,8 @@ func (s *Server) probeOpencode(pid int, t *TmuxSession, prev agentState, claimed
 		ins := opencodeInspectSession(sess)
 		p.turnAt = ins.turnAt
 
-		// DB 里的模型名是权威的 provider/model ID，优先于底栏展示名
-		if ins.model != "" && (p.Model == "" || !strings.Contains(p.Model, "/")) {
+		// DB 里的模型名是权威的 provider/model ID；底栏只有明确对上某个模型时才优先（刚在终端里切了、还没发消息，DB 还是旧的）
+		if ins.model != "" && !modelSure {
 			p.Model = ins.model
 			p.SettingsAt = max(p.SettingsAt, ins.turnAt)
 		}

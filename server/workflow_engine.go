@@ -1579,6 +1579,8 @@ func (h *workflowHub) getOrStartSession(ctx context.Context, task *WorkflowTask,
 		transport = "omp-rpc"
 	case agentOpencode:
 		transport = "opencode-json"
+	case agentDsh:
+		transport = "dsh-acp"
 	}
 	run := &WorkflowRun{
 		ID:              runID,

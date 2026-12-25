@@ -46,6 +46,8 @@ func wrapperScriptAgent(script string) string {
 	switch stem {
 	case agentClaude, agentCodex, agentGrok, agentOmp, agentOpencode:
 		return stem
+	case "dsh-tui", "dst", "dsh":
+		return agentDsh
 	}
 	// 仅在 node_modules 目录下按精确包名段识别（例如 .../node_modules/@oh-my-pi/pi-coding-agent/...）
 	if idx := strings.Index(p, "/node_modules/"); idx >= 0 {
@@ -56,6 +58,12 @@ func wrapperScriptAgent(script string) string {
 				return agentOmp
 			case "opencode", "opencode-ai":
 				return agentOpencode
+			case "@deepseek-harness-tui", "dsh-tui":
+				return agentDsh
+			case "@deepseek-ai":
+				if i+1 < len(segs) && segs[i+1] == "dsh" {
+					return agentDsh
+				}
 			case "@openai":
 				if i+1 < len(segs) && segs[i+1] == "codex" {
 					return agentCodex
@@ -128,6 +136,10 @@ func agentOfArgs(comm string, args []string) (agent string, cli bool) {
 		rest = rest[1:]
 	}
 	for _, n := range names {
+		if n == "dsh-tui" || n == "dst" {
+			agent = agentDsh
+			break
+		}
 		if validAgent(n) {
 			agent = n
 			break
@@ -193,6 +205,30 @@ func agentOfArgs(comm string, args []string) (agent string, cli bool) {
 		case "run", "serve", "acp", "api", "debug", "auth", "mcp", "plugin", "models", "stats",
 			"session", "service", "reload", "machine", "pair", "upgrade", "update", "uninstall":
 			return "", true
+		}
+	}
+	// dsh / dsh-tui：acp / headless / web 等非 TUI profile 与管理子命令不算终端 TUI 对话
+	if agent == agentDsh {
+		for i, a := range rest {
+			if a == "-p" || a == "--print" || a == "--version" || a == "-V" || a == "-v" || a == "--help" || a == "-h" ||
+				a == "--dump-config" || a == "--dump-config-schema" || a == "--dump-default-config" {
+				return "", true
+			}
+			if v, ok := strings.CutPrefix(a, "--profile="); ok {
+				if v != "dsh-tui" && v != "tui" {
+					return "", true
+				}
+			} else if a == "--profile" && i+1 < len(rest) {
+				if v := rest[i+1]; v != "dsh-tui" && v != "tui" {
+					return "", true
+				}
+			}
+		}
+		if len(rest) > 0 {
+			switch rest[0] {
+			case "acp", "headless", "web", "run", "cli", "plugin", "update", "migrate", "doctor", "safe", "version", "help":
+				return "", true
+			}
 		}
 	}
 	return agent, true
@@ -295,6 +331,9 @@ func (s *Server) scanAgents(list []TmuxSession) {
 		if known && !a.Scanned {
 			continue // hooks 报着的
 		}
+		if isNativeVia(t.Via) {
+			continue // 原生协议对话（ACP / stream / app-server）状态由驱动实时维护，无需扫描进程
+		}
 		if t.Via == viaOrcaChat {
 			s.scanOrcaChat(t, a, known) // Orca 的对话（orca_chat.go）：t.pid 就是 claude 本身，没在跑是 0
 			continue
@@ -338,6 +377,11 @@ func (s *Server) scanAgents(list []TmuxSession) {
 		case agentOpencode:
 			p := s.probeOpencode(pid, t, a, claimed)
 			s.codexScanned(t.Name, &p)
+			t.Doing, t.Health = p.Doing, p.Health
+			continue
+		case agentDsh:
+			p := s.probeDshTui(pid, t, a)
+			s.status.scanned(t.Name, p.scanInfo, p.Title)
 			t.Doing, t.Health = p.Doing, p.Health
 			continue
 		}
@@ -476,12 +520,18 @@ func (st *statusStore) scanned(name string, c scanInfo, title string) {
 	if a.SessionID != c.SessionID { // 窗格里换了会话（/clear、/resume、退出后又开了一个）
 		a.Title, a.Name, a.Detail, a.Transcript = "", "", "", ""
 	}
-	if scannedAgent(c.Agent) {
-		// 模型、effort、权限以会话记录里最新的为准；网页上刚选的（起的时候、刚切的）比它新就先留着
+	if scannedAgent(c.Agent) || c.Agent == agentDsh {
+		// 模型、effort、权限以会话记录或终端接力已确认的最新值为准；网页上刚选的（起的时候、刚切的）比它新就先留着
 		if c.SettingsAt > 0 && c.SettingsAt >= a.ModelAt {
 			a.Model, a.Effort, a.Mode = c.Model, c.Effort, cmp.Or(c.Mode, a.Mode)
+			if fresh || c.SettingsAt > a.ModelAt {
+				a.ModelAt = c.SettingsAt
+			}
+			if c.Effort != "" && (fresh || c.SettingsAt > a.EffortAt) {
+				a.EffortAt = c.SettingsAt
+			}
 		}
-		a.Transcript = c.Transcript
+		a.Transcript = cmp.Or(c.Transcript, a.Transcript)
 	} else if a.Pid != c.Pid {
 		// 起的时候选的模型；之后在会话里 /model 切的看会话文件里的回显（比这个新，见 chat.go 的 newer）
 		a.Model, a.ModelAt = c.Model, 0
@@ -576,4 +626,60 @@ func (st *statusStore) dropScanned(name string) {
 	if onChange != nil {
 		onChange(name)
 	}
+}
+
+// probeDshTui 扫描在 tmux 中手动运行或通过「在终端里继续」打开的 dsh-tui 进程，
+// 解析 --resume <id> 参数或沿用已有 SessionID 关联磁盘日志，使终端刷新/重连可核验归属。
+func (s *Server) probeDshTui(pid int, t *TmuxSession, prev agentState) agentProbe {
+	sid := ""
+	args := procArgs(pid)
+	for i := 0; i < len(args); i++ {
+		if args[i] == "--resume" && i+1 < len(args) {
+			sid = strings.TrimSpace(args[i+1])
+			break
+		}
+		if v, ok := strings.CutPrefix(args[i], "--resume="); ok {
+			sid = strings.TrimSpace(v)
+			break
+		}
+	}
+	if sid == "" && normAgent(prev.Agent) == agentDsh {
+		sid = prev.SessionID
+	}
+	p := agentProbe{
+		scanInfo: scanInfo{
+			Agent:     agentDsh,
+			Pid:       pid,
+			SessionID: sid,
+			Cwd:       cmp.Or(prev.Cwd, t.Path),
+			Status:    "idle",
+			Mode:      prev.Mode,
+			Model:     prev.Model,
+			Effort:    prev.Effort,
+		},
+		Title: prev.Title,
+	}
+	if sid != "" {
+		if sess, ok := s.dshByID(sid); ok {
+			p.Cwd = cmp.Or(sess.cwd, p.Cwd)
+			p.Title = cmp.Or(sess.title, p.Title)
+			if prev.ModelAt == 0 || sess.mtime > prev.ModelAt {
+				p.Model = cmp.Or(sess.model, p.Model)
+				p.Effort = cmp.Or(sess.effort, p.Effort)
+				p.Mode = cmp.Or(sess.mode, p.Mode)
+				p.SettingsAt = sess.mtime
+			} else {
+				// 磁盘日志比已确认状态（如终端接力刚落盘的 read-only）更旧：绝不借用新时间戳覆盖已有值，只补空字段
+				p.Model = cmp.Or(p.Model, sess.model)
+				p.Effort = cmp.Or(p.Effort, sess.effort)
+				p.Mode = cmp.Or(p.Mode, sess.mode)
+			}
+			if sess.turnOpen {
+				p.Status = "busy"
+			}
+		}
+	} else if time.Now().UnixMilli()-t.Output < outputActive.Milliseconds() {
+		p.Status = "busy"
+	}
+	return p
 }

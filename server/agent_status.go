@@ -109,6 +109,7 @@ type statusStore struct {
 	onSync   func(map[string]agentState)   // 扫完 tmux，还在的那些（记下开着哪些对话，开机续上用，见 boot_restore.go）
 	manual   func(sessionID string) string // 手动改的对话名称（titles.go）；通知里写是哪个会话时用
 	places   func() map[string]string      // 改过显示名称的项目：目录 → 名称（projects_manage.go）；同上
+	isLive   func(name string) bool        // 实时检查某对话是否由原生 ACP 托管存活，防止 tmux 快照竞态误删刚建状态
 }
 
 func newStatusStore(dir string) *statusStore {
@@ -542,18 +543,36 @@ func (st *statusStore) watch(name string, on bool) {
 // sync 用 tmux list-sessions 的结果对一遍：会话没了的删掉；running 但很久没输出的改成 idle；
 // bg 是「后台还有没有活」（只算了停着的那几个）：有就标 background，background 的活都完了就算做完（done，不另发通知 ——
 // 一般 claude 会接着处理后台的结果，那一轮的 Stop 才发）。返回每个还在的会话的状态
+// drop 显式删除一条状态记录（用于终端接力将 ACP 归属移交回 tmux 扫描链路时清理旧 Scanned=false 条目）
+func (st *statusStore) drop(name string) {
+	if st == nil {
+		return
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if _, ok := st.m[name]; ok {
+		delete(st.m, name)
+		st.saveLocked()
+	}
+}
+
 func (st *statusStore) sync(list []TmuxSession, activity map[string]int64, bg map[string]bool) map[string]agentState {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	alive := map[string]bool{}
+	viaNativeSet := map[string]bool{}
 	for _, t := range list {
 		alive[t.Name] = true
+		if isNativeVia(t.Via) {
+			viaNativeSet[t.Name] = true
+		}
 	}
 	changed := false
 	out := map[string]agentState{}
 	now := time.Now()
 	for name, a := range st.m {
-		if !alive[name] {
+		nativeLive := viaNativeSet[name] || (st.isLive != nil && st.isLive(name))
+		if !alive[name] && !nativeLive {
 			if a.Asleep > 0 {
 				continue // 睡着的本来就没有 tmux 会话（也不算「还在的」：开机不用续，见 boot_restore.go）
 			}
@@ -561,8 +580,8 @@ func (st *statusStore) sync(list []TmuxSession, activity map[string]int64, bg ma
 			changed = true
 			continue
 		}
-		// 扫出来的状态是 claude 自己记的，不用按输出猜
-		if !a.Scanned && a.Status == "running" && activity[name] > 0 && now.Sub(time.UnixMilli(activity[name])) > staleRunning &&
+		// 扫出来的状态是 claude 自己记的，不用按输出猜；原生 ACP / stream / app-server 会话运行态由协议生命周期唯一驱动，不套用 tmux 90s staleRunning 推断
+		if !a.Scanned && !nativeLive && !acpChatAgent(a.Agent) && a.Status == "running" && activity[name] > 0 && now.Sub(time.UnixMilli(activity[name])) > staleRunning &&
 			now.Sub(time.UnixMilli(a.Since)) > staleRunning {
 			st.setLocked(a, "idle")
 			changed = true

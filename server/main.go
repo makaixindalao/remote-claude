@@ -45,6 +45,9 @@ type Config struct {
 	OmpBin      string
 	OpencodeDir string // opencode（OpenCode）的数据目录（默认 ~/.local/share/opencode），会话在 opencode.db（见 opencode.go）
 	OpencodeBin string
+	DshDir      string // dsh（DeepSeek Harness / dsh-tui）的数据目录（DSH_HOME，默认 ~/.dsh），会话在 sessions/ 下（见 dsh.go）
+	DshBin      string // dsh CLI 路径（供 `dsh --profile acp` 使用）
+	DshTuiBin   string // dsh-tui 路径（供终端模式使用）
 	TmuxBin     string
 	// 网页终端新建 tmux 会话时，是否像 scc 一样补 --dangerously-skip-permissions
 	TermSkipPermissions bool
@@ -111,6 +114,8 @@ func main() {
 	}
 	if !cfg.HubOnly { // 只当网页主机的不跑对话，这些都没它的事
 		s.shareReclaudeData()     // reclaude 各组织的配置目录接到同一份数据上（见 reclaude_share.go），先于下面读对话的那些
+		s.recoverACPOnStart()     // 上次运行中的 ACP 网页对话（dsh / agy / opencode）转为休眠态，发消息即自动唤醒
+		s.recoverNativeOnStart()  // 上次运行中的原生流网页对话（claude / codex）转为休眠态，发消息即自动唤醒
 		go s.ensureRC()           // Remote Control 开着就拉起来（VPS 重启后）
 		go s.watchTmux()          // 没开着页面也照样扫 tmux：认 CLI、发通知、关掉闲置的终端
 		go s.chats.watchDialogs() // 终端里等着的权限确认：到点自动同意
@@ -134,6 +139,8 @@ func main() {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(shutdownCtx)
+		s.acp.shutdownAll()
+		s.native.shutdownAll()
 		s.workflows.shutdown()
 	}()
 
@@ -157,6 +164,8 @@ func main() {
 		case <-time.After(10 * time.Second):
 		}
 	} else {
+		s.acp.shutdownAll()
+		s.native.shutdownAll()
 		s.workflows.shutdown()
 	}
 	if restartRequested.Load() {
@@ -244,6 +253,9 @@ func loadConfig() (*Config, error) {
 		OmpBin:              env("RCWEB_OMP_BIN", "omp"),
 		OpencodeDir:         opencodeDefaultDir(home),
 		OpencodeBin:         env("RCWEB_OPENCODE_BIN", "opencode"),
+		DshDir:              agentDir("RCWEB_DSH_DIR", "DSH_HOME", home, ".dsh"),
+		DshBin:              env("RCWEB_DSH_BIN", "dsh"),
+		DshTuiBin:           env("RCWEB_DSH_TUI_BIN", "dsh-tui"),
 		TmuxBin:             env("RCWEB_TMUX_BIN", "tmux"),
 		TermSkipPermissions: env("RCWEB_TERM_SKIP_PERMISSIONS", "1") == "1",
 		Name:                machineName(os.Getenv("RCWEB_NAME")),

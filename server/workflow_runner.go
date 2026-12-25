@@ -111,6 +111,8 @@ func (f *realWfRunnerFactory) StartStream(ctx context.Context, opts StreamStartO
 		return startOmpRpcSession(ctx, f.s, f.s.agentBin(agentOmp), opts)
 	case agentOpencode:
 		return startOpencodeStreamSession(ctx, f.s, f.s.agentBin(agentOpencode), opts)
+	case agentDsh:
+		return startDshACPStreamSession(ctx, f.s, opts)
 	default:
 		return nil, fmt.Errorf("不支持的工作流 CLI: %s", opts.Endpoint.Agent)
 	}
@@ -130,6 +132,8 @@ func (f *realWfRunnerFactory) RunHeadlessJSON(ctx context.Context, opts Headless
 		return runOmpHeadlessJSON(ctx, f.s, f.s.agentBin(agentOmp), opts)
 	case agentOpencode:
 		return runOpencodeHeadlessJSON(ctx, f.s, f.s.agentBin(agentOpencode), opts)
+	case agentDsh:
+		return runDshHeadlessJSON(ctx, f.s, opts)
 	default:
 		return HeadlessReviewOutput{}, fmt.Errorf("不支持的审查 CLI: %s", opts.Endpoint.Agent)
 	}

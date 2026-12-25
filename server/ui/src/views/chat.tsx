@@ -182,9 +182,11 @@ export function ChatView({ id }: { id: string }) {
   }, [id, pins])
 
   const running = info?.state === 'running'
-  // Orca 自己的对话（../../orca_chat.go）：底下没有终端，切终端、回退、立即发送都没有；要你回答的问题在 Orca 里弹
+  // Orca 自己的对话（../../orca_chat.go）与原生协议直连对话（ACP / stream-json / app-server）：底下没有终端，切终端、回退、立即发送都没有
   const orcaChat = info?.via === 'orca-chat'
-  const where = orcaChat ? 'Orca 里' : '终端里'
+  const nativeChat = !!info?.via && !orcaChat
+  const noTerm = orcaChat || nativeChat
+  const where = orcaChat ? 'Orca 里' : nativeChat ? '网页里' : '终端里'
   // 有排着的消息（终端收下了、Claude 还没看到）：点中断会把它们马上发出去（和 TUI 的 Esc 一样）
   const queued = running && chat.queue.some((q) => q.state === 'queued')
   // 等你回答，但网页上没有卡片：TUI 自己弹了框（终端页开着时来的请求、rcweb 重启前挂着的、/model 这类选择列表），得去终端里处理。
@@ -203,7 +205,7 @@ export function ChatView({ id }: { id: string }) {
   const targets = useMemo(() => (agent === 'claude' ? rewindTargets(entries, chat.start) : []), [agent, entries, chat.start])
   const [picking, setPicking] = useState(false)
   const [finding, setFinding] = useState<number>() // 点了哪条、服务器正在终端里找
-  const canRewind = agent === 'claude' && !orcaChat && conn === 'open' && !running && pending.length === 0 && !dialog && !inTerminal
+  const canRewind = agent === 'claude' && !noTerm && conn === 'open' && !running && pending.length === 0 && !dialog && !inTerminal
   const startRewind = (ei: number) => {
     if (canRewind && finding === undefined && chat.rewind(ei)) setFinding(ei)
   }
@@ -265,9 +267,9 @@ export function ChatView({ id }: { id: string }) {
 
   const webCommands = useMemo<WebCommand[]>(
     () => [
-      { name: 'exit', description: `结束这个对话（关掉 tmux 里的 ${who}，会话记录还在）`, run: () => close().then((ok) => ok && navigate(href.home())) },
+      { name: 'exit', description: noTerm ? `结束这个对话（关闭 ${who} 会话，会话记录还在）` : `结束这个对话（关掉 tmux 里的 ${who}，会话记录还在）`, run: () => close().then((ok) => ok && navigate(href.home())) },
       { name: 'resume', description: '打开这个项目的会话列表', run: () => info && navigate(href.project(info.project)) },
-      ...(orcaChat ? [] : [{ name: 'terminal', description: '切到网页终端（同一个 TUI，所有交互命令都能用）', run: toTerminal }]),
+      ...(noTerm ? [] : [{ name: 'terminal', description: '切到网页终端（同一个 TUI，所有交互命令都能用）', run: toTerminal }]),
     ],
     [info],
   )
@@ -308,8 +310,8 @@ export function ChatView({ id }: { id: string }) {
           }
         >
           {info?.project
-            ? `tmux 里的 ${who} 已经退出了（/exit、结束对话，或者机器重启过）。会话记录还在：在下面接着说（快捷命令也行），会重新起一个 ${who} 续上它。`
-            : `tmux 里的 ${who} 已经退出了（/exit、结束对话，或者机器重启过）。会话记录还在，打开它就能接着说。`}
+            ? `${noTerm ? who : `tmux 里的 ${who}`} 已经退出了（/exit、结束对话，或者机器重启过）。会话记录还在：在下面接着说（快捷命令也行），会重新起一个 ${who} 续上它。`
+            : `${noTerm ? who : `tmux 里的 ${who}`} 已经退出了（/exit、结束对话，或者机器重启过）。会话记录还在，打开它就能接着说。`}
         </NotFound>
         {/* 和会话记录页底下的是同一个：续上以后多半还是同一个 tmux 名（地址不变），这一页自己重连 */}
         {info?.project && (
@@ -384,7 +386,7 @@ export function ChatView({ id }: { id: string }) {
         ) : (
           agent === 'claude' &&
           info &&
-          !orcaChat && (
+          !noTerm && (
             // 没在跑的时候同一个位置是「回退」：终端里的 Esc Esc
             <Button
               variant="outline"
@@ -401,7 +403,7 @@ export function ChatView({ id }: { id: string }) {
           )
         )}
         {/* 分栏里窄的那一栏先让出这个：右边「⋮」里也有 */}
-        {!orcaChat && (
+        {!noTerm && (
           <Button variant="outline" size="sm" onClick={toTerminal} aria-label="切到终端" title="切到网页终端：同一个 TUI" className={cn(pane.compact && 'hidden @md/header:inline-flex')}>
             <SquareTerminalIcon /> <span className="hidden @2xl/header:inline">终端</span>
           </Button>
@@ -424,7 +426,7 @@ export function ChatView({ id }: { id: string }) {
                 <a href={href.session(info.project, info.sessionId, agent)}>查看会话记录</a>
               </DropdownMenuItem>
             )}
-            {!orcaChat && (
+            {!noTerm && (
               <DropdownMenuItem onClick={toTerminal}>
                 <SquareTerminalIcon /> 切到终端
               </DropdownMenuItem>
@@ -489,7 +491,7 @@ export function ChatView({ id }: { id: string }) {
                 {running && pending.length === 0 && !inTerminal && !dialog && (
                   <Activity activity={activityOf(info?.activity, entries)} since={turnStart(entries)} skew={chat.skew} color={agentColor[agent]} agent={agent} />
                 )}
-                <QueuedMessages items={chat.queue} onSendNow={agent === 'claude' && !orcaChat && running ? chat.sendNow : undefined} />
+                <QueuedMessages items={chat.queue} onSendNow={agent === 'claude' && !noTerm && running ? chat.sendNow : undefined} />
                 {result?.ok && !running && (
                   <p className="text-xs text-muted-foreground">
                     完成 · {(result.durationMs / 1000).toFixed(1)}s{result.cost > 0 && ` · $${result.cost.toFixed(4)}`}
@@ -535,7 +537,7 @@ export function ChatView({ id }: { id: string }) {
               <span className="min-w-0 text-center">
                 {who} 在{where}等你处理{info?.detail ? `：${info.detail}` : '（权限确认、提问或者选择列表）'}
               </span>
-              {!orcaChat && (
+              {!noTerm && (
                 <Button size="sm" variant="outline" className="shrink-0 bg-background" onClick={toTerminal}>
                   <SquareTerminalIcon /> 去终端处理
                 </Button>
@@ -612,7 +614,7 @@ export function ChatView({ id }: { id: string }) {
             running={running}
             onSend={chat.sendText}
             onInterrupt={chat.interrupt}
-            onSendNow={agent === 'claude' && !orcaChat ? chat.sendNow : undefined}
+            onSendNow={agent === 'claude' && !noTerm ? chat.sendNow : undefined}
             queued={queued}
             suggestion={chat.suggestion}
             history={history}

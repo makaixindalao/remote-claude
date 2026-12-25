@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,6 +9,7 @@ import (
 	"io"
 	"maps"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -145,10 +147,21 @@ func (s *Server) tmuxSessions() []TmuxSession {
 		list = append(list, t)
 		output[t.Name] = t.Output
 	}
+	for _, t := range s.acpSessions() {
+		list = append(list, t)
+		output[t.Name] = t.Output
+	}
+	for _, t := range s.nativeSessions() {
+		list = append(list, t)
+		output[t.Name] = t.Output
+	}
 	if s.status != nil && tmuxOK {
 		s.scanAgents(list)
 		names := make(map[string]string, len(list))
 		for _, t := range list {
+			if isNativeVia(t.Via) {
+				continue // 无 tmux 窗格的原生对话没有 paneTitle，避免空串清空恢复的 a.Name。Orca 对话的名称就是从 paneTitle 来的，不能跳过
+			}
 			names[t.Name] = claudeName(t.paneTitle)
 		}
 		s.status.named(names)
@@ -207,29 +220,60 @@ func (s *Server) backgroundOf(list []TmuxSession) map[string]bool {
 	return out
 }
 
-func (s *Server) tmuxHas(name string) bool {
+func (s *Server) realTermHas(name string) bool {
 	if _, ok := s.orca.term(name); ok {
 		return true
 	}
 	return hasTmux && s.tmux("has-session", "-t", "="+name).Run() == nil
 }
 
-// agentCommand 是 tmux 会话 name 里跑的那条命令。claude 和 scc 拼的是同一条：摘掉 TMUX（否则 claude 降到 256 色），
-// 默认补 --dangerously-skip-permissions，root 下配 IS_SANDBOX=1（见 docs/03-scc.md）。
-// codex / grok 照此补各自「不再逐个确认」的开关，续会话各用各的参数。
-// newID 是新对话预先定好的会话 ID（claude / grok 的 --session-id），和 resume 二选一。
-// claude 另外：--add-dir 网页上传目录（上传的文件在这，见 uploads.go），--settings 挂上报状态的 hooks（见 hooks.go）
+func (s *Server) tmuxHas(name string) bool {
+	if s.acp.has(name) || s.native.has(name) {
+		return true
+	}
+	return s.realTermHas(name)
+}
+
+// agentCommand 是 tmux 会话 name 里跑的那条命令（全新终端走默认权限配置）。
 func (s *Server) agentCommand(agent, name, resume, newID string) string {
+	return s.agentCommandFor(agent, name, resume, newID, "")
+}
+
+// agentCommandFor 与 agentCommand 相同，但当从已有原生协议会话（ACP / Claude stream / Codex app-server）
+// 接力到终端时，严格保留原会话权限模式而绝不应用全局 RCWEB_TERM_SKIP_PERMISSIONS 强制提权。
+func (s *Server) agentCommandFor(agent, name, resume, newID, resumeMode string) string {
 	skip := s.cfg.TermSkipPermissions
+	preserveMode := resume != "" && (acpChatAgent(agent) || (nativeStreamAgent(agent) && resumeMode != ""))
+	if preserveMode {
+		skip = false
+		if !validMode(agent, resumeMode) {
+			resumeMode = defaultMode(agent)
+		}
+	}
 	parts := []string{"env", "-u", "TMUX", "-u", "TMUX_PANE"}
-	if skip && agent == agentClaude {
+	if agent == agentClaude && (skip || (preserveMode && resumeMode == "bypassPermissions")) {
 		parts = append(parts, "IS_SANDBOX=1")
 	}
+	if agent == agentDsh {
+		if preserveMode {
+			parts = append(parts, "DSH_PERMISSION_MODE="+resumeMode)
+		} else if skip {
+			parts = append(parts, "DSH_PERMISSION_MODE=danger-full-access")
+		}
+	}
 	parts = append(parts, s.agentEnvArgs(agent)...)
-	parts = append(parts, shq(s.agentBin(agent)))
+	if agent == agentDsh {
+		parts = append(parts, shq(cmp.Or(s.cfg.DshTuiBin, "dsh-tui")))
+	} else {
+		parts = append(parts, shq(s.agentBin(agent)))
+	}
 	switch agent {
 	case agentCodex:
-		if skip {
+		if preserveMode {
+			if _, flags, ok := codexMode(resumeMode); ok {
+				parts = append(parts, flags...)
+			}
+		} else if skip {
 			parts = append(parts, "--dangerously-bypass-approvals-and-sandbox")
 		}
 		if resume != "" {
@@ -246,7 +290,14 @@ func (s *Server) agentCommand(agent, name, resume, newID string) string {
 			parts = append(parts, "--resume", resume)
 		}
 	case agentAgy:
-		if skip {
+		if preserveMode {
+			switch resumeMode {
+			case "bypassPermissions":
+				parts = append(parts, "--dangerously-skip-permissions")
+			case "auto", "accept-edits", "plan":
+				parts = append(parts, "--mode", resumeMode)
+			}
+		} else if skip {
 			parts = append(parts, "--dangerously-skip-permissions")
 		}
 		if resume != "" {
@@ -262,14 +313,29 @@ func (s *Server) agentCommand(agent, name, resume, newID string) string {
 			parts = append(parts, "--session-id", shq(newID))
 		}
 	case agentOpencode:
-		if skip {
+		if preserveMode {
+			if resumeMode == "auto" {
+				parts = append(parts, "--auto")
+			}
+		} else if skip {
 			parts = append(parts, "--auto")
 		}
 		if resume != "" {
 			parts = append(parts, "--session", shq(resume))
 		}
+	case agentDsh:
+		if resume != "" {
+			parts = append(parts, "--resume", shq(resume))
+		}
 	default:
-		if skip {
+		if preserveMode {
+			if resumeMode == "bypassPermissions" {
+				parts = append(parts, "--dangerously-skip-permissions")
+			} else if resumeMode != "" {
+				// 包括 "default" 在内一律显式传 --permission-mode，防止落回用户 settings.json 的 defaultMode（如 auto）造成静默提权
+				parts = append(parts, "--permission-mode", resumeMode)
+			}
+		} else if skip {
 			parts = append(parts, "--dangerously-skip-permissions")
 		}
 		parts = append(parts, s.claudeTail(name, resume, newID, nil)...)
@@ -381,92 +447,99 @@ func (s *Server) handleTermWS(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusConflict, "这是 Orca 里的对话，没有终端：在对话页里聊，或者到 Orca 里看")
 		return
 	}
-
-	// 休眠着的对话：先原样接上再接进去（别在这个名字上另起一个 —— 那样模型、权限模式都不对了）
-	if err := s.wake(name); err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+	isACPResume := acpChatAgent(mode) && resume != ""
+	hasNativeStream := false
+	if nativeStreamAgent(mode) && resume != "" {
+		_, bySID := s.native.bySessionID(mode, resume)
+		byStatus := false
+		if s.status != nil {
+			if other := s.status.tmuxForSession(mode, resume); other != "" {
+				byStatus = s.isNativeStreamChat(other)
+			}
+		}
+		hasNativeStream = s.isNativeStreamChat(name) || bySID || byStatus
+	}
+	isNativeResume := isACPResume || hasNativeStream
+	// 活跃或休眠中的原生协议对话（ACP / stream / app-server）：若不是显式从会话页点「在终端里继续」，
+	// 一律直接拒绝（绝不误唤醒原生进程再去 tmux attach 失败）
+	if (s.isACPChat(name) || s.isNativeStreamChat(name)) && !isNativeResume {
+		who := agentName(s.chats.agentOf(name))
+		writeErr(w, http.StatusConflict, fmt.Sprintf("这是 %s 原生协议对话，没有终端：在对话页里聊，或在会话记录页点「在终端里继续」打开终端", who))
 		return
 	}
-	if s.tmuxHas(name) {
-		if resume != "" && mode != "attach" && mode != "shell" {
-			// 已有同名 tmux 会话且本次请求明确要 resume 指定会话：先刷新并核验该窗格当前的 CLI 与会话 ID，
-			// 防止窗格里已切到别的会话或无法确认归属时盲目 attach 进错误会话。
-			s.tmuxSessions()
-			if a, ok := s.status.get(name); ok {
-				if normAgent(a.Agent) != agent || a.SessionID != resume {
-					actualSID := a.SessionID
-					if actualSID == "" {
-						actualSID = "空"
+
+	if !isNativeResume {
+		// 非 ACP 终端接力：休眠着的对话先原样接上再接进去
+		if err := s.wake(name); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if s.acp.has(name) || s.native.has(name) {
+			who := agentName(s.chats.agentOf(name))
+			writeErr(w, http.StatusConflict, fmt.Sprintf("这是 %s 原生协议对话，没有终端：在对话页里聊，或在会话记录页点「在终端里继续」打开终端", who))
+			return
+		}
+		if s.realTermHas(name) {
+			if resume != "" && mode != "attach" && mode != "shell" {
+				s.tmuxSessions()
+				if a, ok := s.status.get(name); ok {
+					if normAgent(a.Agent) != agent || a.SessionID != resume {
+						actualSID := a.SessionID
+						if actualSID == "" {
+							actualSID = "空"
+						}
+						writeErr(w, http.StatusConflict, fmt.Sprintf("终端 %s 当前运行的不是目标会话（当前: %s / %s），已拒绝盲接", name, normAgent(a.Agent), actualSID))
+						return
 					}
-					writeErr(w, http.StatusConflict, fmt.Sprintf("终端 %s 当前运行的不是目标会话（当前: %s / %s），已拒绝盲接", name, normAgent(a.Agent), actualSID))
+				} else if _, ok := s.orca.term(name); !ok {
+					writeErr(w, http.StatusConflict, fmt.Sprintf("终端 %s 当前无法确认属于会话 %s，已拒绝盲接", name, resume))
 					return
 				}
-			} else if _, ok := s.orca.term(name); !ok {
-				writeErr(w, http.StatusConflict, fmt.Sprintf("终端 %s 当前无法确认属于会话 %s，已拒绝盲接", name, resume))
+			}
+		} else {
+			if mode == "attach" {
+				writeErr(w, http.StatusNotFound, "tmux 会话不存在: "+name)
+				return
+			}
+			dir, errStatus, errMsg := s.resolveTermDir(q, agent, &resume, &newID)
+			if errMsg != "" {
+				writeErr(w, errStatus, errMsg)
+				return
+			}
+			command := ""
+			if mode != "shell" {
+				if err := s.agentEnvErr(agent); err != nil {
+					writeErr(w, http.StatusBadRequest, err.Error())
+					return
+				}
+				if agent == agentCodex || agent == agentAgy || agent == agentOpencode || agent == agentDsh {
+					newID = ""
+				}
+				command = s.agentCommand(agent, name, resume, newID)
+			}
+			if mode != "shell" && agent == agentOpencode {
+				s.opencodeLaunchMu.Lock()
+				err := s.createSession(name, dir, command, cols, rows)
+				if err == nil {
+					_ = s.waitOpencodeReady(name, 10*time.Second)
+				}
+				s.opencodeLaunchMu.Unlock()
+				if err != nil {
+					writeErr(w, http.StatusInternalServerError, "建 tmux 会话失败: "+err.Error())
+					return
+				}
+			} else if err := s.createSession(name, dir, command, cols, rows); err != nil {
+				writeErr(w, http.StatusInternalServerError, "建 tmux 会话失败: "+err.Error())
 				return
 			}
 		}
 	} else {
-		if mode == "attach" {
-			writeErr(w, http.StatusNotFound, "tmux 会话不存在: "+name)
-			return
-		}
-		dir := s.cfg.Root
-		if p := q.Get("project"); p != "" {
-			path, ok := s.projectPath(p)
-			if !ok {
-				writeErr(w, http.StatusNotFound, "没有这个项目")
-				return
-			}
-			dir = path
-			if newID != "" {
-				if _, ok := s.findSession(path, agent, newID); ok {
-					resume, newID = newID, ""
-				}
-			}
-			if resume != "" {
-				if info, ok := s.findSession(path, agent, resume); ok && isDir(info.Cwd) {
-					dir = info.Cwd
-				}
-			}
-		}
-		if d := q.Get("dir"); d != "" {
-			d = filepath.Clean(d)
-			if !underDir(s.cfg.Root, d) {
-				writeErr(w, http.StatusBadRequest, "目录不在项目根目录下: "+d)
-				return
-			}
-			dir = d
-		}
-		if !isDir(dir) {
-			writeErr(w, http.StatusNotFound, "目录不存在: "+dir)
-			return
-		}
-		command := ""
-		if mode != "shell" {
-			if err := s.agentEnvErr(agent); err != nil {
-				writeErr(w, http.StatusBadRequest, err.Error())
-				return
-			}
-			if agent == agentCodex || agent == agentAgy || agent == agentOpencode {
-				newID = "" // codex、agy、opencode 不用 UUID 作为 --session-id
-			}
-			command = s.agentCommand(agent, name, resume, newID)
-		}
-		if mode != "shell" && agent == agentOpencode {
-			// 与 startChat 共用 opencodeLaunchMu，避免直开 OpenCode 终端在就绪前读到并发写入的 model.json
-			s.opencodeLaunchMu.Lock()
-			err := s.createSession(name, dir, command, cols, rows)
-			if err == nil {
-				_ = s.waitOpencodeReady(name, 10*time.Second)
-			}
-			s.opencodeLaunchMu.Unlock()
-			if err != nil {
-				writeErr(w, http.StatusInternalServerError, "建 tmux 会话失败: "+err.Error())
-				return
-			}
-		} else if err := s.createSession(name, dir, command, cols, rows); err != nil {
-			writeErr(w, http.StatusInternalServerError, "建 tmux 会话失败: "+err.Error())
+		// ACP 会话终端接力（事务化）：持会话生命周期锁，先完成全部前置校验，再释放原 ACP 并移交 tmux 扫描归属
+		unlock := s.waking.lock(name)
+		handoffErrStatus, handoffErrMsg := s.handoffACPToTerminal(q, name, agent, resume, cols, rows)
+		unlock()
+		if handoffErrMsg != "" {
+			writeErr(w, handoffErrStatus, handoffErrMsg)
 			return
 		}
 	}
@@ -589,6 +662,330 @@ func (s *Server) handleTermWS(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+}
+
+func (s *Server) resolveTermDir(q url.Values, agent string, resume, newID *string) (string, int, string) {
+	dir := s.cfg.Root
+	if p := q.Get("project"); p != "" {
+		path, ok := s.projectPath(p)
+		if !ok {
+			return "", http.StatusNotFound, "没有这个项目"
+		}
+		dir = path
+		if *newID != "" {
+			if _, ok := s.findSession(path, agent, *newID); ok {
+				*resume, *newID = *newID, ""
+			}
+		}
+		if *resume != "" {
+			if info, ok := s.findSession(path, agent, *resume); ok && isDir(info.Cwd) {
+				dir = info.Cwd
+			}
+		}
+	}
+	if d := q.Get("dir"); d != "" {
+		d = filepath.Clean(d)
+		if !underDir(s.cfg.Root, d) {
+			return "", http.StatusBadRequest, "目录不在项目根目录下: " + d
+		}
+		dir = d
+	}
+	if !isDir(dir) {
+		return "", http.StatusNotFound, "目录不存在: " + dir
+	}
+	return dir, 0, ""
+}
+
+// handoffACPToTerminal 将原生 ACP 会话事务化地移交给 tmux 终端 TUI（持 s.waking.lock(name) 调用）：
+//  1. 若同名真实终端已存在，仅做归属核验后直接复用；
+//  2. 否则先完成全部前置校验（目录/环境/二进制/宿主），全部通过后才释放 ACP 句柄并保留原权限模式启动 TUI；
+//  3. 释放原 ACP 时清理旧 Scanned=false 状态，创建成功后立即以 Scanned=true 登记新终端归属；
+//     若建终端失败且原会话可恢复，则回滚为休眠态避免从侧栏消失。
+func (s *Server) handoffACPToTerminal(q url.Values, name, agent, resume string, cols, rows int) (int, string) {
+	if s.realTermHas(name) {
+		s.tmuxSessions()
+		if a, ok := s.status.get(name); ok {
+			if normAgent(a.Agent) != agent || a.SessionID != resume {
+				actualSID := cmp.Or(a.SessionID, "空")
+				return http.StatusConflict, fmt.Sprintf("终端 %s 当前运行的不是目标会话（当前: %s / %s），已拒绝盲接", name, normAgent(a.Agent), actualSID)
+			}
+			return 0, ""
+		}
+		if _, ok := s.orca.term(name); ok {
+			return 0, ""
+		}
+		return http.StatusConflict, fmt.Sprintf("终端 %s 当前无法确认属于会话 %s，已拒绝盲接", name, resume)
+	}
+
+	// 1. 前置校验（任一失败时绝不关闭原 ACP 会话）
+	emptyNew := ""
+	dir, errStatus, errMsg := s.resolveTermDir(q, agent, &resume, &emptyNew)
+	if errMsg != "" {
+		return errStatus, errMsg
+	}
+	if err := s.agentEnvErr(agent); err != nil {
+		return http.StatusBadRequest, err.Error()
+	}
+	if !hasTmux && !s.orca.up() {
+		return http.StatusInternalServerError, "这台机器没有可用的终端宿主（tmux / Orca）"
+	}
+	tuiBin := s.agentBin(agent)
+	if agent == agentDsh {
+		tuiBin = cmp.Or(s.cfg.DshTuiBin, "dsh-tui")
+	}
+	if _, err := exec.LookPath(tuiBin); err != nil {
+		return http.StatusBadRequest, fmt.Sprintf("这台机器上没装 %s", tuiBin)
+	}
+
+	// 2. 严格校验 (agent, resume) 身份一致性，收集原会话权限模式/模型/思考强度与待释放原生协议句柄
+	//    （先校验冲突再加接力锁，绝不跨会话关闭或继承无关对话的权限）
+	if ch, ok := s.acp.get(name); ok && ch.client.alive() {
+		if ch.agent != agent || (ch.sessionID != "" && ch.sessionID != resume) {
+			return http.StatusConflict, fmt.Sprintf("对话 %s 当前属于 %s / %s，与目标会话 %s / %s 不一致，已拒绝接力", name, ch.agent, cmp.Or(ch.sessionID, "空"), agent, resume)
+		}
+	}
+	if ch, ok := s.native.get(name); ok && ch.drv != nil && ch.drv.alive() {
+		ch.mu.Lock()
+		curSID := ch.sessionID
+		ch.mu.Unlock()
+		if ch.agent != agent || (curSID != "" && curSID != resume) {
+			return http.StatusConflict, fmt.Sprintf("对话 %s 当前属于 %s / %s，与目标会话 %s / %s 不一致，已拒绝接力", name, ch.agent, cmp.Or(curSID, "空"), agent, resume)
+		}
+	}
+	if st, ok := s.status.get(name); ok {
+		if normAgent(st.Agent) != agent || (st.SessionID != "" && st.SessionID != resume) {
+			return http.StatusConflict, fmt.Sprintf("对话 %s 当前属于 %s / %s，与目标会话 %s / %s 不一致，已拒绝接力", name, normAgent(st.Agent), cmp.Or(st.SessionID, "空"), agent, resume)
+		}
+	}
+
+	var toCloseACP []*acpChat
+	var toCloseNative []*nativeChat
+	addUniqueACP := func(ch *acpChat) {
+		if ch == nil {
+			return
+		}
+		for _, x := range toCloseACP {
+			if x == ch {
+				return
+			}
+		}
+		toCloseACP = append(toCloseACP, ch)
+	}
+	addUniqueNative := func(ch *nativeChat) {
+		if ch == nil {
+			return
+		}
+		for _, x := range toCloseNative {
+			if x == ch {
+				return
+			}
+		}
+		toCloseNative = append(toCloseNative, ch)
+	}
+	resumeMode := ""
+	resumeModel := ""
+	resumeEffort := ""
+	resumeTitle := ""
+	if ch, ok := s.acp.get(name); ok && ch.client.alive() {
+		addUniqueACP(ch)
+	}
+	if ch, ok := s.acp.bySessionID(agent, resume); ok {
+		addUniqueACP(ch)
+	}
+	if ch, ok := s.native.get(name); ok && ch.drv != nil && ch.drv.alive() {
+		addUniqueNative(ch)
+	}
+	if ch, ok := s.native.bySessionID(agent, resume); ok {
+		addUniqueNative(ch)
+	}
+	// 原子校验并锁定所有待接力 ACP 与原生流会话：有在途轮次、待决权限或排队消息时拒绝接力，避免静默清空已接受队列
+	var lockedACP []*acpChat
+	var lockedNative []*nativeChat
+	releaseLocked := func() {
+		for _, ch := range lockedACP {
+			ch.mu.Lock()
+			ch.handoff = false
+			ch.mu.Unlock()
+		}
+		for _, ch := range lockedNative {
+			ch.mu.Lock()
+			ch.handoff = false
+			ch.mu.Unlock()
+		}
+	}
+	for _, ch := range toCloseACP {
+		ch.mu.Lock()
+		if ch.running || len(ch.queue) > 0 || len(ch.activePerms) > 0 {
+			ch.mu.Unlock()
+			releaseLocked()
+			return http.StatusConflict, "对话正在回复、等待审批或有排队消息，请等本轮完成或先中断后再切换到终端"
+		}
+		if ch.handoff || ch.closing {
+			ch.mu.Unlock()
+			releaseLocked()
+			return http.StatusConflict, "对话正在切换或关闭，请稍候重试"
+		}
+		ch.handoff = true
+		if resumeMode == "" {
+			resumeMode = ch.mode
+		}
+		if resumeModel == "" {
+			resumeModel = ch.model
+		}
+		if resumeEffort == "" {
+			resumeEffort = ch.effort
+		}
+		ch.mu.Unlock()
+		lockedACP = append(lockedACP, ch)
+	}
+	for _, ch := range toCloseNative {
+		ch.mu.Lock()
+		if ch.running || len(ch.queue) > 0 || len(ch.activePerms) > 0 {
+			ch.mu.Unlock()
+			releaseLocked()
+			return http.StatusConflict, "对话正在回复、等待审批或有排队消息，请等本轮完成或先中断后再切换到终端"
+		}
+		if ch.handoff || ch.closing {
+			ch.mu.Unlock()
+			releaseLocked()
+			return http.StatusConflict, "对话正在切换或关闭，请稍候重试"
+		}
+		ch.handoff = true
+		resumeMode = cmp.Or(resumeMode, ch.mode)
+		resumeModel = cmp.Or(resumeModel, ch.model)
+		resumeEffort = cmp.Or(resumeEffort, ch.effort)
+		ch.mu.Unlock()
+		lockedNative = append(lockedNative, ch)
+	}
+	origName := name
+	origSt, hadSt := s.status.get(name)
+	if !hadSt && len(toCloseACP) > 0 {
+		if st, ok := s.status.get(toCloseACP[0].name); ok {
+			origName, origSt, hadSt = toCloseACP[0].name, st, true
+		}
+	}
+	if !hadSt && len(toCloseNative) > 0 {
+		if st, ok := s.status.get(toCloseNative[0].name); ok {
+			origName, origSt, hadSt = toCloseNative[0].name, st, true
+		}
+	}
+	if !hadSt && s.status != nil {
+		if other := s.status.tmuxForSession(agent, resume); other != "" {
+			if st, ok := s.status.get(other); ok {
+				origName, origSt, hadSt = other, st, true
+			}
+		}
+	}
+	if hadSt {
+		resumeMode = cmp.Or(resumeMode, origSt.Mode)
+		resumeModel = cmp.Or(resumeModel, origSt.Model)
+		resumeEffort = cmp.Or(resumeEffort, origSt.Effort)
+		resumeTitle = cmp.Or(origSt.Name, origSt.Title)
+	}
+	if agent == agentDsh {
+		if sess, ok := s.dshByID(resume); ok {
+			resumeMode = cmp.Or(resumeMode, sess.mode)
+			resumeModel = cmp.Or(resumeModel, sess.model)
+			resumeEffort = cmp.Or(resumeEffort, sess.effort)
+			resumeTitle = cmp.Or(resumeTitle, sess.title)
+		}
+	}
+	if !validMode(agent, resumeMode) {
+		resumeMode = defaultMode(agent)
+	}
+
+	// 3. 正式释放原生协议句柄与旧 Scanned=false 状态
+	for _, ch := range toCloseACP {
+		s.acp.closeChat(ch.name)
+		s.status.drop(ch.name)
+		s.open.forget(ch.name)
+	}
+	for _, ch := range toCloseNative {
+		s.native.closeChat(ch.name)
+		s.status.drop(ch.name)
+		s.open.forget(ch.name)
+	}
+	if hadSt {
+		s.status.drop(origName)
+		s.open.forget(origName)
+	}
+
+	// 4. 保留原权限模式启动 TUI；需要起后切回的模式（OpenCode plan、AGY default）坚持 fail-closed 确认
+	command := s.agentCommandFor(agent, name, resume, "", resumeMode)
+	var createErr error
+	switch agent {
+	case agentOpencode:
+		s.opencodeLaunchMu.Lock()
+		createErr = s.createSession(name, dir, command, cols, rows)
+		var readyErr error
+		if createErr == nil {
+			readyErr = s.waitOpencodeReady(name, 10*time.Second)
+		}
+		s.opencodeLaunchMu.Unlock()
+		if createErr == nil && resumeMode == "plan" {
+			if readyErr != nil {
+				_ = s.killSession(name)
+				createErr = fmt.Errorf("OpenCode 终端未就绪，无法确认 plan 模式: %w", readyErr)
+			} else if s.chats == nil {
+				_ = s.killSession(name)
+				createErr = errors.New("无法切换 OpenCode 终端到 plan 模式")
+			} else if modeErr := s.chats.setOpencodeMode(name, "plan"); modeErr != nil {
+				_ = s.killSession(name)
+				createErr = fmt.Errorf("切换 OpenCode 终端到 plan 模式失败: %w", modeErr)
+			}
+		}
+	case agentAgy:
+		createErr = s.createSession(name, dir, command, cols, rows)
+		if createErr == nil && resumeMode == "default" {
+			// agy CLI 不支持 --mode default，无 --mode 启动默认落入 auto；必须就绪后显式切回 default，失败则回滚
+			if readyErr := s.waitAgyReady(name, agyLaunchMode("default"), 25*time.Second); readyErr != nil {
+				_ = s.killSession(name)
+				createErr = fmt.Errorf("AGY 终端未就绪，无法确认 default 模式: %w", readyErr)
+			} else if s.chats == nil {
+				_ = s.killSession(name)
+				createErr = errors.New("无法切换 AGY 终端到 default 模式")
+			} else if modeErr := s.chats.setAgyMode(name, "default"); modeErr != nil {
+				_ = s.killSession(name)
+				createErr = fmt.Errorf("切换 AGY 终端到 default 模式失败: %w", modeErr)
+			}
+		}
+	default:
+		createErr = s.createSession(name, dir, command, cols, rows)
+	}
+	if createErr != nil {
+		// 建终端或权限模式确认失败：恢复原会话为休眠态并保留原权限模式，避免从侧栏消失或静默提权
+		if hadSt && origSt.SessionID != "" && origSt.Cwd != "" {
+			now := time.Now().UnixMilli()
+			s.status.update(origName, true, func(a *agentState) {
+				*a = origSt
+				a.Asleep = now
+				a.Status = "idle"
+				a.Activity = ""
+				a.Pid = 0
+				a.Mode = resumeMode
+				a.Model = cmp.Or(resumeModel, a.Model)
+				a.Effort = cmp.Or(resumeEffort, a.Effort)
+			})
+		}
+		return http.StatusInternalServerError, "建 tmux 会话失败: " + createErr.Error()
+	}
+
+	// 5. 立即以 Scanned=true 登记新 TUI 归属，并原子写入已确认的 Mode/Model/Effort 与时间戳，
+	//    确保后续扫描、刷新重连与休眠唤醒绝不丢失受限权限模式（如 DSH read-only / AGY default / OpenCode plan）
+	_, pid := paneAgent(s.panePid(name))
+	now := time.Now().UnixMilli()
+	s.status.scanned(name, scanInfo{
+		Agent:      agent,
+		Pid:        pid,
+		SessionID:  resume,
+		Cwd:        dir,
+		Status:     "idle",
+		Mode:       resumeMode,
+		Model:      resumeModel,
+		Effort:     resumeEffort,
+		SettingsAt: now,
+	}, resumeTitle)
+	return 0, ""
 }
 
 func clampInt(s string, lo, hi, def int) int {
