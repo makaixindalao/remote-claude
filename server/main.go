@@ -48,6 +48,7 @@ type Config struct {
 	DshDir      string // dsh（DeepSeek Harness / dsh-tui）的数据目录（DSH_HOME，默认 ~/.dsh），会话在 sessions/ 下（见 dsh.go）
 	DshBin      string // dsh CLI 路径（供 `dsh --profile acp` 使用）
 	DshTuiBin   string // dsh-tui 路径（供终端模式使用）
+	DshTuiDir   string // dsh-tui 自己的数据目录 ~/.dsh-tui（写死的，改不了）：哪个进程开着哪个会话记在这儿（见 dsh_tui.go）
 	TmuxBin     string
 	// 网页终端新建 tmux 会话时，是否像 scc 一样补 --dangerously-skip-permissions
 	TermSkipPermissions bool
@@ -256,6 +257,7 @@ func loadConfig() (*Config, error) {
 		DshDir:              agentDir("RCWEB_DSH_DIR", "DSH_HOME", home, ".dsh"),
 		DshBin:              env("RCWEB_DSH_BIN", "dsh"),
 		DshTuiBin:           env("RCWEB_DSH_TUI_BIN", "dsh-tui"),
+		DshTuiDir:           filepath.Join(home, ".dsh-tui"),
 		TmuxBin:             env("RCWEB_TMUX_BIN", "tmux"),
 		TermSkipPermissions: env("RCWEB_TERM_SKIP_PERMISSIONS", "1") == "1",
 		Name:                machineName(os.Getenv("RCWEB_NAME")),

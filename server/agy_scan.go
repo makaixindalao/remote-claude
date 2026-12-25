@@ -1,13 +1,16 @@
 package main
 
 import (
+	"bufio"
 	"cmp"
 	"database/sql"
 	"fmt"
 	"math"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -15,8 +18,9 @@ import (
 
 // tmux 里的 agy（扫 tmux 时认出来的，rcweb 起的也一样）：先认进程开着哪个会话，再看会话目录和会话库的最后几步。
 //
-//	哪个会话   agy 开着一个会话就拿着 presence/<id>.lock（也开着 conversations/<id>.db），看进程开着的文件就知道
-//	          （macOS 问 lsof，几十毫秒，所以按进程记几秒）。还没说过话的没有会话，算空闲
+//	哪个会话   agy 开着一个会话就拿着 presence/<id>.lock，看进程开着的文件就知道（macOS 问 lsof，几十毫秒，所以按进程记几秒）。
+//	          也有拿不着的：打开会话时别的 agy 正开着它，之后那个退了它也不补拿。这种看它自己的日志（agyOwnLog）、
+//	          开着的会话库（只在读写那一下开着），都没有就还是上一遍认出来的。还没说过话的没有会话，算空闲
 //	开没开着   conversation_summaries 里的 status（CASCADE_RUN_STATUS_RUNNING …）
 //	在干什么   最后一步还没完的：WAITING = 等你批准，工具调用 = 在跑它，别的 = 思考中
 //	模型 / 权限 状态栏右边写着（auto · Gemini 4 Neon · xhigh）；--dangerously-skip-permissions 起的状态栏上照样写 auto，看命令行
@@ -28,16 +32,24 @@ type agyHeld struct {
 }
 
 type agyHeldEntry struct {
-	id string
-	at time.Time
+	id  string
+	at  time.Time
+	log agyLog // 没拿着锁的才去找
+}
+
+// agyLog：进程自己的那份日志，和上次读它读到的
+type agyLog struct {
+	path, id string
+	size     int64
+	mtime    time.Time
 }
 
 var agyHolds = agyHeld{m: map[int]agyHeldEntry{}}
 
 const agyHeldTTL = 4 * time.Second
 
-// agyConvOf：进程 pid 开着的会话 ID；还没有（没说过话）是空串。看它拿着的 presence/<id>.lock（一直拿着），
-// 没有的话看开着的会话库（agy 只在读写的那一下开着库，主会话空闲时不开）
+// agyConvOf：进程 pid 开着的会话 ID；还没有（没说过话）、认不出来是空串。先看它拿着的 presence/<id>.lock；
+// 没拿着的看它自己的日志里最后切到了哪个会话；日志也说不准，再看开着的会话库
 func (s *Server) agyConvOf(pid int) string {
 	agyHolds.mu.Lock()
 	e, ok := agyHolds.m[pid]
@@ -51,20 +63,25 @@ func (s *Server) agyConvOf(pid int) string {
 	files := procFiles(pid, []string{filepath.Clean(presence), filepath.Clean(conv)}, func(p string) bool {
 		return (strings.HasPrefix(p, presence) && strings.HasSuffix(p, ".lock")) || (strings.HasPrefix(p, conv) && strings.HasSuffix(p, ".db"))
 	})
-	e = agyHeldEntry{at: time.Now()}
+	e = agyHeldEntry{at: time.Now(), log: e.log}
+	var dbs []string
 	for _, f := range files { // 锁优先：会话库在退出、换会话的时候可能还开着上一个
 		if strings.HasPrefix(f, presence) {
 			e.id = strings.TrimSuffix(filepath.Base(f), ".lock")
 			break
 		}
+		// 子代理的会话库也是这个进程开着的，不是它在显示的
+		id := strings.TrimSuffix(filepath.Base(f), ".db")
+		if sum, _ := s.agyLookup(id); sum.parent == "" && !slices.Contains(dbs, id) {
+			dbs = append(dbs, id)
+		}
 	}
 	if e.id == "" {
-		for _, f := range files {
-			if strings.HasPrefix(f, conv) {
-				e.id = strings.TrimSuffix(filepath.Base(f), ".db")
-				break
-			}
-		}
+		e.log = s.agyOwnLog(pid, e.log)
+		e.id = e.log.id
+	}
+	if e.id == "" && len(dbs) == 1 { // 一次开着好几个（/resume 的列表在读）：不知道是哪个，不猜
+		e.id = dbs[0]
 	}
 	if !sessionIDRe.MatchString(e.id) {
 		e.id = ""
@@ -78,6 +95,84 @@ func (s *Server) agyConvOf(pid int) string {
 	}
 	agyHolds.mu.Unlock()
 	return e.id
+}
+
+// agyOwnLog：进程 pid 自己的日志（它的标准输出，log/cli-<时间>.log）里最后切到了哪个会话。l 是上次的，没再写过就不重读。
+// 开着的不只自己那份：它盯着整个目录，别的 agy 新开的日志也开着，所以每份都要对进程号
+func (s *Server) agyOwnLog(pid int, l agyLog) agyLog {
+	files := []string{l.path}
+	if l.path == "" {
+		dir := filepath.Join(s.cfg.AgyDir, "log")
+		files = procFiles(pid, []string{dir}, func(p string) bool {
+			return filepath.Dir(p) == dir && strings.HasSuffix(p, ".log")
+		})
+		slices.Sort(files)
+		files = slices.Compact(files)
+	}
+	for _, f := range files {
+		fi, err := os.Stat(f)
+		if err != nil {
+			continue
+		}
+		if l.path == f && l.size == fi.Size() && l.mtime.Equal(fi.ModTime()) {
+			return l
+		}
+		if id, ours := readAgyLog(f, pid); ours {
+			return agyLog{path: f, id: id, size: fi.Size(), mtime: fi.ModTime()}
+		}
+	}
+	return agyLog{}
+}
+
+var (
+	agyLogLineRe = regexp.MustCompile(`^[IWEF](\d{4} \d\d:\d\d:\d\d\.\d{6})\s+\d+ [^\s\]]+\] (.*?)\s*$`)
+	agyLogPidRe  = regexp.MustCompile(`^Starting language server process with pid (\d+)$`)
+	agyLogConvRe = regexp.MustCompile(`^Streaming conversation ([0-9a-fA-F-]{36})$`)
+)
+
+// readAgyLog：日志里最后切到的会话（还没有是空串）；ours = 这份日志是进程 pid 一个人写的。
+//
+// 日志按启动的那一秒起名，同一秒起来的几个 agy（机器重启后终端一起恢复）写的是同一份，还各写各的位置、互相盖掉，
+// 照着认会把别人的会话当成它的。看得出来：进程号不是它，或者时间倒着走（一个进程写的最多差零点几秒）
+func readAgyLog(path string, pid int) (id string, ours bool) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", false
+	}
+	defer f.Close()
+	var last time.Time
+	rd := bufio.NewReader(f)
+	for {
+		line, err := rd.ReadBytes('\n')
+		if err != nil { // 最后半行还没写完，下次再看
+			if !ours {
+				id = ""
+			}
+			return id, ours
+		}
+		m := agyLogLineRe.FindSubmatch(line)
+		if m == nil {
+			continue
+		}
+		if at, err := time.Parse("0102 15:04:05.000000", string(m[1])); err == nil {
+			newYear := last.Month() == time.December && at.Month() == time.January // 日志里不写年份
+			first := last.IsZero()                                                 // 没有年份的解析成公元 0 年，比零值还早
+			if !first && !newYear && at.Before(last.Add(-2*time.Second)) {
+				return "", false
+			}
+			if first || newYear || at.After(last) {
+				last = at
+			}
+		}
+		if p := agyLogPidRe.FindSubmatch(m[2]); p != nil {
+			if string(p[1]) != strconv.Itoa(pid) {
+				return "", false
+			}
+			ours = true
+		} else if c := agyLogConvRe.FindSubmatch(m[2]); c != nil {
+			id = string(c[1])
+		}
+	}
 }
 
 // agyTail：会话库的最后 n 步，按步骤号从小到大
@@ -203,7 +298,11 @@ func (s *Server) probeAgy(pid int, t *TmuxSession, prev agentState) agentProbe {
 	if slices.Contains(procArgs(pid), "--dangerously-skip-permissions") {
 		p.Mode = "bypassPermissions"
 	}
-	if id := s.agyConvOf(pid); id != "" {
+	id := s.agyConvOf(pid)
+	if id == "" && prev.Pid == pid && normAgent(prev.Agent) == agentAgy {
+		id = prev.SessionID // 还是那个进程，只是这一下没认出来：agy 有了会话就不会再回到没有（/clear 也是当场换个新的）
+	}
+	if id != "" {
 		s.agyConvState(&p, id, agyLive{tasks: tasks, paneBusy: paneBusy, paneIdle: paneIdle, where: "终端里", pid: pid})
 	}
 	if p.Cwd == "" {

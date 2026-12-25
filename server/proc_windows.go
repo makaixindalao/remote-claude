@@ -321,6 +321,7 @@ func procEnvs(pid int, keys ...string) map[string]string {
 //	roots  按要紧的排：前一个目录里找到了，后面的就不看了
 //	.lock  没人锁着的不问（lockFree）
 //	.db    那个进程起来以后没动过的不问（dbTouched）
+//	.log   同上：自己的日志是起来以后才建的
 const (
 	fileProcessIDsUsingFile = 47
 	openFileMax             = 300 // 一个目录里最多问这么多个，最近动过的先问
@@ -386,6 +387,10 @@ func procFilesIn(pid int, root string, match func(string) bool) []string {
 			}
 		case ".db":
 			if !dbTouched(c.path, c.mtime, since) {
+				continue
+			}
+		case ".log":
+			if since > 0 && c.mtime.UnixMilli() < since-2000 {
 				continue
 			}
 		}

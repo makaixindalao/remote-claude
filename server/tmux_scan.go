@@ -518,6 +518,9 @@ func (st *statusStore) scanned(name string, c scanInfo, title string) {
 	}
 	before := *a
 	if a.SessionID != c.SessionID { // 窗格里换了会话（/clear、/resume、退出后又开了一个）
+		if c.Agent == agentDsh && a.SessionID != "" {
+			a.Model, a.Effort, a.ModelAt, a.EffortAt = "", "", 0, 0 // 换到的会话可能比原来那个旧，别让原来的模型压着它
+		}
 		a.Title, a.Name, a.Detail, a.Transcript = "", "", "", ""
 	}
 	if scannedAgent(c.Agent) || c.Agent == agentDsh {
@@ -628,23 +631,21 @@ func (st *statusStore) dropScanned(name string) {
 	}
 }
 
-// probeDshTui 扫描在 tmux 中手动运行或通过「在终端里继续」打开的 dsh-tui 进程，
-// 解析 --resume <id> 参数或沿用已有 SessionID 关联磁盘日志，使终端刷新/重连可核验归属。
+// probeDshTui 扫描终端（tmux / Orca）里的 dsh-tui 进程，不管是手动开的还是「在终端里继续」打开的，
+// 认出它正显示的会话并关联磁盘日志，使终端刷新/重连可核验归属。
 func (s *Server) probeDshTui(pid int, t *TmuxSession, prev agentState) agentProbe {
-	sid := ""
-	args := procArgs(pid)
-	for i := 0; i < len(args); i++ {
-		if args[i] == "--resume" && i+1 < len(args) {
-			sid = strings.TrimSpace(args[i+1])
-			break
-		}
-		if v, ok := strings.CutPrefix(args[i], "--resume="); ok {
-			sid = strings.TrimSpace(v)
-			break
-		}
+	if normAgent(prev.Agent) != agentDsh {
+		prev = agentState{Cwd: prev.Cwd} // 这个终端里原来跑的是别的 CLI
 	}
-	if sid == "" && normAgent(prev.Agent) == agentDsh {
-		sid = prev.SessionID
+	sid := s.dshTuiSession(pid, prev.SessionID)
+	if sid == "" && pid > 0 && prev.Pid == pid {
+		sid = prev.SessionID // 还是那个进程，只是这一下没读到登记：别退回命令行上的，里面可能换过会话了
+	}
+	if sid == "" {
+		sid = cmp.Or(dshArgsSession(procArgs(pid)), prev.SessionID)
+	}
+	if prev.SessionID != "" && prev.SessionID != sid { // 换了会话：标题、模型都是上一个会话的
+		prev = agentState{Cwd: prev.Cwd}
 	}
 	p := agentProbe{
 		scanInfo: scanInfo{
